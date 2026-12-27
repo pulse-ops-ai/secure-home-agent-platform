@@ -22,13 +22,15 @@
     "typecheck": "tsc --noEmit",
     "test": "pnpm run deps && pnpm run build && vitest run --passWithNoTests",
     "build": "tsc -p tsconfig.build.json",
-    "deps": "pnpm --filter @secure-home/logging run build",
+    "deps": "pnpm --filter @secure-home/contracts run build && pnpm --filter @secure-home/errors --filter @secure-home/logging run build",
     "start": "node dist/main.js"
   },
   "dependencies": {
     "@nestjs/common": "catalog:",
     "@nestjs/core": "catalog:",
     "@nestjs/platform-fastify": "catalog:",
+    "@secure-home/contracts": "workspace:*",
+    "@secure-home/errors": "workspace:*",
     "@secure-home/logging": "workspace:*",
     "reflect-metadata": "catalog:",
     "rxjs": "catalog:",

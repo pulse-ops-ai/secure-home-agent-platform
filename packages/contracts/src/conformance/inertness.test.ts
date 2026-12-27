@@ -15,9 +15,11 @@ describe('inertness (C-EX-004)', () => {
     // contract: the Layer 1–3 contract packages (`packages/contracts`,
     // `packages/events`, plus `packages/errors`, `packages/query-model`, and
     // `packages/api-contracts` admitted under Issue #28 / household-domain-contracts),
-    // and the runner consumers `packages/runner-core` (L3/#52) and
-    // `services/runner-control` (L4/#27). Any OTHER importer (including
-    // `services/control-plane` and `apps/web`) still fails.
+    // the runner consumers `packages/runner-core` (L3/#52) and
+    // `services/runner-control` (L4/#27), and `services/control-plane` admitted
+    // under Issue #30 (household topology consuming canonical household resource
+    // and sensitivity contracts). Any OTHER importer (including `apps/web`)
+    // still fails.
     const layer = new Set([
       'packages/contracts',
       'packages/events',
@@ -26,6 +28,7 @@ describe('inertness (C-EX-004)', () => {
       'packages/api-contracts',
       'packages/runner-core',
       'services/runner-control',
+      'services/control-plane',
     ])
     const offenders: string[] = []
     for (const group of ['packages', 'services', 'apps']) {
