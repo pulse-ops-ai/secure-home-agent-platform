@@ -614,22 +614,23 @@ if (isMain) {
   const reportFlag = process.argv.indexOf('--report-loads')
   if (reportFlag !== -1) {
     const reportRoot = process.argv[reportFlag + 1] ?? DEFAULT_ROOT
-    console.log(JSON.stringify(reportLoadSites(reportRoot)))
-    process.exit(0)
+    // Avoid calling process.exit(0) immediately after writing: payloads larger
+    // than the OS pipe buffer (64 KiB) would truncate before stdout flushes.
+    process.stdout.write(`${JSON.stringify(reportLoadSites(reportRoot))}\n`)
+  } else {
+    const root = process.argv[2] ?? DEFAULT_ROOT
+    const { problems, scanned, members } = checkSourceImports(root)
+
+    if (problems.length > 0) {
+      console.error(`✗ source import direction — ${problems.length} problem(s)\n`)
+      for (const p of problems) console.error(`    ${p}`)
+      process.exitCode = 1
+    } else {
+      console.log(
+        `✓ source import direction — ${scanned} source file${scanned === 1 ? '' : 's'} ` +
+          `across ${members} workspace member${members === 1 ? '' : 's'}`,
+      )
+      console.log(`    parsed with TypeScript ${ts.version}`)
+    }
   }
-
-  const root = process.argv[2] ?? DEFAULT_ROOT
-  const { problems, scanned, members } = checkSourceImports(root)
-
-  if (problems.length > 0) {
-    console.error(`✗ source import direction — ${problems.length} problem(s)\n`)
-    for (const p of problems) console.error(`    ${p}`)
-    process.exit(1)
-  }
-
-  console.log(
-    `✓ source import direction — ${scanned} source file${scanned === 1 ? '' : 's'} ` +
-      `across ${members} workspace member${members === 1 ? '' : 's'}`,
-  )
-  console.log(`    parsed with TypeScript ${ts.version}`)
 }
