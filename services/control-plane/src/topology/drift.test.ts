@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest'
 import {
   detectTopologyDrift,
   parseSubstrateRegistrySnapshot,
+  SubstrateRegistrySnapshotSchema,
+  SubstrateSnapshotValidationError,
   TOPOLOGY_DRIFT_KINDS,
   type SubstrateRegistrySnapshot,
 } from './drift.js'
@@ -133,7 +135,30 @@ describe('offline topology registry drift detection (issue #30)', () => {
     expect(JSON.stringify(SINGLE_GARAGE_HOUSEHOLD_TOPOLOGY)).toBe(beforeJson)
   })
 
-  it('rejects malformed or extra-field registry snapshots via strict Zod validation', () => {
+  it('propagates substrate device disabled_by onto bound entities (M1)', () => {
+    const disabledDeviceSnapshot: SubstrateRegistrySnapshot = parseSubstrateRegistrySnapshot({
+      captured_at: '2026-12-27T15:00:00Z',
+      areas: [...SINGLE_GARAGE_CLEAN_SNAPSHOT.areas],
+      devices: SINGLE_GARAGE_CLEAN_SNAPSHOT.devices.map((device) =>
+        device.device_id === 'ha_dev_front_lock' ? { ...device, disabled_by: 'user' } : device,
+      ),
+      entities: [...SINGLE_GARAGE_CLEAN_SNAPSHOT.entities],
+    })
+
+    const report = detectTopologyDrift(SINGLE_GARAGE_HOUSEHOLD_TOPOLOGY, disabledDeviceSnapshot)
+    expect(report.hasDrift).toBe(true)
+    expect(report.hasBreakingDrift).toBe(true)
+    expect(report.summary.by_kind.disabled_or_hidden_entity).toBe(1)
+
+    const finding = report.findings[0]
+    expect(finding?.kind).toBe('disabled_or_hidden_entity')
+    expect(finding?.severity).toBe('critical')
+    expect(finding?.breaking).toBe(true)
+    expect(finding?.substrate_id).toBe('lock.front_door')
+    expect(finding?.observed).toContain('device_disabled_by="user"')
+  })
+
+  it('rejects malformed, extra-field, duplicate-ID, and prototype-polluting registry snapshots (B4)', () => {
     expect(() =>
       parseSubstrateRegistrySnapshot({
         captured_at: 'not-a-datetime',
@@ -141,7 +166,7 @@ describe('offline topology registry drift detection (issue #30)', () => {
         devices: [],
         entities: [],
       }),
-    ).toThrow()
+    ).toThrow(SubstrateSnapshotValidationError)
 
     expect(() =>
       parseSubstrateRegistrySnapshot({
@@ -151,6 +176,55 @@ describe('offline topology registry drift detection (issue #30)', () => {
         entities: [],
         extra_field: true,
       }),
-    ).toThrow()
+    ).toThrow(SubstrateSnapshotValidationError)
+
+    // Duplicate area_id, device_id, and entity_id fail closed in both schema and parser
+    const dupSnapshot = {
+      captured_at: '2026-12-27T14:00:00Z',
+      areas: [
+        { area_id: 'ha_area_dup', name: 'A' },
+        { area_id: 'ha_area_dup', name: 'B' },
+      ],
+      devices: [
+        { device_id: 'ha_dev_dup', name: 'D1' },
+        { device_id: 'ha_dev_dup', name: 'D2' },
+      ],
+      entities: [{ entity_id: 'cover.dup_door' }, { entity_id: 'cover.dup_door' }],
+    }
+    expect(SubstrateRegistrySnapshotSchema.safeParse(dupSnapshot).success).toBe(false)
+    expect(() => parseSubstrateRegistrySnapshot(dupSnapshot)).toThrow(
+      SubstrateSnapshotValidationError,
+    )
+
+    // Prototype keys from JSON.parse and plain objects fail closed
+    const protoJson: unknown = JSON.parse(
+      '{"__proto__":{"polluted":true},"captured_at":"2026-12-27T14:00:00Z","areas":[],"devices":[],"entities":[]}',
+    )
+    expect(() => parseSubstrateRegistrySnapshot(protoJson)).toThrow(
+      SubstrateSnapshotValidationError,
+    )
+
+    const ctorObj = {
+      captured_at: '2026-12-27T14:00:00Z',
+      areas: [],
+      devices: [],
+      entities: [],
+      ...Object.fromEntries([['constructor', { prototype: {} }]]),
+    }
+    expect(() => parseSubstrateRegistrySnapshot(ctorObj)).toThrow(SubstrateSnapshotValidationError)
+
+    // Defense-in-depth: unparsed snapshot with duplicate unmapped entity emits only one finding
+    const unparsedDupSnapshot: SubstrateRegistrySnapshot = {
+      captured_at: SINGLE_GARAGE_CLEAN_SNAPSHOT.captured_at,
+      areas: SINGLE_GARAGE_CLEAN_SNAPSHOT.areas,
+      devices: SINGLE_GARAGE_CLEAN_SNAPSHOT.devices,
+      entities: [
+        ...SINGLE_GARAGE_CLEAN_SNAPSHOT.entities,
+        { entity_id: 'camera.dup_unmapped', device_id: null, area_id: null },
+        { entity_id: 'camera.dup_unmapped', device_id: null, area_id: null },
+      ],
+    }
+    const dedupReport = detectTopologyDrift(SINGLE_GARAGE_HOUSEHOLD_TOPOLOGY, unparsedDupSnapshot)
+    expect(dedupReport.summary.by_kind.unmapped_sensitive_entity).toBe(1)
   })
 })

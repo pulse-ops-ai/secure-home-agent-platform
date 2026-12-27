@@ -79,6 +79,26 @@ export const CAPABILITY_MINIMUM_SENSITIVITY: Readonly<
   'capability:sensor': 'non-sensitive',
 })
 
+export const SENSITIVE_SUBSTRATE_DOMAINS = [
+  'cover',
+  'lock',
+  'alarm_control_panel',
+  'camera',
+  'person',
+  'device_tracker',
+] as const
+
+export type SensitiveSubstrateDomain = (typeof SENSITIVE_SUBSTRATE_DOMAINS)[number]
+
+export const SENSITIVE_SUBSTRATE_DOMAIN_SET: ReadonlySet<string> = new Set(
+  SENSITIVE_SUBSTRATE_DOMAINS,
+)
+
+export function extractSubstrateDomain(entityId: string): string {
+  const dot = entityId.indexOf('.')
+  return dot === -1 ? '' : entityId.slice(0, dot)
+}
+
 export const SENSITIVE_CAPABILITY_CLASSES: readonly CapabilityClass[] = Object.freeze(
   CAPABILITY_CLASSES.filter((cls) => CAPABILITY_MINIMUM_SENSITIVITY[cls] !== 'non-sensitive'),
 )
@@ -128,8 +148,7 @@ export const SubstrateEntityIdSchema = z
   )
   .max(128, 'substrate_entity_id must be at most 128 characters')
 
-const RAW_SUBSTRATE_ENTITY_ID_RE =
-  /^(cover|lock|alarm_control_panel|camera|binary_sensor|sensor|switch|light|climate|person|device_tracker)\.[a-z0-9_]+$/
+const RAW_SUBSTRATE_ENTITY_ID_RE = /^[a-z][a-z0-9_]*\.[a-z0-9_]+$/
 
 export const TopologyHomeSchema = z.strictObject({
   id: PlatformResourceId,
@@ -225,6 +244,7 @@ export type TopologyValidationErrorCode =
   | 'device_missing_entities'
   | 'sensitivity_floor_violation'
   | 'entity_sensitivity_below_device'
+  | 'device_sensitivity_below_entity'
 
 export interface TopologyValidationIssue {
   readonly path: string
@@ -330,8 +350,9 @@ const FORBIDDEN_LIVE_STATE_KEYS: ReadonlySet<string> = new Set([
 ])
 
 // Credential-value pattern detectors assembled from non-matching fragments so
-// this validator never embeds a secret-shaped literal.
-const CREDENTIAL_URL_USERINFO_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/\s@]*:[^/\s@]*@/i
+// this validator never embeds a secret-shaped literal. Linear-time O(n) regexes
+// prevent polynomial backtracking on hostile input.
+const CREDENTIAL_URL_USERINFO_RE = /(?:^|[\s"'([<,:=])[a-z][a-z0-9+.-]*:\/\/[^/\s@]+@/i
 const CREDENTIAL_URL_QUERY_RE =
   /[?&](?:token|access_token|api_key|apikey|password|secret|auth|bearer)=/i
 const BEARER_VALUE_RE = /^\s*bearer\s+\S+/i
@@ -345,13 +366,22 @@ const KNOWN_SECRET_PREFIX_RE = new RegExp(
   ].join('|'),
 )
 
+function splitKeyToSnakeCase(key: string): string {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/[^A-Za-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase()
+}
+
 function isCredentialFieldName(key: string): boolean {
-  const lower = key.toLowerCase()
-  const compact = lower.replace(/[^a-z0-9]/g, '')
+  const snake = splitKeyToSnakeCase(key)
+  const compact = snake.replace(/_/g, '')
   if (FORBIDDEN_CREDENTIAL_TOKENS.has(compact)) {
     return true
   }
-  const tokens = lower.split(/[^a-z0-9]+/).filter((part) => part.length > 0)
+  const tokens = snake.split('_').filter((part) => part.length > 0)
   for (const token of tokens) {
     if (FORBIDDEN_CREDENTIAL_TOKENS.has(token)) {
       return true
@@ -361,7 +391,7 @@ function isCredentialFieldName(key: string): boolean {
 }
 
 function isLiveStateFieldName(key: string): boolean {
-  const normalized = key.toLowerCase().replace(/-/g, '_')
+  const normalized = splitKeyToSnakeCase(key)
   return FORBIDDEN_LIVE_STATE_KEYS.has(normalized)
 }
 
@@ -374,89 +404,121 @@ function containsForbiddenCredentialValue(value: string): boolean {
   )
 }
 
-function inspectRawValue(
+export interface RawObjectHygieneOptions {
+  readonly checkCredentialsAndLiveState: boolean
+}
+
+/**
+ * Cycle-safe, DAG-friendly raw input inspector shared by topology and snapshot
+ * parsers. Rejects genuine circular references, custom prototypes, and
+ * prototype-pollution property names (`__proto__`, `constructor`, `prototype`),
+ * and optionally enforces zero-credential and zero-live-state hygiene.
+ */
+export function inspectRawObjectHygiene(
   value: unknown,
-  path: string,
-  issues: TopologyValidationIssue[],
-  visited: WeakSet<object>,
-): void {
-  if (typeof value === 'string') {
-    if (containsForbiddenCredentialValue(value)) {
+  rootPath: string,
+  options: RawObjectHygieneOptions,
+): TopologyValidationIssue[] {
+  const issues: TopologyValidationIssue[] = []
+  const ancestors = new WeakSet<object>()
+  const verified = new WeakSet<object>()
+
+  const walk = (node: unknown, path: string): void => {
+    if (typeof node === 'string') {
+      if (options.checkCredentialsAndLiveState && containsForbiddenCredentialValue(node)) {
+        issues.push({
+          path,
+          code: 'forbidden_credential_value',
+          message:
+            'topology configuration must not contain credentials, tokens, or credential-bearing URLs',
+        })
+      }
+      return
+    }
+
+    if (node === null || typeof node !== 'object') {
+      return
+    }
+
+    if (ancestors.has(node)) {
       issues.push({
         path,
-        code: 'forbidden_credential_value',
-        message:
-          'topology configuration must not contain credentials, tokens, or credential-bearing URLs',
+        code: 'schema_violation',
+        message: 'circular object reference is not permitted',
       })
-    }
-    return
-  }
-
-  if (value === null || typeof value !== 'object') {
-    return
-  }
-
-  if (visited.has(value)) {
-    issues.push({
-      path,
-      code: 'schema_violation',
-      message: 'circular object reference is not permitted in topology configuration',
-    })
-    return
-  }
-  visited.add(value)
-
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      inspectRawValue(value[i], `${path}[${String(i)}]`, issues, visited)
-    }
-    return
-  }
-
-  const proto: unknown = Object.getPrototypeOf(value)
-  if (proto !== Object.prototype && proto !== null) {
-    issues.push({
-      path,
-      code: 'forbidden_prototype_key',
-      message: 'topology configuration must contain plain objects without custom prototypes',
-    })
-    return
-  }
-
-  const record = value as Record<string, unknown>
-  const ownKeys = Object.getOwnPropertyNames(record)
-
-  for (const key of ownKeys) {
-    const childPath = path === 'topology' ? key : `${path}.${key}`
-    if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
-      issues.push({
-        path: childPath,
-        code: 'forbidden_prototype_key',
-        message: `forbidden prototype property "${key}" is not permitted in topology configuration`,
-      })
-      continue
+      return
     }
 
-    if (isCredentialFieldName(key)) {
-      issues.push({
-        path: childPath,
-        code: 'forbidden_credential_field',
-        message: `credential or secret field "${key}" is forbidden in household topology configuration`,
-      })
-      continue
+    if (verified.has(node)) {
+      return
     }
 
-    if (isLiveStateFieldName(key)) {
-      issues.push({
-        path: childPath,
-        code: 'forbidden_live_state_field',
-        message: `live state or telemetry field "${key}" is forbidden in static household topology configuration`,
-      })
-      continue
-    }
+    ancestors.add(node)
+    const issuesBefore = issues.length
+    try {
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i += 1) {
+          walk(node[i], `${path}[${String(i)}]`)
+        }
+        return
+      }
 
-    inspectRawValue(record[key], childPath, issues, visited)
+      const proto: unknown = Object.getPrototypeOf(node)
+      if (proto !== Object.prototype && proto !== null) {
+        issues.push({
+          path,
+          code: 'forbidden_prototype_key',
+          message: 'input must contain plain objects without custom prototypes',
+        })
+        return
+      }
+
+      const record = node as Record<string, unknown>
+      const ownKeys = Object.getOwnPropertyNames(record)
+
+      for (const key of ownKeys) {
+        const childPath = path === rootPath ? key : `${path}.${key}`
+        if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+          issues.push({
+            path: childPath,
+            code: 'forbidden_prototype_key',
+            message: `forbidden prototype property "${key}" is not permitted`,
+          })
+          continue
+        }
+
+        if (options.checkCredentialsAndLiveState) {
+          if (isCredentialFieldName(key)) {
+            issues.push({
+              path: childPath,
+              code: 'forbidden_credential_field',
+              message: `credential or secret field "${key}" is forbidden in household topology configuration`,
+            })
+            continue
+          }
+
+          if (isLiveStateFieldName(key)) {
+            issues.push({
+              path: childPath,
+              code: 'forbidden_live_state_field',
+              message: `live state or telemetry field "${key}" is forbidden in static household topology configuration`,
+            })
+            continue
+          }
+        }
+
+        walk(record[key], childPath)
+      }
+    } finally {
+      ancestors.delete(node)
+      if (issues.length === issuesBefore) {
+        verified.add(node)
+      }
+    }
   }
+
+  walk(value, rootPath)
+  return issues
 }
 
 function checkDuplicateAliases(
@@ -684,12 +746,24 @@ function validateTopologyInvariants(
       }
     }
 
-    const minSensitivity = CAPABILITY_MINIMUM_SENSITIVITY[entity.capability_class]
-    if (SENSITIVITY_RANK[entity.sensitivity] < SENSITIVITY_RANK[minSensitivity]) {
+    const minByCapability = CAPABILITY_MINIMUM_SENSITIVITY[entity.capability_class]
+    const substrateDomain = extractSubstrateDomain(entity.substrate_entity_id)
+    const minBySubstrate: ResourceSensitivityT = SENSITIVE_SUBSTRATE_DOMAIN_SET.has(substrateDomain)
+      ? 'household-sensitive'
+      : 'non-sensitive'
+    const requiredMinSensitivity =
+      SENSITIVITY_RANK[minByCapability] >= SENSITIVITY_RANK[minBySubstrate]
+        ? minByCapability
+        : minBySubstrate
+    if (SENSITIVITY_RANK[entity.sensitivity] < SENSITIVITY_RANK[requiredMinSensitivity]) {
+      const reason =
+        SENSITIVITY_RANK[minByCapability] >= SENSITIVITY_RANK[minBySubstrate]
+          ? `capability_class "${entity.capability_class}"`
+          : `sensitive substrate domain "${substrateDomain}"`
       issues.push({
         path: `${basePath}.sensitivity`,
         code: 'sensitivity_floor_violation',
-        message: `entity "${entity.id}" with capability_class "${entity.capability_class}" requires sensitivity at least "${minSensitivity}", got "${entity.sensitivity}"`,
+        message: `entity "${entity.id}" with ${reason} requires sensitivity at least "${requiredMinSensitivity}", got "${entity.sensitivity}"`,
       })
     }
 
@@ -714,6 +788,22 @@ function validateTopologyInvariants(
         code: 'device_missing_entities',
         message: `device "${device.id}" must have at least one mapped entity`,
       })
+    } else {
+      let maxEntitySensitivity = boundEntities[0]?.sensitivity ?? 'non-sensitive'
+      let maxEntityId = boundEntities[0]?.id ?? ''
+      for (const bound of boundEntities) {
+        if (SENSITIVITY_RANK[bound.sensitivity] > SENSITIVITY_RANK[maxEntitySensitivity]) {
+          maxEntitySensitivity = bound.sensitivity
+          maxEntityId = bound.id
+        }
+      }
+      if (SENSITIVITY_RANK[device.sensitivity] < SENSITIVITY_RANK[maxEntitySensitivity]) {
+        issues.push({
+          path: `${basePath}.sensitivity`,
+          code: 'device_sensitivity_below_entity',
+          message: `device "${device.id}" sensitivity "${device.sensitivity}" must be at least as high as bound entity "${maxEntityId}" sensitivity "${maxEntitySensitivity}"`,
+        })
+      }
     }
 
     if (device.primary_entity_id !== undefined) {
@@ -729,6 +819,12 @@ function validateTopologyInvariants(
           path: `${basePath}.primary_entity_id`,
           code: 'invalid_primary_entity',
           message: `device "${device.id}" primary_entity_id "${device.primary_entity_id}" must reference an entity with role "primary", got "${primary.role}"`,
+        })
+      } else if (primary.capability_class !== device.capability_class) {
+        issues.push({
+          path: `${basePath}.primary_entity_id`,
+          code: 'invalid_primary_entity',
+          message: `device "${device.id}" primary_entity_id "${device.primary_entity_id}" capability_class "${primary.capability_class}" must match device capability_class "${device.capability_class}"`,
         })
       }
     }
@@ -804,8 +900,9 @@ function deepFreeze<T>(value: T): T {
  * deterministic `TopologyValidationError`.
  */
 export function parseHouseholdTopology(raw: unknown): HouseholdTopology {
-  const securityIssues: TopologyValidationIssue[] = []
-  inspectRawValue(raw, 'topology', securityIssues, new WeakSet())
+  const securityIssues = inspectRawObjectHygiene(raw, 'topology', {
+    checkCredentialsAndLiveState: true,
+  })
 
   if (securityIssues.length > 0) {
     throw new TopologyValidationError(securityIssues)

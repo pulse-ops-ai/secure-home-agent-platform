@@ -169,6 +169,69 @@ describe('household topology schema and validation (issue #30)', () => {
       expect(err.issues.some((i) => i.code === 'entity_sensitivity_below_device')).toBe(true)
     })
 
+    it('rejects a device with lower sensitivity than any of its bound entities (B2)', () => {
+      const input = cloneSingleGarageInput()
+      const garageDevice = input.devices.find((d) => d.id === 'door:garage-main')
+      const garageCover = input.entities.find((e) => e.id === 'entity:garage-main-cover')
+      expect(garageDevice).toBeDefined()
+      expect(garageCover).toBeDefined()
+      if (garageDevice !== undefined && garageCover !== undefined) {
+        garageDevice.sensitivity = 'household-sensitive'
+        garageCover.sensitivity = 'high-risk'
+      }
+
+      const err = captureValidationError(() => parseHouseholdTopology(input))
+      expect(err.issues.some((i) => i.code === 'device_sensitivity_below_entity')).toBe(true)
+    })
+
+    it.each([
+      'cover.sneaky_garage',
+      'lock.sneaky_bolt',
+      'alarm_control_panel.sneaky_alarm',
+      'camera.sneaky_cam',
+      'person.sneaky_resident',
+      'device_tracker.sneaky_phone',
+    ])(
+      'rejects non-sensitive downgrade on sensitive substrate domain %s even when tagged capability:sensor (B2)',
+      (substrateEntityId) => {
+        const input: HouseholdTopologyInput = {
+          schema_version: TOPOLOGY_SCHEMA_VERSION,
+          homes: [{ id: 'home:test', name: 'Test Home', aliases: [] }],
+          areas: [{ id: 'area:test', home_id: 'home:test', name: 'Test Area', aliases: [] }],
+          devices: [
+            {
+              id: 'sensor:disguised',
+              home_id: 'home:test',
+              area_id: 'area:test',
+              name: 'Disguised Sensor',
+              aliases: [],
+              capability_class: 'capability:sensor',
+              sensitivity: 'non-sensitive',
+              primary_entity_id: 'entity:disguised',
+            },
+          ],
+          entities: [
+            {
+              id: 'entity:disguised',
+              home_id: 'home:test',
+              area_id: 'area:test',
+              device_id: 'sensor:disguised',
+              name: 'Disguised Entity',
+              aliases: [],
+              capability_class: 'capability:sensor',
+              sensitivity: 'non-sensitive',
+              substrate_entity_id: substrateEntityId,
+              role: 'primary',
+              priority: 0,
+            },
+          ],
+        }
+
+        const err = captureValidationError(() => parseHouseholdTopology(input))
+        expect(err.issues.some((i) => i.code === 'sensitivity_floor_violation')).toBe(true)
+      },
+    )
+
     it('allows explicit high-risk elevation on any device and entity', () => {
       const input = cloneSingleGarageInput()
       const lampDevice = input.devices.find((d) => d.id === 'light:living-room-lamp')
@@ -197,7 +260,11 @@ describe('household topology schema and validation (issue #30)', () => {
       ['authorization'].join(''),
       ['session', 'cookie'].join('_'),
       ['private', 'key'].join('_'),
-    ])('rejects credential field "%s" without echoing rejected value', (fieldName) => {
+      ['homeAssistant', 'Token'].join(''),
+      ['api', 'Key'].join(''),
+      ['client', 'Secret'].join(''),
+      ['private', 'Key'].join(''),
+    ])('rejects credential field "%s" without echoing rejected value (M3)', (fieldName) => {
       const sentinel = 'synthetic-never-echoed-credential-fixture'
       const raw = {
         ...cloneSingleGarageInput(),
@@ -207,10 +274,20 @@ describe('household topology schema and validation (issue #30)', () => {
       const err = captureValidationError(() => parseHouseholdTopology(raw))
       expect(err.issues.some((i) => i.code === 'forbidden_credential_field')).toBe(true)
       expect(err.message).not.toContain(sentinel)
+      expect(JSON.stringify(err.toProblemDetails())).not.toContain(sentinel)
     })
 
-    it('rejects credential-bearing URLs and token-shaped values anywhere in topology strings', () => {
+    it('rejects embedded credential URLs, token-only userinfo URLs, and token shapes in O(n) without echoing (B1)', () => {
       const credentialUrl = ['https://', 'admin', ':', 'syntheticpass', '@ha.local/api'].join('')
+      const embeddedCredUrl = [
+        'Garage ',
+        'https://',
+        'admin',
+        ':',
+        'syntheticpass',
+        '@ha.local',
+      ].join('')
+      const tokenOnlyUrl = ['https://', 'synthetictokpayload', '@ha.local/api'].join('')
       const queryCredUrl = ['https://ha.local/api?', 'access', '_', 'token', '=syntheticval'].join(
         '',
       )
@@ -219,7 +296,14 @@ describe('household topology schema and validation (issue #30)', () => {
         '',
       )
 
-      for (const badValue of [credentialUrl, queryCredUrl, bearerVal, jwtLikeVal]) {
+      for (const badValue of [
+        credentialUrl,
+        embeddedCredUrl,
+        tokenOnlyUrl,
+        queryCredUrl,
+        bearerVal,
+        jwtLikeVal,
+      ]) {
         const input = cloneSingleGarageInput()
         const home = input.homes[0]
         if (home !== undefined) {
@@ -228,7 +312,29 @@ describe('household topology schema and validation (issue #30)', () => {
         const err = captureValidationError(() => parseHouseholdTopology(input))
         expect(err.issues.some((i) => i.code === 'forbidden_credential_value')).toBe(true)
         expect(err.message).not.toContain(badValue)
+        expect(JSON.stringify(err.toProblemDetails())).not.toContain(badValue)
       }
+
+      // Negative controls: plain emails and URLs with '@' in the path are not credential URLs
+      const benign = cloneSingleGarageInput()
+      const benignHome = benign.homes[0]
+      if (benignHome !== undefined) {
+        benignHome.aliases = ['contact@example.com', 'https://example.com/@household']
+      }
+      expect(parseHouseholdTopology(benign).homes[0]?.aliases).toContain('contact@example.com')
+
+      // Linear-time ReDoS guard: 50k-char colon-heavy URL-like string must fail fast (<250ms)
+      const redosPayload = `http://${':'.repeat(25_000)}host`
+      const redosInput = cloneSingleGarageInput()
+      const redosHome = redosInput.homes[0]
+      if (redosHome !== undefined) {
+        redosHome.aliases = [redosPayload]
+      }
+      const startMs = performance.now()
+      const redosErr = captureValidationError(() => parseHouseholdTopology(redosInput))
+      const elapsedMs = performance.now() - startMs
+      expect(elapsedMs).toBeLessThan(250)
+      expect(redosErr.issues.length).toBeGreaterThan(0)
     })
 
     it.each([
@@ -242,20 +348,28 @@ describe('household topology schema and validation (issue #30)', () => {
       'battery_level',
       'attributes',
       'freshness',
-    ])('rejects live-state / telemetry field "%s" inside device or entity records', (fieldName) => {
-      const input = cloneSingleGarageInput()
-      const firstDevice = input.devices[0] as unknown as Record<string, unknown>
-      const mutated = {
-        ...input,
-        devices: [
-          { ...firstDevice, ...Object.fromEntries([[fieldName, 'open']]) },
-          ...input.devices.slice(1),
-        ],
-      }
+      'currentState',
+      'liveState',
+      'lastUpdated',
+      'batteryLevel',
+      'isOpen',
+    ])(
+      'rejects live-state / telemetry field "%s" inside device or entity records (M3)',
+      (fieldName) => {
+        const input = cloneSingleGarageInput()
+        const firstDevice = input.devices[0] as unknown as Record<string, unknown>
+        const mutated = {
+          ...input,
+          devices: [
+            { ...firstDevice, ...Object.fromEntries([[fieldName, 'open']]) },
+            ...input.devices.slice(1),
+          ],
+        }
 
-      const err = captureValidationError(() => parseHouseholdTopology(mutated))
-      expect(err.issues.some((i) => i.code === 'forbidden_live_state_field')).toBe(true)
-    })
+        const err = captureValidationError(() => parseHouseholdTopology(mutated))
+        expect(err.issues.some((i) => i.code === 'forbidden_live_state_field')).toBe(true)
+      },
+    )
 
     it('rejects unknown extra fields via strict Zod schemas', () => {
       const input = cloneSingleGarageInput()
@@ -301,23 +415,71 @@ describe('household topology schema and validation (issue #30)', () => {
       circular['self'] = circular
       const circularErr = captureValidationError(() => parseHouseholdTopology(circular))
       expect(circularErr.issues.some((i) => i.code === 'schema_violation')).toBe(true)
+
+      // Shared non-circular DAG arrays (e.g. reused empty alias array) must pass cleanly (M2)
+      const sharedEmptyAliases: string[] = []
+      const dagInput = cloneSingleGarageInput()
+      for (const home of dagInput.homes) {
+        home.aliases = sharedEmptyAliases
+      }
+      for (const area of dagInput.areas) {
+        area.aliases = sharedEmptyAliases
+      }
+      for (const device of dagInput.devices) {
+        device.aliases = sharedEmptyAliases
+      }
+      for (const entity of dagInput.entities) {
+        entity.aliases = sharedEmptyAliases
+      }
+      expect(parseHouseholdTopology(dagInput).devices).toHaveLength(7)
     })
   })
 
   describe('referential integrity, uniqueness, and provider-neutral identity', () => {
-    it('rejects raw Home Assistant entity IDs used as canonical platform IDs', () => {
-      const input = cloneSingleGarageInput()
-      const garage = input.devices.find((d) => d.id === 'door:garage-main')
-      const cover = input.entities.find((e) => e.id === 'entity:garage-main-cover')
-      const contact = input.entities.find((e) => e.id === 'entity:garage-main-contact')
+    it('rejects any raw <domain>.<object_id> substrate ID as canonical ID while allowing colon-namespaced IDs with dots (M5)', () => {
+      for (const badCanonicalId of [
+        'cover.main_garage_door',
+        'fan.bedroom_fan',
+        'media_player.living_room_tv',
+      ]) {
+        const input = cloneSingleGarageInput()
+        const garage = input.devices.find((d) => d.id === 'door:garage-main')
+        const cover = input.entities.find((e) => e.id === 'entity:garage-main-cover')
+        const contact = input.entities.find((e) => e.id === 'entity:garage-main-contact')
+        if (garage !== undefined && cover !== undefined && contact !== undefined) {
+          garage.id = badCanonicalId
+          cover.device_id = badCanonicalId
+          contact.device_id = badCanonicalId
+        }
+
+        const err = captureValidationError(() => parseHouseholdTopology(input))
+        expect(err.issues.some((i) => i.code === 'substrate_id_as_canonical_id')).toBe(true)
+      }
+
+      // Colon-namespaced PlatformResourceId containing dots remains valid
+      const dottedCanonical = cloneSingleGarageInput()
+      const garage = dottedCanonical.devices.find((d) => d.id === 'door:garage-main')
+      const cover = dottedCanonical.entities.find((e) => e.id === 'entity:garage-main-cover')
+      const contact = dottedCanonical.entities.find((e) => e.id === 'entity:garage-main-contact')
       if (garage !== undefined && cover !== undefined && contact !== undefined) {
-        garage.id = 'cover.main_garage_door'
-        cover.device_id = 'cover.main_garage_door'
-        contact.device_id = 'cover.main_garage_door'
+        garage.id = 'door:garage.bay-1'
+        cover.device_id = 'door:garage.bay-1'
+        contact.device_id = 'door:garage.bay-1'
+      }
+      expect(
+        parseHouseholdTopology(dottedCanonical).devices.some((d) => d.id === 'door:garage.bay-1'),
+      ).toBe(true)
+    })
+
+    it('rejects primary_entity_id whose capability_class differs from its parent device (B3)', () => {
+      const input = cloneSingleGarageInput()
+      const garageCover = input.entities.find((e) => e.id === 'entity:garage-main-cover')
+      if (garageCover !== undefined) {
+        garageCover.capability_class = 'capability:lighting'
       }
 
       const err = captureValidationError(() => parseHouseholdTopology(input))
-      expect(err.issues.some((i) => i.code === 'substrate_id_as_canonical_id')).toBe(true)
+      expect(err.issues.some((i) => i.code === 'invalid_primary_entity')).toBe(true)
     })
 
     it('rejects duplicate canonical IDs across resource collections', () => {

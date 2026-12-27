@@ -10,24 +10,19 @@ import { type HouseholdResourceRefT } from '@secure-home/contracts'
 import { z } from 'zod'
 
 import {
+  extractSubstrateDomain,
+  inspectRawObjectHygiene,
+  SENSITIVE_SUBSTRATE_DOMAIN_SET,
+  SENSITIVE_SUBSTRATE_DOMAINS,
   toHouseholdResourceRef,
   type HouseholdTopology,
+  type SensitiveSubstrateDomain,
   type TopologyArea,
   type TopologyDevice,
+  type TopologyValidationIssue,
 } from './schema.js'
 
-export const SENSITIVE_SUBSTRATE_DOMAINS = [
-  'cover',
-  'lock',
-  'alarm_control_panel',
-  'camera',
-  'person',
-  'device_tracker',
-] as const
-
-export type SensitiveSubstrateDomain = (typeof SENSITIVE_SUBSTRATE_DOMAINS)[number]
-
-const SENSITIVE_SUBSTRATE_DOMAIN_SET: ReadonlySet<string> = new Set(SENSITIVE_SUBSTRATE_DOMAINS)
+export { SENSITIVE_SUBSTRATE_DOMAINS, type SensitiveSubstrateDomain }
 
 export const TOPOLOGY_DRIFT_KINDS = [
   'missing_entity',
@@ -75,13 +70,73 @@ export const SubstrateEntitySnapshotSchema = z.strictObject({
   original_name: z.string().min(1).max(128).nullable().optional(),
 })
 
-export const SubstrateRegistrySnapshotSchema = z.strictObject({
-  captured_at: z.iso.datetime(),
-  source: z.string().min(1).max(128).optional(),
-  areas: z.array(SubstrateAreaSnapshotSchema),
-  devices: z.array(SubstrateDeviceSnapshotSchema),
-  entities: z.array(SubstrateEntitySnapshotSchema),
-})
+export const SubstrateRegistrySnapshotSchema = z
+  .strictObject({
+    captured_at: z.iso.datetime(),
+    source: z.string().min(1).max(128).optional(),
+    areas: z.array(SubstrateAreaSnapshotSchema),
+    devices: z.array(SubstrateDeviceSnapshotSchema),
+    entities: z.array(SubstrateEntitySnapshotSchema),
+  })
+  .superRefine((snapshot, ctx) => {
+    const seenAreas = new Set<string>()
+    for (let i = 0; i < snapshot.areas.length; i += 1) {
+      const area = snapshot.areas[i]
+      if (area === undefined) continue
+      if (seenAreas.has(area.area_id)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['areas', i, 'area_id'],
+          message: `duplicate substrate area_id "${area.area_id}" in registry snapshot`,
+        })
+      } else {
+        seenAreas.add(area.area_id)
+      }
+    }
+
+    const seenDevices = new Set<string>()
+    for (let i = 0; i < snapshot.devices.length; i += 1) {
+      const device = snapshot.devices[i]
+      if (device === undefined) continue
+      if (seenDevices.has(device.device_id)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['devices', i, 'device_id'],
+          message: `duplicate substrate device_id "${device.device_id}" in registry snapshot`,
+        })
+      } else {
+        seenDevices.add(device.device_id)
+      }
+    }
+
+    const seenEntities = new Set<string>()
+    for (let i = 0; i < snapshot.entities.length; i += 1) {
+      const entity = snapshot.entities[i]
+      if (entity === undefined) continue
+      if (seenEntities.has(entity.entity_id)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['entities', i, 'entity_id'],
+          message: `duplicate substrate entity_id "${entity.entity_id}" in registry snapshot`,
+        })
+      } else {
+        seenEntities.add(entity.entity_id)
+      }
+    }
+  })
+
+export class SubstrateSnapshotValidationError extends Error {
+  public readonly issues: readonly TopologyValidationIssue[]
+
+  public constructor(issues: readonly TopologyValidationIssue[]) {
+    const summary = issues
+      .map((issue) => `${issue.path} [${issue.code}]: ${issue.message}`)
+      .join('; ')
+    super(`Invalid substrate registry snapshot: ${summary}`)
+    this.name = 'SubstrateSnapshotValidationError'
+    this.issues = Object.freeze([...issues])
+  }
+}
 
 export type SubstrateAreaSnapshot = Readonly<z.output<typeof SubstrateAreaSnapshotSchema>>
 export type SubstrateDeviceSnapshot = Readonly<z.output<typeof SubstrateDeviceSnapshotSchema>>
@@ -140,23 +195,35 @@ function compareFindings(a: TopologyDriftFinding, b: TopologyDriftFinding): numb
   return compareStrings(a.substrate_id, b.substrate_id)
 }
 
-function extractSubstrateDomain(entityId: string): string {
-  const dot = entityId.indexOf('.')
-  return dot === -1 ? '' : entityId.slice(0, dot)
-}
-
 /**
- * Validates an adapter-supplied substrate registry snapshot against the strict
- * Zod schema before drift evaluation.
+ * Validates an adapter-supplied substrate registry snapshot against prototype
+ * hygiene rules, strict Zod schemas, and duplicate ID constraints before drift
+ * evaluation.
  */
 export function parseSubstrateRegistrySnapshot(raw: unknown): SubstrateRegistrySnapshot {
-  const parsed = SubstrateRegistrySnapshotSchema.parse(raw)
+  const hygieneIssues = inspectRawObjectHygiene(raw, 'snapshot', {
+    checkCredentialsAndLiveState: false,
+  })
+  if (hygieneIssues.length > 0) {
+    throw new SubstrateSnapshotValidationError(hygieneIssues)
+  }
+
+  const parsed = SubstrateRegistrySnapshotSchema.safeParse(raw)
+  if (!parsed.success) {
+    const issues: TopologyValidationIssue[] = parsed.error.issues.map((issue) => ({
+      path: issue.path.length > 0 ? issue.path.join('.') : 'snapshot',
+      code: 'schema_violation',
+      message: issue.message,
+    }))
+    throw new SubstrateSnapshotValidationError(issues)
+  }
+
   return Object.freeze({
-    captured_at: parsed.captured_at,
-    ...(parsed.source !== undefined ? { source: parsed.source } : {}),
-    areas: Object.freeze(parsed.areas.map((area) => Object.freeze({ ...area }))),
-    devices: Object.freeze(parsed.devices.map((device) => Object.freeze({ ...device }))),
-    entities: Object.freeze(parsed.entities.map((entity) => Object.freeze({ ...entity }))),
+    captured_at: parsed.data.captured_at,
+    ...(parsed.data.source !== undefined ? { source: parsed.data.source } : {}),
+    areas: Object.freeze(parsed.data.areas.map((area) => Object.freeze({ ...area }))),
+    devices: Object.freeze(parsed.data.devices.map((device) => Object.freeze({ ...device }))),
+    entities: Object.freeze(parsed.data.entities.map((entity) => Object.freeze({ ...entity }))),
   })
 }
 
@@ -292,13 +359,24 @@ export function detectTopologyDrift(
       entity.role === 'primary' ||
       (parentDevice !== undefined && parentDevice.primary_entity_id === entity.id)
 
-    const disabledBy = snapEntity.disabled_by ?? null
+    const snapDeviceForEntity =
+      snapEntity.device_id !== undefined && snapEntity.device_id !== null
+        ? snapshotDevices.get(snapEntity.device_id)
+        : undefined
+
+    const entityDisabledBy = snapEntity.disabled_by ?? null
+    const deviceDisabledBy = snapDeviceForEntity?.disabled_by ?? null
+    const effectiveDisabledBy = entityDisabledBy ?? deviceDisabledBy
     const hiddenBy = snapEntity.hidden_by ?? null
-    if (disabledBy !== null || hiddenBy !== null) {
-      const isBreakingDisable = disabledBy !== null && isPrimary
+    if (effectiveDisabledBy !== null || hiddenBy !== null) {
+      const isBreakingDisable = effectiveDisabledBy !== null && isPrimary
       const severity: TopologyDriftSeverity = isBreakingDisable ? 'critical' : 'warning'
       const reasons: string[] = []
-      if (disabledBy !== null) reasons.push(`disabled_by="${disabledBy}"`)
+      if (entityDisabledBy !== null) {
+        reasons.push(`disabled_by="${entityDisabledBy}"`)
+      } else if (deviceDisabledBy !== null) {
+        reasons.push(`device_disabled_by="${deviceDisabledBy}"`)
+      }
       if (hiddenBy !== null) reasons.push(`hidden_by="${hiddenBy}"`)
       findings.push(
         Object.freeze({
@@ -334,10 +412,6 @@ export function detectTopologyDrift(
 
     const area = areasById.get(entity.area_id)
     if (area?.substrate_area_id !== undefined) {
-      const snapDeviceForEntity =
-        snapEntity.device_id !== undefined && snapEntity.device_id !== null
-          ? snapshotDevices.get(snapEntity.device_id)
-          : undefined
       const effectiveObservedArea = snapEntity.area_id ?? snapDeviceForEntity?.area_id ?? null
       if (effectiveObservedArea !== area.substrate_area_id) {
         findings.push(
@@ -357,7 +431,8 @@ export function detectTopologyDrift(
   }
 
   // 4. Unmapped sensitive entities newly discovered in substrate registry
-  for (const snapEntity of snapshot.entities) {
+  // Iterate deduplicated `snapshotEntities.values()` as defense-in-depth.
+  for (const snapEntity of snapshotEntities.values()) {
     if (mappedSubstrateEntityIds.has(snapEntity.entity_id)) {
       continue
     }
@@ -365,8 +440,14 @@ export function detectTopologyDrift(
     if (!SENSITIVE_SUBSTRATE_DOMAIN_SET.has(domain)) {
       continue
     }
+    const snapDeviceForEntity =
+      snapEntity.device_id !== undefined && snapEntity.device_id !== null
+        ? snapshotDevices.get(snapEntity.device_id)
+        : undefined
     const inactive =
-      (snapEntity.disabled_by ?? null) !== null || (snapEntity.hidden_by ?? null) !== null
+      (snapEntity.disabled_by ?? null) !== null ||
+      (snapDeviceForEntity?.disabled_by ?? null) !== null ||
+      (snapEntity.hidden_by ?? null) !== null
     const severity: TopologyDriftSeverity = inactive ? 'info' : 'warning'
     findings.push(
       Object.freeze({

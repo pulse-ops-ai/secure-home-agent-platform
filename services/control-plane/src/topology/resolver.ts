@@ -13,6 +13,7 @@
  *   the highest precedence tier.
  */
 import {
+  HouseholdResourceRef,
   type HouseholdResourceRefT,
   type PlatformResourceIdT,
   type ProblemDetailsT,
@@ -21,6 +22,7 @@ import { createProblemDetails, type ProblemCorrelation } from '@secure-home/erro
 
 import {
   normalizeTopologyLookupKey,
+  SENSITIVITY_RANK,
   toHouseholdResourceRef,
   type CapabilityClass,
   type HouseholdTopology,
@@ -304,9 +306,19 @@ function buildResolvedOutcome(
   const siblings = (index.entitiesByDeviceId.get(device.id) ?? []).filter(
     (candidate) => candidate.id !== entity.id,
   )
+  // Defense-in-depth (B2): projected resource sensitivity can never be lower
+  // than the resolved entity's declared sensitivity.
+  const effectiveResource: HouseholdResourceRefT =
+    SENSITIVITY_RANK[resource.sensitivity] < SENSITIVITY_RANK[entity.sensitivity]
+      ? HouseholdResourceRef.parse({
+          ...resource,
+          sensitivity: entity.sensitivity,
+        })
+      : resource
+
   return Object.freeze({
     outcome: 'resolved',
-    resource,
+    resource: effectiveResource,
     device,
     entity,
     matched_by: matchedBy,
@@ -320,13 +332,46 @@ function selectEntityForDevice(
   device: TopologyDevice,
   query: string,
   matchedBy: TopologyMatchSource,
-): TopologyResolvedResult | TopologyAmbiguousResult {
+  capabilityClass?: CapabilityClass,
+): TopologyResolutionResult {
+  const allDeviceEntities = index.entitiesByDeviceId.get(device.id) ?? []
+  const matchingEntities =
+    capabilityClass !== undefined
+      ? allDeviceEntities.filter((entity) => entity.capability_class === capabilityClass)
+      : allDeviceEntities
+
+  if (matchingEntities.length === 0) {
+    if (capabilityClass !== undefined) {
+      return Object.freeze({
+        outcome: 'not_found',
+        query,
+        reason_code: 'capability_mismatch',
+        detail: `Device "${device.id}" has no entity matching capability_class "${capabilityClass}".`,
+      })
+    }
+    return Object.freeze({
+      outcome: 'ambiguous',
+      query,
+      reason_code: 'multiple_primary_entities',
+      candidates: Object.freeze([]),
+      detail: `Device "${device.id}" has no selectable entity.`,
+    })
+  }
+
+  const projectResourceFor = (selected: TopologyEntity): HouseholdResourceRefT =>
+    selected.capability_class === device.capability_class
+      ? toHouseholdResourceRef(device)
+      : toHouseholdResourceRef(selected)
+
   if (device.primary_entity_id !== undefined) {
     const explicitPrimary = index.entitiesById.get(device.primary_entity_id)
-    if (explicitPrimary !== undefined) {
+    if (
+      explicitPrimary !== undefined &&
+      (capabilityClass === undefined || explicitPrimary.capability_class === capabilityClass)
+    ) {
       return buildResolvedOutcome(
         index,
-        toHouseholdResourceRef(device),
+        projectResourceFor(explicitPrimary),
         device,
         explicitPrimary,
         matchedBy,
@@ -334,9 +379,8 @@ function selectEntityForDevice(
     }
   }
 
-  const deviceEntities = index.entitiesByDeviceId.get(device.id) ?? []
-  const primaryEntities = deviceEntities.filter((entity) => entity.role === 'primary')
-  const pool = primaryEntities.length > 0 ? primaryEntities : deviceEntities
+  const primaryEntities = matchingEntities.filter((entity) => entity.role === 'primary')
+  const pool = primaryEntities.length > 0 ? primaryEntities : matchingEntities
 
   const sorted = [...pool].sort(compareEntitiesByPrecedence)
   const first = sorted[0]
@@ -363,7 +407,7 @@ function selectEntityForDevice(
     })
   }
 
-  return buildResolvedOutcome(index, toHouseholdResourceRef(device), device, first, matchedBy)
+  return buildResolvedOutcome(index, projectResourceFor(first), device, first, matchedBy)
 }
 
 function classifyAmbiguousMatches(
@@ -390,41 +434,49 @@ function resolveScopeFilters(
 
   if (homeQuery !== undefined) {
     const normalizedHome = normalizeTopologyLookupKey(homeQuery)
-    const homeMatches =
-      normalizedHome.length > 0 ? (index.homesByLookupKey.get(normalizedHome) ?? []) : []
-    if (homeMatches.length === 0) {
-      return {
-        error: Object.freeze({
-          outcome: 'not_found',
-          query: rawQuery,
-          reason_code: 'area_mismatch',
-          detail: `No configured home matches scope "${homeQuery}".`,
-        }),
-      }
-    }
-    if (homeMatches.length > 1) {
-      const candidates = sortCandidates(
-        homeMatches.map((match) =>
-          Object.freeze({
-            resource: toHouseholdResourceRef(match.item),
-            name: match.item.name,
-            matched_by: match.matchedBy,
+    const exactHome =
+      normalizedHome.length > 0
+        ? index.homesById.get(normalizedHome as PlatformResourceIdT)
+        : undefined
+    if (exactHome !== undefined) {
+      scopedHomeId = exactHome.id
+    } else {
+      const homeMatches =
+        normalizedHome.length > 0 ? (index.homesByLookupKey.get(normalizedHome) ?? []) : []
+      if (homeMatches.length === 0) {
+        return {
+          error: Object.freeze({
+            outcome: 'not_found',
+            query: rawQuery,
+            reason_code: 'area_mismatch',
+            detail: `No configured home matches scope "${homeQuery}".`,
           }),
-        ),
-      )
-      return {
-        error: Object.freeze({
-          outcome: 'ambiguous',
-          query: rawQuery,
-          reason_code: classifyAmbiguousMatches(homeMatches.map((m) => m.matchedBy)),
-          candidates,
-          detail: `Home scope "${homeQuery}" matched ${String(homeMatches.length)} homes.`,
-        }),
+        }
       }
-    }
-    const onlyHome = homeMatches[0]
-    if (onlyHome !== undefined) {
-      scopedHomeId = onlyHome.item.id
+      if (homeMatches.length > 1) {
+        const candidates = sortCandidates(
+          homeMatches.map((match) =>
+            Object.freeze({
+              resource: toHouseholdResourceRef(match.item),
+              name: match.item.name,
+              matched_by: match.matchedBy,
+            }),
+          ),
+        )
+        return {
+          error: Object.freeze({
+            outcome: 'ambiguous',
+            query: rawQuery,
+            reason_code: classifyAmbiguousMatches(homeMatches.map((m) => m.matchedBy)),
+            candidates,
+            detail: `Home scope "${homeQuery}" matched ${String(homeMatches.length)} homes.`,
+          }),
+        }
+      }
+      const onlyHome = homeMatches[0]
+      if (onlyHome !== undefined) {
+        scopedHomeId = onlyHome.item.id
+      }
     }
   }
 
@@ -432,48 +484,69 @@ function resolveScopeFilters(
 
   if (areaQuery !== undefined) {
     const normalizedArea = normalizeTopologyLookupKey(areaQuery)
-    const rawAreaMatches =
-      normalizedArea.length > 0 ? (index.areasByLookupKey.get(normalizedArea) ?? []) : []
-    const areaMatches =
-      scopedHomeId !== undefined
-        ? rawAreaMatches.filter((match) => match.item.home_id === scopedHomeId)
-        : rawAreaMatches
-
-    if (areaMatches.length === 0) {
-      return {
-        error: Object.freeze({
-          outcome: 'not_found',
-          query: rawQuery,
-          reason_code: 'area_mismatch',
-          detail: `No configured area matches scope "${areaQuery}".`,
-        }),
-      }
-    }
-    if (areaMatches.length > 1) {
-      const candidates = sortCandidates(
-        areaMatches.map((match) =>
-          Object.freeze({
-            resource: toHouseholdResourceRef(match.item),
-            name: match.item.name,
-            matched_by: match.matchedBy,
+    const exactArea =
+      normalizedArea.length > 0
+        ? index.areasById.get(normalizedArea as PlatformResourceIdT)
+        : undefined
+    if (exactArea !== undefined) {
+      if (scopedHomeId !== undefined && exactArea.home_id !== scopedHomeId) {
+        return {
+          error: Object.freeze({
+            outcome: 'not_found',
+            query: rawQuery,
+            reason_code: 'area_mismatch',
+            detail: `Area "${exactArea.id}" does not belong to home scope "${scopedHomeId}".`,
           }),
-        ),
-      )
-      return {
-        error: Object.freeze({
-          outcome: 'ambiguous',
-          query: rawQuery,
-          reason_code: classifyAmbiguousMatches(areaMatches.map((m) => m.matchedBy)),
-          candidates,
-          detail: `Area scope "${areaQuery}" matched ${String(areaMatches.length)} areas.`,
-        }),
+        }
       }
-    }
-    const onlyArea = areaMatches[0]
-    if (onlyArea !== undefined) {
-      scopedAreaId = onlyArea.item.id
+      scopedAreaId = exactArea.id
       if (scopedHomeId === undefined) {
-        scopedHomeId = onlyArea.item.home_id
+        scopedHomeId = exactArea.home_id
+      }
+    } else {
+      const rawAreaMatches =
+        normalizedArea.length > 0 ? (index.areasByLookupKey.get(normalizedArea) ?? []) : []
+      const areaMatches =
+        scopedHomeId !== undefined
+          ? rawAreaMatches.filter((match) => match.item.home_id === scopedHomeId)
+          : rawAreaMatches
+
+      if (areaMatches.length === 0) {
+        return {
+          error: Object.freeze({
+            outcome: 'not_found',
+            query: rawQuery,
+            reason_code: 'area_mismatch',
+            detail: `No configured area matches scope "${areaQuery}".`,
+          }),
+        }
+      }
+      if (areaMatches.length > 1) {
+        const candidates = sortCandidates(
+          areaMatches.map((match) =>
+            Object.freeze({
+              resource: toHouseholdResourceRef(match.item),
+              name: match.item.name,
+              matched_by: match.matchedBy,
+            }),
+          ),
+        )
+        return {
+          error: Object.freeze({
+            outcome: 'ambiguous',
+            query: rawQuery,
+            reason_code: classifyAmbiguousMatches(areaMatches.map((m) => m.matchedBy)),
+            candidates,
+            detail: `Area scope "${areaQuery}" matched ${String(areaMatches.length)} areas.`,
+          }),
+        }
+      }
+      const onlyArea = areaMatches[0]
+      if (onlyArea !== undefined) {
+        scopedAreaId = onlyArea.item.id
+        if (scopedHomeId === undefined) {
+          scopedHomeId = onlyArea.item.home_id
+        }
       }
     }
   }
@@ -580,18 +653,13 @@ export function resolveTopologyReference(
         detail: `Device "${exactDevice.id}" does not belong to the requested home/area scope.`,
       })
     }
-    if (
-      query.capabilityClass !== undefined &&
-      exactDevice.capability_class !== query.capabilityClass
-    ) {
-      return Object.freeze({
-        outcome: 'not_found',
-        query: rawReference,
-        reason_code: 'capability_mismatch',
-        detail: `Device "${exactDevice.id}" has capability_class "${exactDevice.capability_class}", expected "${query.capabilityClass}".`,
-      })
-    }
-    return selectEntityForDevice(index, exactDevice, rawReference, 'canonical_id')
+    return selectEntityForDevice(
+      index,
+      exactDevice,
+      rawReference,
+      'canonical_id',
+      query.capabilityClass,
+    )
   }
 
   // Exact normalized name / alias lookups
@@ -631,8 +699,10 @@ export function resolveTopologyReference(
       : locationEntityMatches
   const scopedDeviceMatches =
     query.capabilityClass !== undefined
-      ? locationDeviceMatches.filter(
-          (match) => match.item.capability_class === query.capabilityClass,
+      ? locationDeviceMatches.filter((match) =>
+          (index.entitiesByDeviceId.get(match.item.id) ?? []).some(
+            (entity) => entity.capability_class === query.capabilityClass,
+          ),
         )
       : locationDeviceMatches
 
@@ -724,7 +794,13 @@ export function resolveTopologyReference(
   if (scopedDeviceMatches.length === 1) {
     const onlyDevice = scopedDeviceMatches[0]
     if (onlyDevice !== undefined) {
-      return selectEntityForDevice(index, onlyDevice.item, rawReference, onlyDevice.matchedBy)
+      return selectEntityForDevice(
+        index,
+        onlyDevice.item,
+        rawReference,
+        onlyDevice.matchedBy,
+        query.capabilityClass,
+      )
     }
   }
 

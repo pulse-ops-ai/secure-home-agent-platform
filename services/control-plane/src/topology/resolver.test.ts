@@ -9,7 +9,11 @@ import {
   resolutionFailureToProblemDetails,
   resolveTopologyReference,
 } from './resolver.js'
-import { parseHouseholdTopology, TOPOLOGY_SCHEMA_VERSION } from './schema.js'
+import {
+  parseHouseholdTopology,
+  TOPOLOGY_SCHEMA_VERSION,
+  type HouseholdTopology,
+} from './schema.js'
 
 describe('deterministic household topology resolver (issue #30)', () => {
   describe('single-garage household fixture (AC #1)', () => {
@@ -401,6 +405,258 @@ describe('deterministic household topology resolver (issue #30)', () => {
       if (disambiguatedHome.outcome === 'resolved') {
         expect(disambiguatedHome.device.id).toBe('door:cabin-garage')
         expect(disambiguatedHome.substrate_entity_id).toBe('cover.cabin_garage')
+      }
+    })
+
+    it('enforces capabilityClass filter during device entity selection on multi-capability devices (B3)', () => {
+      const topology = parseHouseholdTopology({
+        schema_version: TOPOLOGY_SCHEMA_VERSION,
+        homes: [{ id: 'home:p', name: 'Home', aliases: [] }],
+        areas: [{ id: 'area:g', home_id: 'home:p', name: 'Garage', aliases: [] }],
+        devices: [
+          {
+            id: 'door:combo-unpinned',
+            home_id: 'home:p',
+            area_id: 'area:g',
+            name: 'Combo Opener Unpinned',
+            aliases: ['combo opener'],
+            capability_class: 'capability:garage_door',
+            sensitivity: 'household-sensitive',
+          },
+          {
+            id: 'door:combo-pinned',
+            home_id: 'home:p',
+            area_id: 'area:g',
+            name: 'Combo Opener Pinned',
+            aliases: ['pinned opener'],
+            capability_class: 'capability:garage_door',
+            sensitivity: 'household-sensitive',
+            primary_entity_id: 'entity:pinned-cover',
+          },
+        ],
+        entities: [
+          {
+            id: 'entity:combo-light',
+            home_id: 'home:p',
+            area_id: 'area:g',
+            device_id: 'door:combo-unpinned',
+            name: 'Combo Opener Bulb',
+            aliases: [],
+            capability_class: 'capability:lighting',
+            sensitivity: 'household-sensitive',
+            substrate_entity_id: 'light.combo_opener_bulb',
+            role: 'primary',
+            priority: 0,
+          },
+          {
+            id: 'entity:combo-cover',
+            home_id: 'home:p',
+            area_id: 'area:g',
+            device_id: 'door:combo-unpinned',
+            name: 'Combo Opener Door',
+            aliases: [],
+            capability_class: 'capability:garage_door',
+            sensitivity: 'household-sensitive',
+            substrate_entity_id: 'cover.combo_opener_door',
+            role: 'primary',
+            priority: 5,
+          },
+          {
+            id: 'entity:pinned-cover',
+            home_id: 'home:p',
+            area_id: 'area:g',
+            device_id: 'door:combo-pinned',
+            name: 'Pinned Opener Door',
+            aliases: [],
+            capability_class: 'capability:garage_door',
+            sensitivity: 'household-sensitive',
+            substrate_entity_id: 'cover.pinned_opener_door',
+            role: 'primary',
+            priority: 0,
+          },
+          {
+            id: 'entity:pinned-light',
+            home_id: 'home:p',
+            area_id: 'area:g',
+            device_id: 'door:combo-pinned',
+            name: 'Pinned Opener Bulb',
+            aliases: [],
+            capability_class: 'capability:lighting',
+            sensitivity: 'household-sensitive',
+            substrate_entity_id: 'light.pinned_opener_bulb',
+            role: 'secondary',
+            priority: 10,
+          },
+        ],
+      })
+
+      // Even though entity:combo-light has lower priority (0 < 5), capability:garage_door MUST select entity:combo-cover
+      const byCanonicalDoor = resolveTopologyReference(topology, {
+        reference: 'door:combo-unpinned',
+        capabilityClass: 'capability:garage_door',
+      })
+      expect(byCanonicalDoor.outcome).toBe('resolved')
+      if (byCanonicalDoor.outcome === 'resolved') {
+        expect(byCanonicalDoor.entity.id).toBe('entity:combo-cover')
+        expect(byCanonicalDoor.entity.capability_class).toBe('capability:garage_door')
+        expect(byCanonicalDoor.resource.capability_class).toBe('capability:garage_door')
+      }
+
+      const byAliasLight = resolveTopologyReference(topology, {
+        reference: 'pinned opener',
+        capabilityClass: 'capability:lighting',
+      })
+      expect(byAliasLight.outcome).toBe('resolved')
+      if (byAliasLight.outcome === 'resolved') {
+        expect(byAliasLight.entity.id).toBe('entity:pinned-light')
+        expect(byAliasLight.resource.capability_class).toBe('capability:lighting')
+      }
+
+      const unmatchedCapability = resolveTopologyReference(topology, {
+        reference: 'door:combo-unpinned',
+        capabilityClass: 'capability:lock',
+      })
+      expect(unmatchedCapability.outcome).toBe('not_found')
+      if (unmatchedCapability.outcome === 'not_found') {
+        expect(unmatchedCapability.reason_code).toBe('capability_mismatch')
+      }
+    })
+
+    it('prioritizes exact canonical home and area IDs in scope filters over colliding aliases (M4)', () => {
+      const topology = parseHouseholdTopology({
+        schema_version: TOPOLOGY_SCHEMA_VERSION,
+        homes: [
+          { id: 'home:alpha', name: 'Alpha Home', aliases: [] },
+          { id: 'home:beta', name: 'Beta Home', aliases: ['home:alpha'] },
+        ],
+        areas: [
+          { id: 'area:alpha-bay', home_id: 'home:alpha', name: 'Alpha Bay', aliases: [] },
+          {
+            id: 'area:beta-bay',
+            home_id: 'home:beta',
+            name: 'Beta Bay',
+            aliases: ['area:alpha-bay'],
+          },
+        ],
+        devices: [
+          {
+            id: 'door:alpha',
+            home_id: 'home:alpha',
+            area_id: 'area:alpha-bay',
+            name: 'Alpha Door',
+            aliases: ['bay door'],
+            capability_class: 'capability:garage_door',
+            sensitivity: 'household-sensitive',
+            primary_entity_id: 'entity:alpha-cover',
+          },
+          {
+            id: 'door:beta',
+            home_id: 'home:beta',
+            area_id: 'area:beta-bay',
+            name: 'Beta Door',
+            aliases: ['bay door'],
+            capability_class: 'capability:garage_door',
+            sensitivity: 'household-sensitive',
+            primary_entity_id: 'entity:beta-cover',
+          },
+        ],
+        entities: [
+          {
+            id: 'entity:alpha-cover',
+            home_id: 'home:alpha',
+            area_id: 'area:alpha-bay',
+            device_id: 'door:alpha',
+            name: 'Alpha Cover',
+            aliases: [],
+            capability_class: 'capability:garage_door',
+            sensitivity: 'household-sensitive',
+            substrate_entity_id: 'cover.alpha_bay',
+            role: 'primary',
+            priority: 0,
+          },
+          {
+            id: 'entity:beta-cover',
+            home_id: 'home:beta',
+            area_id: 'area:beta-bay',
+            device_id: 'door:beta',
+            name: 'Beta Cover',
+            aliases: [],
+            capability_class: 'capability:garage_door',
+            sensitivity: 'household-sensitive',
+            substrate_entity_id: 'cover.beta_bay',
+            role: 'primary',
+            priority: 0,
+          },
+        ],
+      })
+
+      const byCanonicalHome = resolveTopologyReference(topology, {
+        reference: 'bay door',
+        home: 'home:alpha',
+      })
+      expect(byCanonicalHome.outcome).toBe('resolved')
+      if (byCanonicalHome.outcome === 'resolved') {
+        expect(byCanonicalHome.device.id).toBe('door:alpha')
+      }
+
+      const byCanonicalArea = resolveTopologyReference(topology, {
+        reference: 'bay door',
+        area: 'area:alpha-bay',
+      })
+      expect(byCanonicalArea.outcome).toBe('resolved')
+      if (byCanonicalArea.outcome === 'resolved') {
+        expect(byCanonicalArea.device.id).toBe('door:alpha')
+      }
+
+      const mismatchedCanonicalScope = resolveTopologyReference(topology, {
+        reference: 'bay door',
+        home: 'home:beta',
+        area: 'area:alpha-bay',
+      })
+      expect(mismatchedCanonicalScope.outcome).toBe('not_found')
+      if (mismatchedCanonicalScope.outcome === 'not_found') {
+        expect(mismatchedCanonicalScope.reason_code).toBe('area_mismatch')
+      }
+    })
+
+    it('never downgrades projected resource sensitivity below entity sensitivity even on unvalidated input (B2 defense-in-depth)', () => {
+      const unvalidatedTopology: HouseholdTopology = {
+        schema_version: TOPOLOGY_SCHEMA_VERSION,
+        homes: [{ id: 'home:p', name: 'Home', aliases: [] }],
+        areas: [{ id: 'area:g', home_id: 'home:p', name: 'Garage', aliases: [] }],
+        devices: [
+          {
+            id: 'door:unvalidated',
+            home_id: 'home:p',
+            area_id: 'area:g',
+            name: 'Unvalidated Door',
+            aliases: ['unvalidated door'],
+            capability_class: 'capability:garage_door',
+            sensitivity: 'non-sensitive',
+            primary_entity_id: 'entity:unvalidated-cover',
+          },
+        ],
+        entities: [
+          {
+            id: 'entity:unvalidated-cover',
+            home_id: 'home:p',
+            area_id: 'area:g',
+            device_id: 'door:unvalidated',
+            name: 'Unvalidated Cover',
+            aliases: [],
+            capability_class: 'capability:garage_door',
+            sensitivity: 'high-risk',
+            substrate_entity_id: 'cover.unvalidated_door',
+            role: 'primary',
+            priority: 0,
+          },
+        ],
+      }
+
+      const result = resolveTopologyReference(unvalidatedTopology, 'unvalidated door')
+      expect(result.outcome).toBe('resolved')
+      if (result.outcome === 'resolved') {
+        expect(result.resource.sensitivity).toBe('high-risk')
       }
     })
   })
