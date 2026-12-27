@@ -44,6 +44,34 @@ Household control plane.
 | Household State | `src/household-state/` | Honest `unavailable` placeholder (`UnconfiguredHouseholdStateBoundary`); no Home Assistant client or persistence |
 | Authorization Port | `src/authorization/` | Separate module; PDP request excludes payloads/commands; `FailClosedAuthorizationPort` denies and audits every denial |
 | Audit Port | `src/audit/` | Separate contract from logging; `InMemoryAuditPort` explicitly marked `ephemeral_bootstrap_memory` until U11 |
+| Household Topology | `src/topology/` | Strict Zod canonical topology schema, mandatory sensitivity floors, zero-fuzzy deterministic resolver, and offline substrate registry drift detection (issue #30) |
+
+### Household Topology (`src/topology/`)
+
+The deterministic household topology module (GitHub issue #30) owns canonical,
+provider-neutral household identities (`home`, `area`, `device`, `entity`,
+`capability_class`) projected into `@secure-home/contracts`'s
+`HouseholdResourceRef`, while keeping Home Assistant identifiers isolated in
+mapping metadata (`substrate_entity_id`, `substrate_device_id`,
+`substrate_area_id`):
+
+- **Schema & hygiene (`schema.ts`):** Rejects unknown fields, prototype keys
+  (`__proto__`, `constructor`, `prototype`), credential/secret fields and
+  token-bearing values, live device state fields, broken referential integrity,
+  and any sensitivity downgrade of sensitive capability classes (`garage_door`,
+  `lock`, `alarm`, `camera`, `presence`, `access_history`) to `non-sensitive`.
+- **Deterministic resolution (`resolver.ts`):** Exact normalized lookup only
+  (trim, collapse internal ASCII whitespace, lowercase) backed by prototype-safe
+  `Map` indexes — zero fuzzy matching or model inference. Ambiguous aliases or
+  equal-priority primary entities return explicit `outcome: "ambiguous"` naming
+  every conflicting canonical candidate.
+- **Offline registry drift detection (`drift.ts`):** Compares a validated
+  topology against an immutable `SubstrateRegistrySnapshot` without mutating
+  configuration or contacting Home Assistant.
+
+See [`src/topology/README.md`](src/topology/README.md) for API usage and
+[`openspec/changes/household-topology/`](../../openspec/changes/household-topology/proposal.md)
+for the governing specification and assurance plan.
 
 ## What does not belong here
 
