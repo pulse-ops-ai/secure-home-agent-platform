@@ -1,0 +1,1260 @@
+import { type GarageDoorStateOutcomeT, type HouseholdResourceRefT } from '@secure-home/contracts'
+import { type StructuredLogger } from '@secure-home/logging'
+
+import {
+  assertValidAccessToken,
+  parseReadOnlyHomeAssistantConfig,
+  sanitizeHomeAssistantText,
+  type HomeAssistantTokenProvider,
+  type ReadOnlyHomeAssistantConfig,
+  type ReadOnlyHomeAssistantConfigInput,
+} from './credential.js'
+import {
+  normalizeGarageDoorState,
+  resolveHaObservedAt,
+  type CachedHaEntityState,
+  type HaConnectionState,
+} from './normalizer.js'
+import {
+  assertReadOnlyOutboundFrame,
+  parseHaAreaRegistryResult,
+  parseHaDeviceRegistryResult,
+  parseHaEntityRegistryDisplayResult,
+  parseHaInboundFrame,
+  parseHaStatesResult,
+  serializeReadOnlyOutboundMessage,
+  type HaAreaRegistryEntry,
+  type HaDeviceRegistryEntry,
+  type HaEntityRegistryDisplayEntry,
+  type HaEntityState,
+  type HaInboundFrame,
+  type ReadOnlyHaOutboundMessage,
+} from './protocol.js'
+
+const NODE_INSPECT_CUSTOM = Symbol.for('nodejs.util.inspect.custom')
+
+const WS_READY_STATE_OPEN = 1
+const WS_READY_STATE_CLOSED = 3
+
+export type HomeAssistantClientErrorCode =
+  | 'NOT_CONNECTED'
+  | 'CLIENT_CLOSED'
+  | 'CONNECT_TIMEOUT'
+  | 'AUTH_TIMEOUT'
+  | 'AUTH_INVALID'
+  | 'REQUEST_TIMEOUT'
+  | 'CONNECTION_LOST'
+  | 'COMMAND_REJECTED'
+  | 'PROTOCOL_ERROR'
+
+/**
+ * Typed error raised by `ReadOnlyHomeAssistantClient`. Error messages are
+ * sanitized and never include credentials or raw authorization payloads.
+ */
+export class HomeAssistantClientError extends Error {
+  public readonly code: HomeAssistantClientErrorCode
+  public readonly haErrorCode?: string
+
+  public constructor(code: HomeAssistantClientErrorCode, detail: string, haErrorCode?: string) {
+    super(`Home Assistant read-only client error (${code}): ${sanitizeHomeAssistantText(detail)}`)
+    this.name = 'HomeAssistantClientError'
+    this.code = code
+    if (haErrorCode !== undefined) {
+      this.haErrorCode = haErrorCode
+    }
+  }
+}
+
+export class HomeAssistantAuthenticationError extends HomeAssistantClientError {
+  public constructor(detail: string) {
+    super('AUTH_INVALID', detail)
+    this.name = 'HomeAssistantAuthenticationError'
+  }
+}
+
+export interface HaWebSocketMessageEvent {
+  readonly data: unknown
+}
+
+export interface HaWebSocketCloseEvent {
+  readonly code?: number
+  readonly reason?: string
+  readonly wasClean?: boolean
+}
+
+/**
+ * Minimal WebSocket transport seam satisfied natively by Node 24's global
+ * `WebSocket` and injectable in offline tests.
+ */
+export interface HaWebSocketLike {
+  readonly readyState: number
+  send(data: string): void
+  close(code?: number, reason?: string): void
+  addEventListener(type: 'open', listener: () => void): void
+  addEventListener(type: 'message', listener: (event: HaWebSocketMessageEvent) => void): void
+  addEventListener(type: 'close', listener: (event: HaWebSocketCloseEvent) => void): void
+  addEventListener(type: 'error', listener: (event: unknown) => void): void
+  removeEventListener(type: 'open', listener: () => void): void
+  removeEventListener(type: 'message', listener: (event: HaWebSocketMessageEvent) => void): void
+  removeEventListener(type: 'close', listener: (event: HaWebSocketCloseEvent) => void): void
+  removeEventListener(type: 'error', listener: (event: unknown) => void): void
+}
+
+export type HaWebSocketFactory = (url: string) => HaWebSocketLike
+
+export interface HaConnectionHealthSnapshot {
+  readonly state: HaConnectionState
+  readonly isHealthy: boolean
+  readonly haVersion?: string
+  readonly connectedSince?: string
+  readonly lastMessageAt?: string
+  readonly lastStateSyncAt?: string
+  readonly reconnectAttempts: number
+  readonly cachedEntityCount: number
+}
+
+export interface HaRegistrySnapshot {
+  readonly entities: readonly HaEntityRegistryDisplayEntry[]
+  readonly devices: readonly HaDeviceRegistryEntry[]
+  readonly areas: readonly HaAreaRegistryEntry[]
+  readonly fetchedAt: string
+}
+
+export interface HaStateChangeNotification {
+  readonly entityId: string
+  readonly previous?: CachedHaEntityState
+  readonly current?: CachedHaEntityState
+  readonly timeFired: string
+}
+
+export interface ReadOnlyHomeAssistantClientOptions {
+  readonly config: ReadOnlyHomeAssistantConfigInput
+  readonly logger?: StructuredLogger
+  readonly now?: () => Date
+  readonly webSocketFactory?: HaWebSocketFactory
+}
+
+interface PendingCommand {
+  readonly type: Exclude<ReadOnlyHaOutboundMessage['type'], 'auth'>
+  readonly resolve: (value: unknown) => void
+  readonly reject: (error: Error) => void
+  readonly timer: ReturnType<typeof setTimeout>
+}
+
+interface BufferedStateEvent {
+  readonly entityId: string
+  readonly newState: HaEntityState | null
+  readonly timeFired: string
+}
+
+interface ActiveSocketBindings {
+  readonly socket: HaWebSocketLike
+  readonly onOpen: () => void
+  readonly onMessage: (event: HaWebSocketMessageEvent) => void
+  readonly onClose: (event: HaWebSocketCloseEvent) => void
+  readonly onError: (event: unknown) => void
+}
+
+interface HandshakeWaiter {
+  readonly resolve: (haVersion?: string) => void
+  readonly reject: (error: Error) => void
+  readonly onOpen: () => void
+  authSent: boolean
+}
+
+function createNoopLogger(): StructuredLogger {
+  const logger: StructuredLogger = {
+    level: 'error',
+    service: 'home-assistant-readonly-client',
+    error(): void {},
+    warn(): void {},
+    info(): void {},
+    debug(): void {},
+    child(): StructuredLogger {
+      return logger
+    },
+    close(): Promise<void> {
+      return Promise.resolve()
+    },
+  }
+  return logger
+}
+
+function defaultWebSocketFactory(url: string): HaWebSocketLike {
+  return new WebSocket(url)
+}
+
+function isKnownPhysicalHaState(rawState: string): boolean {
+  const normalized = rawState.trim().toLowerCase()
+  return normalized !== 'unknown' && normalized !== 'unavailable' && normalized.length > 0
+}
+
+/**
+ * Strictly read-only Home Assistant WebSocket client confined to the governed
+ * `services/control-plane/src/home-assistant/` integration boundary (Issue #29).
+ *
+ * Security invariants:
+ * - Closed read-only command allowlist (`auth`, `ping`, `get_states`,
+ *   `subscribe_events[state_changed]`, `config/entity_registry/list_for_display`,
+ *   `config/device_registry/list`, `config/area_registry/list`) verified at
+ *   compile time and again at runtime right before every `socket.send(...)`.
+ * - No service calls, event firing, script execution, or generic `sendCommand`
+ *   surface exists anywhere on this class.
+ * - Credentials live exclusively behind a private `#credential` slot and are
+ *   never logged, echoed in errors, serialized, or exposed in health snapshots.
+ * - Fails closed on `auth_invalid` without reconnect loops.
+ */
+export class ReadOnlyHomeAssistantClient {
+  readonly #url: string
+  readonly #credential: HomeAssistantTokenProvider
+  readonly #config: Omit<ReadOnlyHomeAssistantConfig, 'credential'>
+  readonly #logger: StructuredLogger
+  readonly #now: () => Date
+  readonly #webSocketFactory: HaWebSocketFactory
+
+  #state: HaConnectionState = 'disconnected'
+  #activeBinding: ActiveSocketBindings | undefined
+  #handshakeWaiter: HandshakeWaiter | undefined
+  #connectPromise: Promise<void> | undefined
+  #closePromise: Promise<void> | undefined
+
+  #nextCommandId = 1
+  readonly #pendingCommands = new Map<number, PendingCommand>()
+  readonly #stateCache = new Map<string, CachedHaEntityState>()
+  readonly #lastKnownObservedAt = new Map<string, string>()
+
+  #stateSubscriptionId: number | undefined
+  #syncingInitialStates = false
+  #bufferedStateEvents: BufferedStateEvent[] = []
+
+  #haVersion: string | undefined
+  #connectedSince: string | undefined
+  #lastMessageAt: string | undefined
+  #lastStateSyncAt: string | undefined
+  #reconnectAttempts = 0
+
+  #heartbeatTimer: ReturnType<typeof setTimeout> | undefined
+  #reconnectTimer: ReturnType<typeof setTimeout> | undefined
+
+  readonly #stateListeners = new Set<(event: HaStateChangeNotification) => void>()
+  readonly #connectionListeners = new Set<(state: HaConnectionState) => void>()
+
+  public constructor(options: ReadOnlyHomeAssistantClientOptions) {
+    const parsed = parseReadOnlyHomeAssistantConfig(options.config)
+    this.#url = parsed.url
+    this.#credential = parsed.credential
+    const { credential: _omittedCredential, ...safeConfig } = parsed
+    this.#config = Object.freeze(safeConfig)
+    this.#logger = (options.logger ?? createNoopLogger()).child({
+      component: 'home-assistant-readonly',
+    })
+    this.#now = options.now ?? (() => new Date())
+    this.#webSocketFactory = options.webSocketFactory ?? defaultWebSocketFactory
+  }
+
+  public getHealth(): HaConnectionHealthSnapshot {
+    return Object.freeze({
+      state: this.#state,
+      isHealthy: this.#state === 'connected',
+      ...(this.#haVersion !== undefined ? { haVersion: this.#haVersion } : {}),
+      ...(this.#connectedSince !== undefined ? { connectedSince: this.#connectedSince } : {}),
+      ...(this.#lastMessageAt !== undefined ? { lastMessageAt: this.#lastMessageAt } : {}),
+      ...(this.#lastStateSyncAt !== undefined ? { lastStateSyncAt: this.#lastStateSyncAt } : {}),
+      reconnectAttempts: this.#reconnectAttempts,
+      cachedEntityCount: this.#stateCache.size,
+    })
+  }
+
+  public toJSON(): HaConnectionHealthSnapshot {
+    return this.getHealth()
+  }
+
+  public toString(): string {
+    return `ReadOnlyHomeAssistantClient(state=${this.#state})`
+  }
+
+  public [NODE_INSPECT_CUSTOM](): string {
+    return `ReadOnlyHomeAssistantClient(state=${this.#state}, cached=${String(this.#stateCache.size)})`
+  }
+
+  public onStateChanged(listener: (event: HaStateChangeNotification) => void): () => void {
+    this.#stateListeners.add(listener)
+    return () => {
+      this.#stateListeners.delete(listener)
+    }
+  }
+
+  public onConnectionStateChanged(listener: (state: HaConnectionState) => void): () => void {
+    this.#connectionListeners.add(listener)
+    return () => {
+      this.#connectionListeners.delete(listener)
+    }
+  }
+
+  public getCachedState(entityId: string): CachedHaEntityState | undefined {
+    return this.#stateCache.get(entityId)
+  }
+
+  public getAllCachedStates(): readonly CachedHaEntityState[] {
+    return Object.freeze(Array.from(this.#stateCache.values()))
+  }
+
+  public getLastKnownObservedAt(entityId: string): string | undefined {
+    return this.#lastKnownObservedAt.get(entityId)
+  }
+
+  /**
+   * Normalizes one or more cached garage-door entity states (plus connection
+   * health and freshness budget) into the canonical `@secure-home/contracts`
+   * `GarageDoorStateOutcome` schema.
+   */
+  public readGarageDoorState(
+    resource: HouseholdResourceRefT,
+    entityIds: string | readonly string[],
+  ): GarageDoorStateOutcomeT {
+    const ids = typeof entityIds === 'string' ? [entityIds] : entityIds
+    const readings: CachedHaEntityState[] = []
+    let latestKnownObservedAt: string | undefined
+    let latestKnownMs = Number.NEGATIVE_INFINITY
+
+    for (const entityId of ids) {
+      const cached = this.#stateCache.get(entityId)
+      if (cached !== undefined) {
+        readings.push(cached)
+      }
+      const priorObservedAt = this.#lastKnownObservedAt.get(entityId)
+      if (priorObservedAt !== undefined) {
+        const ms = Date.parse(priorObservedAt)
+        if (Number.isFinite(ms) && ms > latestKnownMs) {
+          latestKnownMs = ms
+          latestKnownObservedAt = priorObservedAt
+        }
+      }
+    }
+
+    return normalizeGarageDoorState({
+      resource,
+      readings,
+      connectionState: this.#state,
+      maxAgeSeconds: this.#config.maxAgeSeconds,
+      now: this.#now(),
+      ...(latestKnownObservedAt !== undefined
+        ? { lastKnownObservedAt: latestKnownObservedAt }
+        : {}),
+    })
+  }
+
+  public async connect(): Promise<void> {
+    if (this.#state === 'closed') {
+      throw new HomeAssistantClientError('CLIENT_CLOSED', 'client has already been closed')
+    }
+    if (this.#state === 'connected') {
+      return
+    }
+    if (this.#connectPromise !== undefined) {
+      return this.#connectPromise
+    }
+
+    this.#clearReconnectTimer()
+    const attempt = this.#establishConnection(false)
+    this.#connectPromise = attempt
+    try {
+      await attempt
+    } finally {
+      if (this.#connectPromise === attempt) {
+        this.#connectPromise = undefined
+      }
+    }
+  }
+
+  public async close(): Promise<void> {
+    if (this.#closePromise !== undefined) {
+      return this.#closePromise
+    }
+
+    const closing = (async () => {
+      this.#setConnectionState('closed')
+      this.#clearReconnectTimer()
+      this.#clearHeartbeatTimer()
+      this.#stateSubscriptionId = undefined
+      this.#syncingInitialStates = false
+      this.#bufferedStateEvents = []
+
+      const closeError = new HomeAssistantClientError('CLIENT_CLOSED', 'client closed')
+      this.#failHandshake(closeError)
+      this.#rejectAllPendingCommands(closeError)
+
+      const binding = this.#activeBinding
+      this.#activeBinding = undefined
+      if (binding !== undefined) {
+        await this.#closeSocketCleanly(binding)
+      }
+
+      this.#logger.info('home_assistant.closed')
+    })()
+
+    this.#closePromise = closing
+    return closing
+  }
+
+  public async ping(): Promise<void> {
+    this.#assertConnectedForPublicCall()
+    await this.#sendCommand({ type: 'ping' }, this.#config.heartbeatTimeoutMs)
+  }
+
+  public async refreshStates(): Promise<readonly CachedHaEntityState[]> {
+    this.#assertConnectedForPublicCall()
+    const rawResult = await this.#sendCommand({ type: 'get_states' }, this.#config.requestTimeoutMs)
+    const parsedStates = parseHaStatesResult(rawResult)
+    this.#applyStateSnapshot(parsedStates)
+    this.#lastStateSyncAt = this.#now().toISOString()
+    return this.getAllCachedStates()
+  }
+
+  public async getEntityRegistry(): Promise<readonly HaEntityRegistryDisplayEntry[]> {
+    this.#assertConnectedForPublicCall()
+    const rawResult = await this.#sendCommand(
+      { type: 'config/entity_registry/list_for_display' },
+      this.#config.requestTimeoutMs,
+    )
+    return parseHaEntityRegistryDisplayResult(rawResult)
+  }
+
+  public async getDeviceRegistry(): Promise<readonly HaDeviceRegistryEntry[]> {
+    this.#assertConnectedForPublicCall()
+    const rawResult = await this.#sendCommand(
+      { type: 'config/device_registry/list' },
+      this.#config.requestTimeoutMs,
+    )
+    return parseHaDeviceRegistryResult(rawResult)
+  }
+
+  public async getAreaRegistry(): Promise<readonly HaAreaRegistryEntry[]> {
+    this.#assertConnectedForPublicCall()
+    const rawResult = await this.#sendCommand(
+      { type: 'config/area_registry/list' },
+      this.#config.requestTimeoutMs,
+    )
+    return parseHaAreaRegistryResult(rawResult)
+  }
+
+  public async getRegistries(): Promise<HaRegistrySnapshot> {
+    this.#assertConnectedForPublicCall()
+    const [entities, devices, areas] = await Promise.all([
+      this.getEntityRegistry(),
+      this.getDeviceRegistry(),
+      this.getAreaRegistry(),
+    ])
+    return Object.freeze({
+      entities,
+      devices,
+      areas,
+      fetchedAt: this.#now().toISOString(),
+    })
+  }
+
+  // -------------------------------------------------------------------------
+  // Internal connection, handshake, sync, heartbeat, and reconnect machinery
+  // -------------------------------------------------------------------------
+
+  #isClosed(): boolean {
+    return this.#state === 'closed'
+  }
+
+  #setConnectionState(next: HaConnectionState): void {
+    if (this.#state === next) {
+      return
+    }
+    this.#state = next
+    for (const listener of this.#connectionListeners) {
+      try {
+        listener(next)
+      } catch {
+        // Isolate observer callback failures from connection state machine.
+      }
+    }
+  }
+
+  #assertConnectedForPublicCall(): void {
+    if (this.#state === 'closed') {
+      throw new HomeAssistantClientError('CLIENT_CLOSED', 'client is closed')
+    }
+    if (this.#state !== 'connected' || this.#activeBinding === undefined) {
+      throw new HomeAssistantClientError(
+        'NOT_CONNECTED',
+        `client is not connected (state=${this.#state})`,
+      )
+    }
+  }
+
+  async #establishConnection(isReconnect: boolean): Promise<void> {
+    if (this.#state === 'closed') {
+      throw new HomeAssistantClientError('CLIENT_CLOSED', 'client is closed')
+    }
+
+    this.#clearHeartbeatTimer()
+    this.#stateSubscriptionId = undefined
+    this.#syncingInitialStates = false
+    this.#bufferedStateEvents = []
+
+    if (this.#activeBinding !== undefined) {
+      const prior = this.#activeBinding
+      this.#activeBinding = undefined
+      this.#detachSocketListeners(prior)
+      try {
+        prior.socket.close(1000, 'replacing_connection')
+      } catch {
+        // Ignore close errors on stale sockets.
+      }
+    }
+
+    this.#setConnectionState(isReconnect ? 'reconnecting' : 'connecting')
+    this.#logger.info('home_assistant.connecting', {
+      reconnect: isReconnect,
+      attempt: this.#reconnectAttempts,
+    })
+
+    let socket: HaWebSocketLike
+    let socketCreationFailure: string | undefined
+    try {
+      socket = this.#webSocketFactory(this.#url)
+    } catch (error) {
+      socketCreationFailure = sanitizeHomeAssistantText(
+        error instanceof Error ? error.message : String(error),
+      )
+      socket = undefined as unknown as HaWebSocketLike
+    }
+    if (socketCreationFailure !== undefined) {
+      if (!isReconnect) {
+        this.#setConnectionState('disconnected')
+      }
+      throw new HomeAssistantClientError(
+        'CONNECTION_LOST',
+        `failed to open WebSocket transport: ${socketCreationFailure}`,
+      )
+    }
+
+    const binding = this.#attachSocket(socket)
+    this.#activeBinding = binding
+
+    let haVersion: string | undefined
+    try {
+      haVersion = await this.#runAuthHandshake(binding)
+      if (this.#isClosed() || this.#activeBinding !== binding) {
+        throw new HomeAssistantClientError('CLIENT_CLOSED', 'connection aborted during handshake')
+      }
+
+      // Subscribe to `state_changed` BEFORE snapshotting `get_states` and
+      // buffer incoming events until snapshot completes so no update is lost.
+      this.#syncingInitialStates = true
+      this.#bufferedStateEvents = []
+
+      const subscribeId = this.#allocateCommandId()
+      this.#stateSubscriptionId = subscribeId
+      await this.#sendCommandWithId(
+        binding,
+        {
+          id: subscribeId,
+          type: 'subscribe_events',
+          event_type: 'state_changed',
+        },
+        this.#config.requestTimeoutMs,
+      )
+
+      const rawStates = await this.#sendCommandOnBinding(
+        binding,
+        { type: 'get_states' },
+        this.#config.requestTimeoutMs,
+      )
+      const parsedStates = parseHaStatesResult(rawStates)
+      this.#applyStateSnapshot(parsedStates)
+
+      const buffered = this.#bufferedStateEvents
+      this.#bufferedStateEvents = []
+      this.#syncingInitialStates = false
+      for (const item of buffered) {
+        if (item.newState !== null) {
+          const existing = this.#stateCache.get(item.entityId)
+          if (existing !== undefined) {
+            const existingMs = Date.parse(existing.observedAt)
+            const candidateMs = Date.parse(resolveHaObservedAt(item.newState))
+            if (
+              Number.isFinite(existingMs) &&
+              Number.isFinite(candidateMs) &&
+              candidateMs < existingMs
+            ) {
+              continue
+            }
+          }
+        }
+        this.#applyStateChange(item.entityId, item.newState, item.timeFired)
+      }
+
+      if (this.#isClosed() || this.#activeBinding !== binding) {
+        throw new HomeAssistantClientError('CLIENT_CLOSED', 'connection closed during initial sync')
+      }
+
+      const nowIso = this.#now().toISOString()
+      this.#haVersion = haVersion
+      this.#connectedSince = nowIso
+      this.#lastStateSyncAt = nowIso
+      this.#reconnectAttempts = 0
+      this.#setConnectionState('connected')
+      this.#scheduleNextHeartbeat(binding)
+      this.#logger.info(isReconnect ? 'home_assistant.reconnected' : 'home_assistant.connected', {
+        ...(haVersion !== undefined ? { haVersion } : {}),
+        cachedEntityCount: this.#stateCache.size,
+      })
+    } catch (error) {
+      this.#syncingInitialStates = false
+      this.#bufferedStateEvents = []
+      this.#stateSubscriptionId = undefined
+      if (this.#activeBinding === binding) {
+        this.#activeBinding = undefined
+        this.#detachSocketListeners(binding)
+        try {
+          binding.socket.close(1000, 'handshake_failed')
+        } catch {
+          // Ignore transport close error during cleanup.
+        }
+      }
+      if (error instanceof HomeAssistantAuthenticationError) {
+        this.#setConnectionState('auth_failed')
+        this.#logger.error('home_assistant.auth.failed', {
+          code: error.code,
+        })
+      } else if (!this.#isClosed() && !isReconnect) {
+        this.#setConnectionState('disconnected')
+      }
+      throw error
+    }
+  }
+
+  #attachSocket(socket: HaWebSocketLike): ActiveSocketBindings {
+    const binding: ActiveSocketBindings = {
+      socket,
+      onOpen: () => {
+        if (this.#activeBinding !== binding) return
+        this.#handshakeWaiter?.onOpen()
+      },
+      onMessage: (event: HaWebSocketMessageEvent) => {
+        if (this.#activeBinding !== binding) return
+        this.#handleInboundMessage(binding, event.data)
+      },
+      onClose: (event: HaWebSocketCloseEvent) => {
+        if (this.#activeBinding !== binding) return
+        this.#handleSocketClosed(binding, event)
+      },
+      onError: () => {
+        if (this.#activeBinding !== binding) return
+        this.#logger.warn('home_assistant.transport.error')
+      },
+    }
+
+    socket.addEventListener('open', binding.onOpen)
+    socket.addEventListener('message', binding.onMessage)
+    socket.addEventListener('close', binding.onClose)
+    socket.addEventListener('error', binding.onError)
+    return binding
+  }
+
+  #detachSocketListeners(binding: ActiveSocketBindings): void {
+    binding.socket.removeEventListener('open', binding.onOpen)
+    binding.socket.removeEventListener('message', binding.onMessage)
+    binding.socket.removeEventListener('close', binding.onClose)
+    binding.socket.removeEventListener('error', binding.onError)
+  }
+
+  #closeSocketCleanly(binding: ActiveSocketBindings): Promise<void> {
+    this.#detachSocketListeners(binding)
+    if (binding.socket.readyState === WS_READY_STATE_CLOSED) {
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(safetyTimer)
+        binding.socket.removeEventListener('close', onClose)
+        binding.socket.removeEventListener('error', onError)
+        resolve()
+      }
+      const onClose = (): void => {
+        finish()
+      }
+      const onError = (): void => {
+        finish()
+      }
+      const safetyTimer = setTimeout(finish, 250)
+      safetyTimer.unref()
+      binding.socket.addEventListener('close', onClose)
+      binding.socket.addEventListener('error', onError)
+      try {
+        binding.socket.close(1000, 'client_closed')
+      } catch {
+        finish()
+      }
+    })
+  }
+
+  #runAuthHandshake(binding: ActiveSocketBindings): Promise<string | undefined> {
+    return new Promise<string | undefined>((resolve, reject) => {
+      let settled = false
+      let connectTimer: ReturnType<typeof setTimeout> | undefined
+      let authTimer: ReturnType<typeof setTimeout> | undefined
+
+      const cleanupTimers = (): void => {
+        if (connectTimer !== undefined) {
+          clearTimeout(connectTimer)
+          connectTimer = undefined
+        }
+        if (authTimer !== undefined) {
+          clearTimeout(authTimer)
+          authTimer = undefined
+        }
+      }
+
+      const settleResolve = (haVersion?: string): void => {
+        if (settled) return
+        settled = true
+        cleanupTimers()
+        if (this.#handshakeWaiter === waiter) {
+          this.#handshakeWaiter = undefined
+        }
+        resolve(haVersion)
+      }
+
+      const settleReject = (error: Error): void => {
+        if (settled) return
+        settled = true
+        cleanupTimers()
+        if (this.#handshakeWaiter === waiter) {
+          this.#handshakeWaiter = undefined
+        }
+        reject(error)
+      }
+
+      const startAuthTimer = (): void => {
+        if (connectTimer !== undefined) {
+          clearTimeout(connectTimer)
+          connectTimer = undefined
+        }
+        if (authTimer !== undefined) {
+          return
+        }
+        if (this.#state !== 'closed' && this.#state !== 'reconnecting') {
+          this.#setConnectionState('authenticating')
+        }
+        authTimer = setTimeout(() => {
+          settleReject(
+            new HomeAssistantClientError(
+              'AUTH_TIMEOUT',
+              `Home Assistant authentication handshake timed out after ${String(this.#config.authTimeoutMs)}ms`,
+            ),
+          )
+        }, this.#config.authTimeoutMs)
+        authTimer.unref()
+      }
+
+      const waiter: HandshakeWaiter = {
+        resolve: settleResolve,
+        reject: settleReject,
+        onOpen: () => {
+          startAuthTimer()
+        },
+        authSent: false,
+      }
+
+      this.#handshakeWaiter = waiter
+
+      if (binding.socket.readyState === WS_READY_STATE_OPEN) {
+        startAuthTimer()
+      } else {
+        connectTimer = setTimeout(() => {
+          settleReject(
+            new HomeAssistantClientError(
+              'CONNECT_TIMEOUT',
+              `Home Assistant WebSocket connect timed out after ${String(this.#config.connectTimeoutMs)}ms`,
+            ),
+          )
+        }, this.#config.connectTimeoutMs)
+        connectTimer.unref()
+      }
+    })
+  }
+
+  #failHandshake(error: Error): void {
+    const waiter = this.#handshakeWaiter
+    if (waiter !== undefined) {
+      this.#handshakeWaiter = undefined
+      waiter.reject(error)
+    }
+  }
+
+  async #sendAuthMessage(binding: ActiveSocketBindings): Promise<void> {
+    let authValue: string | undefined
+    let providerFailed = false
+
+    try {
+      const candidate = await this.#credential.getAccessToken()
+      authValue = assertValidAccessToken(candidate)
+    } catch {
+      // Never echo raw provider exception text into logs or thrown errors in
+      // case an external credential provider includes secret material directly.
+      providerFailed = true
+    }
+
+    if (providerFailed || authValue === undefined) {
+      this.#failHandshake(
+        new HomeAssistantAuthenticationError(
+          'credential provider failed to supply a valid access token',
+        ),
+      )
+      return
+    }
+
+    if (this.#state === 'closed' || this.#activeBinding !== binding) {
+      return
+    }
+
+    let sendFailure: string | undefined
+    try {
+      this.#sendValidatedFrame(binding.socket, {
+        type: 'auth',
+        access_token: authValue,
+      })
+    } catch (error) {
+      sendFailure = sanitizeHomeAssistantText(
+        error instanceof Error ? error.message : String(error),
+        authValue,
+      )
+    }
+
+    if (sendFailure !== undefined) {
+      this.#failHandshake(
+        new HomeAssistantClientError(
+          'CONNECTION_LOST',
+          `failed to transmit auth handshake frame: ${sendFailure}`,
+        ),
+      )
+    }
+  }
+
+  #handleInboundMessage(binding: ActiveSocketBindings, rawData: unknown): void {
+    if (typeof rawData !== 'string') {
+      this.#logger.warn('home_assistant.frame.non_text_ignored')
+      return
+    }
+
+    this.#lastMessageAt = this.#now().toISOString()
+
+    let frame: HaInboundFrame
+    let parseFailure: string | undefined
+    try {
+      frame = parseHaInboundFrame(rawData)
+    } catch (error) {
+      parseFailure = sanitizeHomeAssistantText(
+        error instanceof Error ? error.message : String(error),
+      )
+      frame = undefined as unknown as HaInboundFrame
+    }
+
+    if (parseFailure !== undefined) {
+      this.#logger.warn('home_assistant.frame.invalid', { detail: parseFailure })
+      return
+    }
+
+    switch (frame.type) {
+      case 'auth_required': {
+        const waiter = this.#handshakeWaiter
+        if (waiter !== undefined && !waiter.authSent) {
+          waiter.authSent = true
+          waiter.onOpen()
+          void this.#sendAuthMessage(binding)
+        }
+        break
+      }
+      case 'auth_ok': {
+        const waiter = this.#handshakeWaiter
+        if (waiter !== undefined) {
+          waiter.resolve(frame.ha_version)
+        }
+        break
+      }
+      case 'auth_invalid': {
+        const safeMessage =
+          frame.message !== undefined
+            ? sanitizeHomeAssistantText(frame.message)
+            : 'Home Assistant rejected authentication credentials'
+        this.#failHandshake(new HomeAssistantAuthenticationError(safeMessage))
+        break
+      }
+      case 'pong': {
+        const pending = this.#pendingCommands.get(frame.id)
+        if (pending !== undefined) {
+          clearTimeout(pending.timer)
+          this.#pendingCommands.delete(frame.id)
+          pending.resolve(undefined)
+        }
+        break
+      }
+      case 'result': {
+        const pending = this.#pendingCommands.get(frame.id)
+        if (pending === undefined) {
+          break
+        }
+        clearTimeout(pending.timer)
+        this.#pendingCommands.delete(frame.id)
+        if (frame.success) {
+          pending.resolve(frame.result)
+        } else {
+          const haCode = frame.error?.code ?? 'unknown_error'
+          const haMessage = frame.error?.message ?? 'Home Assistant rejected read-only command'
+          pending.reject(
+            new HomeAssistantClientError(
+              'COMMAND_REJECTED',
+              `command "${pending.type}" failed (${haCode}): ${haMessage}`,
+              haCode,
+            ),
+          )
+        }
+        break
+      }
+      case 'event': {
+        if (this.#stateSubscriptionId !== undefined && frame.id !== this.#stateSubscriptionId) {
+          break
+        }
+        if (this.#syncingInitialStates) {
+          this.#bufferedStateEvents.push({
+            entityId: frame.event.data.entity_id,
+            newState: frame.event.data.new_state,
+            timeFired: frame.event.time_fired,
+          })
+          break
+        }
+        this.#applyStateChange(
+          frame.event.data.entity_id,
+          frame.event.data.new_state,
+          frame.event.time_fired,
+        )
+        break
+      }
+      case 'ignored_event': {
+        this.#logger.debug('home_assistant.event.ignored', {
+          eventType: frame.eventType,
+        })
+        break
+      }
+    }
+  }
+
+  #handleSocketClosed(binding: ActiveSocketBindings, event: HaWebSocketCloseEvent): void {
+    this.#detachSocketListeners(binding)
+    this.#activeBinding = undefined
+    this.#clearHeartbeatTimer()
+    this.#stateSubscriptionId = undefined
+    this.#syncingInitialStates = false
+    this.#bufferedStateEvents = []
+
+    const lossError = new HomeAssistantClientError(
+      'CONNECTION_LOST',
+      `Home Assistant WebSocket closed (code=${String(event.code ?? 1006)})`,
+    )
+    this.#failHandshake(lossError)
+    this.#rejectAllPendingCommands(lossError)
+
+    if (this.#state === 'closed' || this.#state === 'auth_failed') {
+      return
+    }
+
+    const wasEstablished = this.#state === 'connected'
+    this.#logger.warn('home_assistant.disconnected', {
+      code: event.code ?? 1006,
+      wasClean: event.wasClean === true,
+      wasEstablished,
+    })
+
+    if (wasEstablished && this.#config.autoReconnect) {
+      this.#scheduleReconnect()
+    } else if (this.#state !== 'reconnecting') {
+      this.#setConnectionState('disconnected')
+    }
+  }
+
+  #scheduleNextHeartbeat(binding: ActiveSocketBindings): void {
+    this.#clearHeartbeatTimer()
+    if (this.#state !== 'connected' || this.#activeBinding !== binding) {
+      return
+    }
+    this.#heartbeatTimer = setTimeout(() => {
+      this.#heartbeatTimer = undefined
+      if (this.#state !== 'connected' || this.#activeBinding !== binding) {
+        return
+      }
+      void this.#sendCommandOnBinding(binding, { type: 'ping' }, this.#config.heartbeatTimeoutMs)
+        .then(() => {
+          this.#scheduleNextHeartbeat(binding)
+        })
+        .catch(() => {
+          if (this.#state !== 'connected' || this.#activeBinding !== binding) {
+            return
+          }
+          this.#logger.warn('home_assistant.heartbeat.failed')
+          this.#forceDropConnection(binding, 4000, 'heartbeat_timeout')
+        })
+    }, this.#config.heartbeatIntervalMs)
+    this.#heartbeatTimer.unref()
+  }
+
+  #forceDropConnection(binding: ActiveSocketBindings, code: number, reason: string): void {
+    if (this.#activeBinding !== binding) {
+      return
+    }
+    this.#detachSocketListeners(binding)
+    this.#activeBinding = undefined
+    this.#clearHeartbeatTimer()
+    this.#stateSubscriptionId = undefined
+    this.#rejectAllPendingCommands(
+      new HomeAssistantClientError('CONNECTION_LOST', `connection dropped: ${reason}`),
+    )
+    try {
+      binding.socket.close(code, reason)
+    } catch {
+      // Ignore transport errors while tearing down dead connection.
+    }
+    if (this.#state !== 'closed' && this.#state !== 'auth_failed') {
+      if (this.#config.autoReconnect) {
+        this.#scheduleReconnect()
+      } else {
+        this.#setConnectionState('disconnected')
+      }
+    }
+  }
+
+  #scheduleReconnect(): void {
+    this.#clearReconnectTimer()
+    if (this.#state === 'closed' || this.#state === 'auth_failed' || !this.#config.autoReconnect) {
+      return
+    }
+    if (
+      this.#config.reconnectMaxAttempts !== undefined &&
+      this.#reconnectAttempts >= this.#config.reconnectMaxAttempts
+    ) {
+      this.#setConnectionState('disconnected')
+      this.#logger.warn('home_assistant.reconnect.exhausted', {
+        attempts: this.#reconnectAttempts,
+      })
+      return
+    }
+
+    this.#reconnectAttempts += 1
+    const exponent = Math.min(this.#reconnectAttempts - 1, 20)
+    const delayMs = Math.min(
+      this.#config.reconnectMaxDelayMs,
+      this.#config.reconnectBaseDelayMs * 2 ** exponent,
+    )
+    this.#setConnectionState('reconnecting')
+    this.#logger.info('home_assistant.reconnect.scheduled', {
+      attempt: this.#reconnectAttempts,
+      delayMs,
+    })
+
+    this.#reconnectTimer = setTimeout(() => {
+      this.#reconnectTimer = undefined
+      if (this.#state === 'closed' || this.#state === 'auth_failed') {
+        return
+      }
+      void this.#establishConnection(true).catch((error: unknown) => {
+        if (this.#state === 'closed' || this.#state === 'auth_failed') {
+          return
+        }
+        if (error instanceof HomeAssistantAuthenticationError) {
+          this.#setConnectionState('auth_failed')
+          return
+        }
+        this.#logger.warn('home_assistant.reconnect.attempt_failed', {
+          attempt: this.#reconnectAttempts,
+          detail: sanitizeHomeAssistantText(error instanceof Error ? error.message : String(error)),
+        })
+        this.#scheduleReconnect()
+      })
+    }, delayMs)
+    this.#reconnectTimer.unref()
+  }
+
+  #clearHeartbeatTimer(): void {
+    if (this.#heartbeatTimer !== undefined) {
+      clearTimeout(this.#heartbeatTimer)
+      this.#heartbeatTimer = undefined
+    }
+  }
+
+  #clearReconnectTimer(): void {
+    if (this.#reconnectTimer !== undefined) {
+      clearTimeout(this.#reconnectTimer)
+      this.#reconnectTimer = undefined
+    }
+  }
+
+  #allocateCommandId(): number {
+    const id = this.#nextCommandId
+    this.#nextCommandId += 1
+    return id
+  }
+
+  #sendCommand(
+    command:
+      | { readonly type: 'ping' }
+      | { readonly type: 'get_states' }
+      | { readonly type: 'config/entity_registry/list_for_display' }
+      | { readonly type: 'config/device_registry/list' }
+      | { readonly type: 'config/area_registry/list' },
+    timeoutMs: number,
+  ): Promise<unknown> {
+    const binding = this.#activeBinding
+    if (binding === undefined) {
+      return Promise.reject(
+        new HomeAssistantClientError('NOT_CONNECTED', 'client has no active WebSocket connection'),
+      )
+    }
+    return this.#sendCommandOnBinding(binding, command, timeoutMs)
+  }
+
+  #sendCommandOnBinding(
+    binding: ActiveSocketBindings,
+    command:
+      | { readonly type: 'ping' }
+      | { readonly type: 'get_states' }
+      | { readonly type: 'config/entity_registry/list_for_display' }
+      | { readonly type: 'config/device_registry/list' }
+      | { readonly type: 'config/area_registry/list' },
+    timeoutMs: number,
+  ): Promise<unknown> {
+    const id = this.#allocateCommandId()
+    return this.#sendCommandWithId(binding, { id, type: command.type }, timeoutMs)
+  }
+
+  #sendCommandWithId(
+    binding: ActiveSocketBindings,
+    message: Exclude<ReadOnlyHaOutboundMessage, { readonly type: 'auth' }>,
+    timeoutMs: number,
+  ): Promise<unknown> {
+    return new Promise<unknown>((resolve, reject) => {
+      if (this.#state === 'closed') {
+        reject(new HomeAssistantClientError('CLIENT_CLOSED', 'client is closed'))
+        return
+      }
+      if (this.#activeBinding !== binding) {
+        reject(new HomeAssistantClientError('NOT_CONNECTED', 'connection is no longer active'))
+        return
+      }
+
+      const timer = setTimeout(() => {
+        this.#pendingCommands.delete(message.id)
+        reject(
+          new HomeAssistantClientError(
+            'REQUEST_TIMEOUT',
+            `read-only command "${message.type}" timed out after ${String(timeoutMs)}ms`,
+          ),
+        )
+      }, timeoutMs)
+      timer.unref()
+
+      this.#pendingCommands.set(message.id, {
+        type: message.type,
+        resolve,
+        reject,
+        timer,
+      })
+
+      let sendError: Error | undefined
+      try {
+        this.#sendValidatedFrame(binding.socket, message)
+      } catch (error) {
+        sendError =
+          error instanceof Error
+            ? error
+            : new HomeAssistantClientError('CONNECTION_LOST', String(error))
+      }
+
+      if (sendError !== undefined) {
+        clearTimeout(timer)
+        this.#pendingCommands.delete(message.id)
+        reject(sendError)
+      }
+    })
+  }
+
+  /**
+   * Single wire-egress choke point: every outbound frame is verified against
+   * the closed read-only command allowlist both structurally and on the final
+   * serialized JSON payload immediately before `socket.send(...)`.
+   */
+  #sendValidatedFrame(socket: HaWebSocketLike, message: ReadOnlyHaOutboundMessage): void {
+    const wireJson = serializeReadOnlyOutboundMessage(message)
+    assertReadOnlyOutboundFrame(wireJson)
+    socket.send(wireJson)
+  }
+
+  #rejectAllPendingCommands(error: Error): void {
+    for (const pending of this.#pendingCommands.values()) {
+      clearTimeout(pending.timer)
+      pending.reject(error)
+    }
+    this.#pendingCommands.clear()
+  }
+
+  #applyStateSnapshot(states: readonly HaEntityState[]): void {
+    const receivedAt = this.#now().toISOString()
+    this.#stateCache.clear()
+    for (const state of states) {
+      const observedAt = resolveHaObservedAt(state)
+      const entry: CachedHaEntityState = Object.freeze({
+        state,
+        observedAt,
+        receivedAt,
+      })
+      this.#stateCache.set(state.entity_id, entry)
+      if (isKnownPhysicalHaState(state.state)) {
+        this.#lastKnownObservedAt.set(state.entity_id, observedAt)
+      }
+    }
+  }
+
+  #applyStateChange(entityId: string, newState: HaEntityState | null, timeFired: string): void {
+    const previous = this.#stateCache.get(entityId)
+    let current: CachedHaEntityState | undefined
+
+    if (newState === null) {
+      this.#stateCache.delete(entityId)
+    } else {
+      const observedAt = resolveHaObservedAt(newState)
+      const receivedAt = this.#now().toISOString()
+      current = Object.freeze({
+        state: newState,
+        observedAt,
+        receivedAt,
+      })
+      this.#stateCache.set(entityId, current)
+      if (isKnownPhysicalHaState(newState.state)) {
+        this.#lastKnownObservedAt.set(entityId, observedAt)
+      }
+    }
+
+    const notification: HaStateChangeNotification = Object.freeze({
+      entityId,
+      ...(previous !== undefined ? { previous } : {}),
+      ...(current !== undefined ? { current } : {}),
+      timeFired,
+    })
+
+    for (const listener of this.#stateListeners) {
+      try {
+        listener(notification)
+      } catch {
+        // Isolate listener failures so state updates continue reliably.
+      }
+    }
+  }
+}

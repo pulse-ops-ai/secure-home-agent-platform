@@ -1,0 +1,837 @@
+import { Writable } from 'node:stream'
+import { inspect } from 'node:util'
+import { type HouseholdResourceRefT } from '@secure-home/contracts'
+import { createLogger, REDACTED_VALUE } from '@secure-home/logging'
+import { afterEach, describe, expect, expectTypeOf, it } from 'vitest'
+
+import {
+  HomeAssistantAuthenticationError,
+  HomeAssistantClientError,
+  ReadOnlyHomeAssistantClient,
+  type HaStateChangeNotification,
+} from './client.js'
+import {
+  HomeAssistantConfigurationError,
+  HomeAssistantCredentialBox,
+  parseReadOnlyHomeAssistantConfig,
+  type HomeAssistantTokenProvider,
+} from './credential.js'
+import { FakeHomeAssistantServer } from './fake-server.js'
+import { HA_READONLY_ADAPTER_DEPENDENCY, type HaConnectionState } from './normalizer.js'
+import {
+  assertReadOnlyOutboundFrame,
+  assertReadOnlyOutboundMessage,
+  READ_ONLY_HA_COMMAND_TYPES,
+  ReadOnlyProtocolViolationError,
+  type HaEntityState,
+  type ReadOnlyHaCommandType,
+} from './protocol.js'
+
+function buildSyntheticSentinel(suffix = '9f8e7d6c'): string {
+  return ['synthetic', 'ha', 'bearer', 'sentinel', suffix].join('-')
+}
+
+const GARAGE_RESOURCE: HouseholdResourceRefT = {
+  kind: 'device',
+  id: 'door:garage-main',
+  sensitivity: 'household-sensitive',
+  home_id: 'home:primary',
+  area_id: 'area:garage',
+  capability_class: 'capability:garage_door',
+}
+
+function createLogCapture(): {
+  readonly destination: Writable
+  readonly lines: () => readonly string[]
+  readonly rawText: () => string
+} {
+  const chunks: string[] = []
+  const destination = new Writable({
+    write(chunk: unknown, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+      chunks.push(
+        typeof chunk === 'string'
+          ? chunk
+          : Buffer.isBuffer(chunk)
+            ? chunk.toString('utf8')
+            : String(chunk),
+      )
+      callback()
+    },
+  })
+  return {
+    destination,
+    lines: () =>
+      chunks
+        .join('')
+        .split('\n')
+        .filter((line) => line.trim().length > 0),
+    rawText: () => chunks.join(''),
+  }
+}
+
+function makeHaState(
+  entityId: string,
+  state: string,
+  timestamp: string,
+  attributes: Readonly<Record<string, unknown>> = {},
+): HaEntityState {
+  return {
+    entity_id: entityId,
+    state,
+    attributes,
+    last_changed: timestamp,
+    last_updated: timestamp,
+  }
+}
+
+function waitForConnectionState(
+  client: ReadOnlyHomeAssistantClient,
+  target: HaConnectionState,
+  timeoutMs = 3_000,
+): Promise<void> {
+  if (client.getHealth().state === target) {
+    return Promise.resolve()
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      unsubscribe()
+      reject(
+        new Error(
+          `Timed out waiting for connection state "${target}" (current="${client.getHealth().state}")`,
+        ),
+      )
+    }, timeoutMs)
+    const unsubscribe = client.onConnectionStateChanged((next) => {
+      if (next === target) {
+        clearTimeout(timer)
+        unsubscribe()
+        resolve()
+      }
+    })
+  })
+}
+
+function waitForStateEvent(
+  client: ReadOnlyHomeAssistantClient,
+  predicate: (event: HaStateChangeNotification) => boolean,
+  timeoutMs = 3_000,
+): Promise<HaStateChangeNotification> {
+  return new Promise<HaStateChangeNotification>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      unsubscribe()
+      reject(new Error('Timed out waiting for state_changed notification'))
+    }, timeoutMs)
+    const unsubscribe = client.onStateChanged((event) => {
+      if (predicate(event)) {
+        clearTimeout(timer)
+        unsubscribe()
+        resolve(event)
+      }
+    })
+  })
+}
+
+const activeServers: FakeHomeAssistantServer[] = []
+const activeClients: ReadOnlyHomeAssistantClient[] = []
+
+afterEach(async () => {
+  while (activeClients.length > 0) {
+    const client = activeClients.pop()
+    if (client !== undefined) {
+      await client.close()
+    }
+  }
+  while (activeServers.length > 0) {
+    const server = activeServers.pop()
+    if (server !== undefined) {
+      await server.stop()
+    }
+  }
+})
+
+describe('strict read-only Home Assistant protocol enforcement (Issue #29)', () => {
+  it('enforces a closed compile-time command allowlist and exposes zero actuation methods', () => {
+    expectTypeOf<ReadOnlyHaCommandType>().toEqualTypeOf<
+      | 'auth'
+      | 'ping'
+      | 'get_states'
+      | 'subscribe_events'
+      | 'config/entity_registry/list_for_display'
+      | 'config/device_registry/list'
+      | 'config/area_registry/list'
+    >()
+
+    // Compile-time negative surface proof: no actuation or raw command APIs exist.
+    expectTypeOf<
+      'callService' extends keyof ReadOnlyHomeAssistantClient ? true : false
+    >().toEqualTypeOf<false>()
+    expectTypeOf<
+      'call_service' extends keyof ReadOnlyHomeAssistantClient ? true : false
+    >().toEqualTypeOf<false>()
+    expectTypeOf<
+      'actuate' extends keyof ReadOnlyHomeAssistantClient ? true : false
+    >().toEqualTypeOf<false>()
+    expectTypeOf<
+      'sendCommand' extends keyof ReadOnlyHomeAssistantClient ? true : false
+    >().toEqualTypeOf<false>()
+    expectTypeOf<
+      'fireEvent' extends keyof ReadOnlyHomeAssistantClient ? true : false
+    >().toEqualTypeOf<false>()
+    expectTypeOf<
+      'executeScript' extends keyof ReadOnlyHomeAssistantClient ? true : false
+    >().toEqualTypeOf<false>()
+    expectTypeOf<
+      'send' extends keyof ReadOnlyHomeAssistantClient ? true : false
+    >().toEqualTypeOf<false>()
+
+    // Runtime surface proof on prototype + instance.
+    const box = new HomeAssistantCredentialBox(buildSyntheticSentinel('proto'))
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url: 'ws://127.0.0.1:8123/api/websocket',
+        credential: box,
+      },
+    })
+    activeClients.push(client)
+
+    const exposedNames = new Set([
+      ...Object.keys(client),
+      ...Object.getOwnPropertyNames(Object.getPrototypeOf(client)),
+    ])
+    for (const forbidden of [
+      'callService',
+      'call_service',
+      'actuate',
+      'sendCommand',
+      'fireEvent',
+      'fire_event',
+      'executeScript',
+      'execute_script',
+      'send',
+      'sendRaw',
+      'request',
+    ]) {
+      expect(exposedNames.has(forbidden), `client must not expose ${forbidden}`).toBe(false)
+    }
+  })
+
+  it('runtime guard accepts only the closed read-only command allowlist and rejects all actuation/admin/arbitrary frames', () => {
+    const sentinel = buildSyntheticSentinel('guard')
+
+    // Valid allowlisted frames pass.
+    expect(assertReadOnlyOutboundMessage({ type: 'auth', access_token: sentinel }).type).toBe(
+      'auth',
+    )
+    expect(assertReadOnlyOutboundMessage({ id: 1, type: 'ping' }).type).toBe('ping')
+    expect(assertReadOnlyOutboundMessage({ id: 2, type: 'get_states' }).type).toBe('get_states')
+    expect(
+      assertReadOnlyOutboundMessage({
+        id: 3,
+        type: 'subscribe_events',
+        event_type: 'state_changed',
+      }).type,
+    ).toBe('subscribe_events')
+    expect(
+      assertReadOnlyOutboundMessage({ id: 4, type: 'config/entity_registry/list_for_display' })
+        .type,
+    ).toBe('config/entity_registry/list_for_display')
+    expect(assertReadOnlyOutboundMessage({ id: 5, type: 'config/device_registry/list' }).type).toBe(
+      'config/device_registry/list',
+    )
+    expect(assertReadOnlyOutboundMessage({ id: 6, type: 'config/area_registry/list' }).type).toBe(
+      'config/area_registry/list',
+    )
+
+    // Forbidden command types and mutations fail closed with ReadOnlyProtocolViolationError.
+    const forbiddenFrames: readonly unknown[] = [
+      { id: 10, type: 'call_service', domain: 'cover', service: 'open_cover' },
+      { id: 11, type: 'fire_event', event_type: 'custom_trigger' },
+      { id: 12, type: 'execute_script', sequence: [] },
+      { id: 13, type: 'config/entity_registry/list' }, // admin-only command
+      { id: 14, type: 'config/entity_registry/update', entity_id: 'cover.garage_main' },
+      { id: 15, type: 'subscribe_events' }, // unscoped wildcard subscription forbidden
+      { id: 16, type: 'subscribe_events', event_type: 'call_service' },
+      { id: 17, type: 'subscribe_events', event_type: '*' },
+      { id: 18, type: 'get_states', extra: 'disallowed' },
+      { id: 0, type: 'ping' },
+      { id: -1, type: 'ping' },
+      { type: 'auth', access_token: sentinel, extra: 'disallowed' },
+      null,
+      'call_service',
+    ]
+
+    for (const candidate of forbiddenFrames) {
+      expect(() => assertReadOnlyOutboundMessage(candidate)).toThrow(ReadOnlyProtocolViolationError)
+      expect(() => assertReadOnlyOutboundFrame(JSON.stringify(candidate))).toThrow(
+        ReadOnlyProtocolViolationError,
+      )
+    }
+
+    expect(() => assertReadOnlyOutboundFrame('{not-valid-json')).toThrow(
+      ReadOnlyProtocolViolationError,
+    )
+  })
+})
+
+describe('credential isolation and zero-leak regression guards (Issue #29 / U10)', () => {
+  it('redacts HomeAssistantCredentialBox across all serialization and inspection surfaces', () => {
+    const sentinel = buildSyntheticSentinel('box')
+    const box = new HomeAssistantCredentialBox(sentinel)
+
+    expect(Object.keys(box)).toEqual([])
+    expect(Object.entries(box)).toEqual([])
+    expect(Object.getOwnPropertyNames(box)).toEqual([])
+    expect(box.toString()).toBe(REDACTED_VALUE)
+    expect(box.toJSON()).toBe(REDACTED_VALUE)
+    expect(`${String(box)}`).toBe(REDACTED_VALUE)
+    expect(JSON.stringify({ credential: box })).toBe(`{"credential":"${REDACTED_VALUE}"}`)
+    expect(inspect(box)).toContain(REDACTED_VALUE)
+    expect(inspect(box)).not.toContain(sentinel)
+    expect(box.getAccessToken()).toBe(sentinel)
+
+    expect(() => new HomeAssistantCredentialBox('')).toThrow(HomeAssistantConfigurationError)
+    expect(() => new HomeAssistantCredentialBox('   ')).toThrow(HomeAssistantConfigurationError)
+    expect(() => new HomeAssistantCredentialBox(`${sentinel}\nheader`)).toThrow(
+      HomeAssistantConfigurationError,
+    )
+  })
+
+  it('rejects raw string credentials, embedded URL credentials, query parameters, and non-ws protocols without echoing secrets', () => {
+    const sentinel = buildSyntheticSentinel('url')
+    const box = new HomeAssistantCredentialBox(sentinel)
+
+    const badConfigs: readonly unknown[] = [
+      { url: 'ws://127.0.0.1:8123/api/websocket', credential: sentinel },
+      { url: `ws://user:${sentinel}@127.0.0.1:8123/api/websocket`, credential: box },
+      { url: `ws://127.0.0.1:8123/api/websocket?access=${sentinel}`, credential: box },
+      { url: `ws://127.0.0.1:8123/api/websocket#${sentinel}`, credential: box },
+      { url: 'http://127.0.0.1:8123/api/websocket', credential: box },
+      { url: 'https://127.0.0.1:8123/api/websocket', credential: box },
+      {
+        url: 'ws://127.0.0.1:8123/api/websocket',
+        credential: box,
+        reconnectBaseDelayMs: 500,
+        reconnectMaxDelayMs: 100,
+      },
+      {
+        url: 'ws://127.0.0.1:8123/api/websocket',
+        credential: box,
+        unknownSecretField: sentinel,
+      },
+    ]
+
+    for (const bad of badConfigs) {
+      let thrown: unknown
+      try {
+        parseReadOnlyHomeAssistantConfig(bad as never)
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown).toBeInstanceOf(HomeAssistantConfigurationError)
+      expect(String(thrown)).not.toContain(sentinel)
+    }
+  })
+
+  it('never leaks the bearer sentinel into logs, thrown errors, client serialization, health snapshots, or normalized outputs', async () => {
+    const sentinel = buildSyntheticSentinel('e2e-leak')
+    const capture = createLogCapture()
+    const logger = createLogger({
+      service: 'control-plane-test',
+      level: 'debug',
+      destination: capture.destination,
+    })
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [
+        makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:00.000+00:00', {
+          device_class: 'garage',
+        }),
+      ],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+        heartbeatIntervalMs: 5_000,
+      },
+      logger,
+      now: () => new Date('2026-08-06T12:00:10.000Z'),
+    })
+    activeClients.push(client)
+
+    await client.connect()
+    const health = client.getHealth()
+    const outcome = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    await client.close()
+
+    // Also test an auth_invalid run with a rejected sentinel and a throwing provider.
+    const rejectedSentinel = buildSyntheticSentinel('rejected-secret')
+    const badAuthClient = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(rejectedSentinel),
+      },
+      logger,
+    })
+    activeClients.push(badAuthClient)
+
+    let authError: unknown
+    try {
+      await badAuthClient.connect()
+    } catch (error) {
+      authError = error
+    }
+    expect(authError).toBeInstanceOf(HomeAssistantAuthenticationError)
+    await badAuthClient.close()
+
+    const leakyProviderSentinel = buildSyntheticSentinel('provider-throw')
+    const throwingProvider: HomeAssistantTokenProvider & { readonly rawNote: string } = {
+      rawNote: leakyProviderSentinel,
+      getAccessToken(): string {
+        throw new Error(`vault read failed: ${leakyProviderSentinel}`)
+      },
+    }
+    const parsedWithCustomProvider = parseReadOnlyHomeAssistantConfig({
+      url,
+      credential: throwingProvider,
+    })
+    expect(JSON.stringify(parsedWithCustomProvider)).not.toContain(leakyProviderSentinel)
+    expect(inspect(parsedWithCustomProvider)).not.toContain(leakyProviderSentinel)
+
+    const providerFailClient = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: throwingProvider,
+      },
+      logger,
+    })
+    activeClients.push(providerFailClient)
+
+    let providerError: unknown
+    try {
+      await providerFailClient.connect()
+    } catch (error) {
+      providerError = error
+    }
+    expect(providerError).toBeInstanceOf(HomeAssistantAuthenticationError)
+    await providerFailClient.close()
+    await logger.close()
+
+    const allDiagnostics = [
+      capture.rawText(),
+      JSON.stringify(client),
+      String(client),
+      inspect(client),
+      JSON.stringify(Object.keys(client)),
+      JSON.stringify(health),
+      JSON.stringify(outcome),
+      authError instanceof Error ? `${authError.message}\n${String(authError.cause ?? '')}` : '',
+      providerError instanceof Error
+        ? `${providerError.message}\n${String(providerError.cause ?? '')}`
+        : '',
+    ].join('\n')
+
+    expect(allDiagnostics).not.toContain(sentinel)
+    expect(allDiagnostics).not.toContain(rejectedSentinel)
+    expect(allDiagnostics).not.toContain(leakyProviderSentinel)
+  })
+})
+
+describe('ReadOnlyHomeAssistantClient end-to-end synthetic RFC 6455 WebSocket lifecycle', () => {
+  it('authenticates, fetches initial states, streams state_changed updates, reads non-admin registries, and only transmits allowlisted commands', async () => {
+    const sentinel = buildSyntheticSentinel('lifecycle')
+    let currentTimeMs = Date.parse('2026-08-06T12:00:10.000Z')
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      haVersion: '2026.4.1',
+      initialStates: [
+        makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:00.000+00:00', {
+          device_class: 'garage',
+          current_position: 0,
+        }),
+        makeHaState('binary_sensor.garage_main_reed', 'off', '2026-08-06T12:00:00.000+00:00', {
+          device_class: 'garage_door',
+        }),
+      ],
+      entityRegistry: {
+        entity_categories: { '0': 'config', '1': 'diagnostic' },
+        entities: [
+          {
+            ei: 'cover.garage_main',
+            di: 'dev-garage-1',
+            ai: 'area-garage',
+            en: 'Main Garage Door',
+            pl: 'esphome',
+            lb: ['garage', 'entry'],
+          },
+          {
+            ei: 'sensor.garage_rssi',
+            di: 'dev-garage-1',
+            ai: 'area-garage',
+            en: 'Garage WiFi RSSI',
+            pl: 'esphome',
+            ec: 1,
+            ha: true,
+          },
+        ],
+      },
+      deviceRegistry: [
+        {
+          id: 'dev-garage-1',
+          area_id: 'area-garage',
+          name: 'Ratgdo Garage Controller',
+          manufacturer: 'Paul Wieland',
+          model: 'ratgdo v2.5i',
+          sw_version: '2026.3.0',
+          labels: ['garage'],
+        },
+      ],
+      areaRegistry: [
+        {
+          area_id: 'area-garage',
+          name: 'Garage',
+          floor_id: 'floor-ground',
+          aliases: ['Main Garage', 'Car Bay'],
+          labels: ['perimeter'],
+        },
+      ],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+        maxAgeSeconds: 60,
+        heartbeatIntervalMs: 10_000,
+      },
+      now: () => new Date(currentTimeMs),
+    })
+    activeClients.push(client)
+
+    await client.connect()
+
+    const health = client.getHealth()
+    expect(health.state).toBe('connected')
+    expect(health.isHealthy).toBe(true)
+    expect(health.haVersion).toBe('2026.4.1')
+    expect(health.cachedEntityCount).toBe(2)
+    expect(health.reconnectAttempts).toBe(0)
+
+    // Initial state reads as known + fresh.
+    const initialOutcome = client.readGarageDoorState(GARAGE_RESOURCE, [
+      'cover.garage_main',
+      'binary_sensor.garage_main_reed',
+    ])
+    expect(initialOutcome.outcome).toBe('known')
+    if (initialOutcome.outcome === 'known') {
+      expect(initialOutcome.value.position).toBe('closed')
+      expect(initialOutcome.freshness.status).toBe('fresh')
+    }
+
+    // Advancing clock beyond maxAgeSeconds transitions freshness to stale without collapsing state.
+    currentTimeMs = Date.parse('2026-08-06T12:01:05.000Z')
+    const staleOutcome = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(staleOutcome.outcome).toBe('known')
+    if (staleOutcome.outcome === 'known') {
+      expect(staleOutcome.value.position).toBe('closed')
+      expect(staleOutcome.freshness.status).toBe('stale')
+    }
+
+    // Live state_changed push: cover transitions to partial open (fresh again).
+    currentTimeMs = Date.parse('2026-08-06T12:01:10.000Z')
+    const partialPromise = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_main' && ev.current?.state.state === 'open',
+    )
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'open', '2026-08-06T12:01:09.000+00:00', {
+        device_class: 'garage',
+        current_position: 42,
+      }),
+      '2026-08-06T12:01:09.500+00:00',
+    )
+    await partialPromise
+
+    const partialOutcome = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(partialOutcome.outcome).toBe('known')
+    if (partialOutcome.outcome === 'known') {
+      expect(partialOutcome.value.position).toBe('stopped_or_partial')
+      expect(partialOutcome.freshness.status).toBe('fresh')
+    }
+
+    // Companion reed sensor still says closed -> multi-sensor conflict yields ambiguous!
+    const conflictOutcome = client.readGarageDoorState(GARAGE_RESOURCE, [
+      'cover.garage_main',
+      'binary_sensor.garage_main_reed',
+    ])
+    expect(conflictOutcome.outcome).toBe('ambiguous')
+    if (conflictOutcome.outcome === 'ambiguous') {
+      expect(conflictOutcome.reason_code).toBe('conflicting_sensors')
+      expect(conflictOutcome.candidate_states).toEqual(['closed', 'stopped_or_partial'])
+    }
+
+    // Live transition to unavailable preserves last_known_observed_at without fabricating closure.
+    const unavailablePromise = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_main' && ev.current?.state.state === 'unavailable',
+    )
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'unavailable', '2026-08-06T12:01:20.000+00:00'),
+      '2026-08-06T12:01:20.000+00:00',
+    )
+    await unavailablePromise
+
+    const offlineOutcome = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(offlineOutcome.outcome).toBe('unavailable')
+    if (offlineOutcome.outcome === 'unavailable') {
+      expect(offlineOutcome.unavailable_dependency).toBe(HA_READONLY_ADAPTER_DEPENDENCY)
+      expect(offlineOutcome.reason_code).toBe('device_offline')
+      expect(offlineOutcome.last_known_observed_at).toBe('2026-08-06T12:01:09.000Z')
+    }
+
+    // Non-admin-safe registry snapshot reads + ping + refreshStates.
+    await client.ping()
+    const registries = await client.getRegistries()
+    expect(registries.entities).toEqual([
+      {
+        entityId: 'cover.garage_main',
+        deviceId: 'dev-garage-1',
+        areaId: 'area-garage',
+        name: 'Main Garage Door',
+        platform: 'esphome',
+        hidden: false,
+        labels: ['garage', 'entry'],
+      },
+      {
+        entityId: 'sensor.garage_rssi',
+        deviceId: 'dev-garage-1',
+        areaId: 'area-garage',
+        name: 'Garage WiFi RSSI',
+        platform: 'esphome',
+        entityCategory: 'diagnostic',
+        hidden: true,
+        labels: [],
+      },
+    ])
+    expect(registries.devices[0]?.id).toBe('dev-garage-1')
+    expect(registries.devices[0]?.areaId).toBe('area-garage')
+    expect(registries.areas[0]?.areaId).toBe('area-garage')
+    expect(registries.areas[0]?.aliases).toEqual(['Main Garage', 'Car Bay'])
+
+    const refreshed = await client.refreshStates()
+    expect(refreshed).toHaveLength(2)
+
+    // Verify EVERY transmitted wire command stayed strictly inside the closed allowlist.
+    const allowlist = new Set<string>(READ_ONLY_HA_COMMAND_TYPES)
+    const transmitted = server.getReceivedCommandTypes()
+    expect(transmitted.length).toBeGreaterThanOrEqual(7)
+    for (const commandType of transmitted) {
+      expect(allowlist.has(commandType), `unexpected wire command: ${commandType}`).toBe(true)
+    }
+    expect(transmitted).toContain('config/entity_registry/list_for_display')
+    expect(transmitted).not.toContain('config/entity_registry/list')
+
+    // Idempotent close cleanly tears down server connection with zero hanging handles.
+    await Promise.all([client.close(), client.close()])
+    expect(client.getHealth().state).toBe('closed')
+    await expect(client.ping()).rejects.toMatchObject({ code: 'CLIENT_CLOSED' })
+  })
+
+  it('fails closed on auth_invalid without entering a reconnect loop', async () => {
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [buildSyntheticSentinel('valid-only')],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(buildSyntheticSentinel('wrong')),
+        autoReconnect: true,
+        reconnectBaseDelayMs: 20,
+        reconnectMaxDelayMs: 40,
+      },
+    })
+    activeClients.push(client)
+
+    await expect(client.connect()).rejects.toBeInstanceOf(HomeAssistantAuthenticationError)
+    expect(client.getHealth().state).toBe('auth_failed')
+    expect(client.getHealth().isHealthy).toBe(false)
+
+    const outcome = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(outcome.outcome).toBe('unavailable')
+    if (outcome.outcome === 'unavailable') {
+      expect(outcome.reason_code).toBe('adapter_unavailable')
+      expect(outcome.unavailable_dependency).toBe(HA_READONLY_ADAPTER_DEPENDENCY)
+    }
+
+    // Confirm no background reconnect loop fires after auth_invalid.
+    await new Promise<void>((resolve) => setTimeout(resolve, 100))
+    expect(server.getTotalConnectionCount()).toBe(1)
+    expect(client.getHealth().state).toBe('auth_failed')
+  })
+
+  it('reconnects with bounded backoff after forced disconnect, reports unavailable in flight, refreshes state, and resubscribes', async () => {
+    const sentinel = buildSyntheticSentinel('reconnect')
+    let nowMs = Date.parse('2026-08-06T12:00:10.000Z')
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:00.000+00:00')],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+        autoReconnect: true,
+        reconnectBaseDelayMs: 40,
+        reconnectMaxDelayMs: 120,
+        heartbeatIntervalMs: 10_000,
+      },
+      now: () => new Date(nowMs),
+    })
+    activeClients.push(client)
+
+    await client.connect()
+    expect(server.getTotalConnectionCount()).toBe(1)
+
+    // Update server state to open right before forcing disconnect so reconnect sync must pick it up.
+    nowMs = Date.parse('2026-08-06T12:00:25.000Z')
+    server.setStates([makeHaState('cover.garage_main', 'open', '2026-08-06T12:00:24.000+00:00')])
+
+    const reconnectingPromise = waitForConnectionState(client, 'reconnecting')
+    server.dropAllConnections(1012, 'server_restart')
+    await reconnectingPromise
+
+    // While reconnecting, garage state must report unavailable with prior last_known_observed_at.
+    const duringDrop = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(duringDrop.outcome).toBe('unavailable')
+    if (duringDrop.outcome === 'unavailable') {
+      expect(duringDrop.reason_code).toBe('dependency_unreachable')
+      expect(duringDrop.unavailable_dependency).toBe(HA_READONLY_ADAPTER_DEPENDENCY)
+      expect(duringDrop.last_known_observed_at).toBe('2026-08-06T12:00:00.000Z')
+    }
+
+    // Wait for automatic reconnect and state refresh.
+    await waitForConnectionState(client, 'connected')
+    expect(server.getTotalConnectionCount()).toBeGreaterThanOrEqual(2)
+
+    const afterReconnect = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(afterReconnect.outcome).toBe('known')
+    if (afterReconnect.outcome === 'known') {
+      expect(afterReconnect.value.position).toBe('open')
+      expect(afterReconnect.freshness.status).toBe('fresh')
+    }
+
+    // Confirm state_changed subscription was re-established after reconnect.
+    nowMs = Date.parse('2026-08-06T12:00:35.000Z')
+    const postReconnectEvent = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_main' && ev.current?.state.state === 'closing',
+    )
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'closing', '2026-08-06T12:00:34.000+00:00'),
+      '2026-08-06T12:00:34.500+00:00',
+    )
+    await postReconnectEvent
+
+    const closingOutcome = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(closingOutcome.outcome).toBe('known')
+    if (closingOutcome.outcome === 'known') {
+      expect(closingOutcome.value.position).toBe('closing')
+    }
+  })
+
+  it('triggers reconnect on heartbeat ping timeout and fails closed if token was revoked before reconnect', async () => {
+    const sentinel = buildSyntheticSentinel('heartbeat')
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:00.000+00:00')],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+        heartbeatIntervalMs: 50,
+        heartbeatTimeoutMs: 40,
+        reconnectBaseDelayMs: 30,
+        reconnectMaxDelayMs: 60,
+      },
+    })
+    activeClients.push(client)
+
+    await client.connect()
+
+    // Simulate unresponsive server ignoring ping frames -> heartbeat fails -> reconnects.
+    server.setDropPings(true)
+    await waitForConnectionState(client, 'reconnecting')
+    server.setDropPings(false)
+    await waitForConnectionState(client, 'connected')
+    expect(server.getTotalConnectionCount()).toBeGreaterThanOrEqual(2)
+
+    // Now revoke token on server and force drop -> reconnect must hit auth_failed and stop.
+    server.setAcceptedTokens([buildSyntheticSentinel('rotated-new-token')])
+    const authFailedPromise = waitForConnectionState(client, 'auth_failed')
+    server.dropAllConnections(1012, 'credential_revoked')
+    await authFailedPromise
+
+    const connectionsAtFailure = server.getTotalConnectionCount()
+    await new Promise<void>((resolve) => setTimeout(resolve, 100))
+    expect(server.getTotalConnectionCount()).toBe(connectionsAtFailure)
+    expect(client.getHealth().state).toBe('auth_failed')
+  })
+
+  it('surfaces typed COMMAND_REJECTED errors when Home Assistant rejects a read-only registry call', async () => {
+    const sentinel = buildSyntheticSentinel('cmd-err')
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      commandErrors: {
+        'config/device_registry/list': {
+          code: 'unauthorized',
+          message: 'Unauthorized',
+        },
+      },
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+    })
+    activeClients.push(client)
+
+    await client.connect()
+
+    let thrown: unknown
+    try {
+      await client.getDeviceRegistry()
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown).toBeInstanceOf(HomeAssistantClientError)
+    if (thrown instanceof HomeAssistantClientError) {
+      expect(thrown.code).toBe('COMMAND_REJECTED')
+      expect(thrown.haErrorCode).toBe('unauthorized')
+    }
+  })
+})

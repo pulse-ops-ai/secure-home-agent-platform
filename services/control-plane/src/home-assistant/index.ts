@@ -1,0 +1,90 @@
+/**
+ * Strictly isolated, offline read-only Home Assistant TypeScript WebSocket
+ * client and canonical state normalizer (Issue #29).
+ *
+ * Placement: confined exclusively to `services/control-plane/src/home-assistant/`
+ * per ADR-0004, ADR-0012 §5, and `packages/README.md`. Live activation remains
+ * gated on U10 (Home Assistant credential strategy) and Issue #15.
+ */
+
+export {
+  HomeAssistantAuthenticationError,
+  HomeAssistantClientError,
+  ReadOnlyHomeAssistantClient,
+  type HaConnectionHealthSnapshot,
+  type HaRegistrySnapshot,
+  type HaStateChangeNotification,
+  type HaWebSocketCloseEvent,
+  type HaWebSocketFactory,
+  type HaWebSocketLike,
+  type HaWebSocketMessageEvent,
+  type HomeAssistantClientErrorCode,
+  type ReadOnlyHomeAssistantClientOptions,
+} from './client.js'
+export {
+  assertValidAccessToken,
+  HomeAssistantConfigurationError,
+  HomeAssistantCredentialBox,
+  isHomeAssistantTokenProvider,
+  parseReadOnlyHomeAssistantConfig,
+  sanitizeHomeAssistantText,
+  wrapTokenProvider,
+  type HomeAssistantConfigIssue,
+  type HomeAssistantTokenProvider,
+  type ReadOnlyHomeAssistantConfig,
+  type ReadOnlyHomeAssistantConfigInput,
+} from './credential.js'
+export {
+  buildProblemDetailsForGarageDoorOutcome,
+  buildWarningsForGarageDoorOutcome,
+  computeStateFreshnessStatus,
+  HA_CONNECTION_STATES,
+  HA_READONLY_ADAPTER_DEPENDENCY,
+  normalizeGarageDoorState,
+  resolveHaObservedAt,
+  type CachedHaEntityState,
+  type HaConnectionState,
+  type NormalizeGarageDoorStateInput,
+} from './normalizer.js'
+export {
+  ALLOWED_HA_EVENT_SUBSCRIPTIONS,
+  assertReadOnlyOutboundFrame,
+  assertReadOnlyOutboundMessage,
+  HaEntityIdSchema,
+  HaEntityStateSchema,
+  HaProtocolParseError,
+  HaResultErrorSchema,
+  normalizeHaTimestampToUtcIso,
+  parseHaAreaRegistryResult,
+  parseHaDeviceRegistryResult,
+  parseHaEntityRegistryDisplayResult,
+  parseHaInboundFrame,
+  parseHaStatesResult,
+  READ_ONLY_HA_COMMAND_TYPES,
+  ReadOnlyProtocolViolationError,
+  serializeReadOnlyOutboundMessage,
+  type AllowedHaEventSubscription,
+  type HaAreaRegistryEntry,
+  type HaAreaRegistryOutboundMessage,
+  type HaAuthInvalidFrame,
+  type HaAuthOkFrame,
+  type HaAuthOutboundMessage,
+  type HaAuthRequiredFrame,
+  type HaDeviceRegistryEntry,
+  type HaDeviceRegistryOutboundMessage,
+  type HaEntityRegistryDisplayEntry,
+  type HaEntityRegistryDisplayOutboundMessage,
+  type HaEntityState,
+  type HaGetStatesOutboundMessage,
+  type HaInboundFrame,
+  type HaPingOutboundMessage,
+  type HaPongFrame,
+  type HaResultError,
+  type HaResultFailureFrame,
+  type HaResultSuccessFrame,
+  type HaStateChangedEventFrame,
+  type HaSubscribeStateChangedOutboundMessage,
+  type ReadOnlyHaCommandType,
+  type ReadOnlyHaOutboundMessage,
+  type ReadOnlyProtocolViolationCode,
+} from './protocol.js'
