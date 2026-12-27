@@ -1300,3 +1300,90 @@ def test_mutating_an_architecture_rule_fails_the_behavioural_corpus(tmp_path: Pa
         )
     finally:
         shutil.rmtree(probe, ignore_errors=True)
+
+
+# --- piped output flushing (>64 KiB) and CLI exit semantics -----------------
+
+
+def test_report_loads_flushes_complete_json_exceeding_64kib_through_pipe(
+    tmp_path: Path,
+) -> None:
+    """Regression: `--report-loads` must flush complete JSON beyond a 64 KiB pipe.
+
+    Linux pipes buffer 64 KiB. Calling `process.exit(0)` immediately after
+    writing JSON larger than 65,536 bytes terminates Node before libuv drains
+    the piped stdout stream, leaving consumers with truncated JSON at byte
+    65,536. Writing to stdout and letting the process exit naturally preserves
+    the full payload.
+    """
+    fixture_root = tmp_path / "large-load-report"
+    expected_files: dict[str, list[str]] = {}
+
+    # 1,000 files with descriptive paths and specifiers deterministically
+    # produce > 120 KiB of compact JSON, well above the 64 KiB pipe buffer.
+    for index in range(1000):
+        rel = f"packages/contracts/src/generated/segment_{index:04d}_module_entry.ts"
+        specifier = f"@secure-home/fixture-dep-{index:04d}"
+        path = fixture_root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"import {{ item }} from '{specifier}'\nexport const v = item\n")
+        expected_files[rel] = [specifier]
+
+    result = subprocess.run(
+        ["node", str(IMPORT_CHECK), "--report-loads", str(fixture_root)],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    payload_bytes = len(result.stdout.encode("utf-8"))
+    assert payload_bytes > 65_536, (
+        f"fixture must exceed the 64 KiB pipe buffer to exercise flushing; got {payload_bytes} B"
+    )
+    assert result.stdout.endswith("\n")
+
+    parsed = json.loads(result.stdout)
+    assert len(parsed) == len(expected_files)
+    assert set(parsed.keys()) == set(expected_files.keys())
+
+    first_rel = "packages/contracts/src/generated/segment_0000_module_entry.ts"
+    last_rel = "packages/contracts/src/generated/segment_0999_module_entry.ts"
+    for rel in (first_rel, last_rel):
+        assert parsed[rel] == {
+            "specifiers": expected_files[rel],
+            "nonLiteral": [],
+            "syntaxErrors": [],
+        }
+
+
+def test_cli_preserves_success_and_failure_exit_semantics(tmp_path: Path) -> None:
+    """Removing explicit `process.exit` calls must preserve exact CLI semantics.
+
+    Clean workspaces exit 0 with the success summary on stdout; workspaces with
+    violations exit 1 with the complete failure report on stderr (including
+    reports that exceed 64 KiB through a pipe).
+    """
+    clean_ws = _base(tmp_path, "ws-cli-clean")
+    clean = _imports(clean_ws.root)
+    assert clean.returncode == 0, _output(clean)
+    assert "✓ source import direction" in clean.stdout
+    assert clean.stderr == ""
+
+    failing_ws = _base(tmp_path, "ws-cli-failing")
+    violation_count = 600
+    for index in range(violation_count):
+        failing_ws.source(
+            f"packages/contracts/src/violation_{index:04d}_outward_import.ts",
+            "import { log } from '@secure-home/logging'\nexport const v = log",
+        )
+
+    failing = _imports(failing_ws.root)
+    assert failing.returncode == 1
+    assert failing.stdout == ""
+    assert len(failing.stderr.encode("utf-8")) > 65_536
+    assert f"✗ source import direction — {violation_count} problem(s)" in failing.stderr
+    assert "violation_0000_outward_import.ts" in failing.stderr
+    assert f"violation_{violation_count - 1:04d}_outward_import.ts" in failing.stderr
