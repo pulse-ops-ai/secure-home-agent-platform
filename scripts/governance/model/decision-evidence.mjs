@@ -283,19 +283,7 @@ export function auditDecisionEvidence(snapshot, context) {
     .sort(cmp)
   if (typeof context.prefetchCommits === 'function' && selections.size > 0) {
     try {
-      const revs = [...selections.values()].map((item) => item.revision)
-      context.prefetchCommits(revs)
-      if (typeof context.readSnapshot?.markCommitResolved === 'function') {
-        for (const rev of revs) {
-          try {
-            const commit = context.readCommit(rev)
-            context.readSnapshot.markCommitResolved(rev)
-            for (const parent of commit.parents) context.readSnapshot.markCommitResolved(parent)
-          } catch {
-            // Handled per decision below.
-          }
-        }
-      }
+      context.prefetchCommits([...selections.values()].map((item) => item.revision))
     } catch {
       // Fall back to per-decision readCommit error reporting below.
     }
@@ -378,16 +366,28 @@ export function validateDecisionEvidence(seed, manifest, context, problems) {
         throw new Error('ADV-G110: common source must retain the consumed bridge evidence')
     }
     let audit
-    const cacheKey = `${source.commit}\0${selectionSnapshot.commit}`
-    const readerCache =
-      typeof context.readSnapshot === 'function' ? auditCache.get(context.readSnapshot) : undefined
-    if (readerCache?.has(cacheKey)) {
-      audit = readerCache.get(cacheKey)
+    const canCache =
+      typeof context.readSnapshot === 'function' &&
+      typeof source.commit === 'string' &&
+      typeof selectionSnapshot.commit === 'string'
+    const cacheKey = canCache ? `${source.commit}\0${selectionSnapshot.commit}` : undefined
+    const readerCache = canCache ? auditCache.get(context.readSnapshot) : undefined
+    const cached = cacheKey !== undefined ? readerCache?.get(cacheKey) : undefined
+    if (
+      cached &&
+      cached.readCommit === context.readCommit &&
+      cached.commitsChangingPath === context.commitsChangingPath
+    ) {
+      audit = cached.audit
     } else {
       audit = auditDecisionEvidence(source, { ...context, selectionSnapshot })
-      if (typeof context.readSnapshot === 'function') {
+      if (canCache && cacheKey !== undefined) {
         const map = readerCache ?? new Map()
-        map.set(cacheKey, audit)
+        map.set(cacheKey, {
+          audit,
+          readCommit: context.readCommit,
+          commitsChangingPath: context.commitsChangingPath,
+        })
         auditCache.set(context.readSnapshot, map)
       }
     }

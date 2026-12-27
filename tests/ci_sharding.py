@@ -12,10 +12,32 @@ third-party dependencies.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Protocol
 
 import pytest
 
 _SHARD_META_KEY = pytest.StashKey[tuple[int, int, int, int]]()
+
+
+class _HasNodeId(Protocol):
+    @property
+    def nodeid(self) -> str: ...
+
+
+def order_unique_items[T: _HasNodeId](items: Sequence[T]) -> list[T]:
+    """Fail closed on duplicate nodeids and return items sorted by nodeid.
+
+    Sorting by ``nodeid`` makes shard assignment independent of filesystem
+    traversal order and ``PYTHONHASHSEED``.
+    """
+    seen: set[str] = set()
+    for item in items:
+        if item.nodeid in seen:
+            raise pytest.UsageError(
+                f"duplicate collected nodeid {item.nodeid!r}; refusing ambiguous sharding"
+            )
+        seen.add(item.nodeid)
+    return sorted(items, key=lambda item: item.nodeid)
 
 
 def validate_shard_args(shard_id: int | None, num_shards: int | None) -> tuple[int, int] | None:
@@ -86,8 +108,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if validated is None:
         return
     sid, total_shards = validated
-    total_collected = len(items)
-    selected, deselected = partition_items(items, sid, total_shards)
+    ordered = order_unique_items(items)
+    total_collected = len(ordered)
+    selected, deselected = partition_items(ordered, sid, total_shards)
     if not selected:
         raise pytest.UsageError(
             f"shard {sid}/{total_shards} selected 0 of {total_collected} collected tests; "

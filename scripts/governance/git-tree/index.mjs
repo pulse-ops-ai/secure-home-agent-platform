@@ -99,7 +99,13 @@ function loadFullTree(repoRoot, oid, fullTrees) {
 
 function loadReachableSet(repoRoot, head, reachableByHead) {
   if (reachableByHead.has(head)) return reachableByHead.get(head)
-  const listed = run(repoRoot, ['rev-list', head])
+  const listed = run(repoRoot, [
+    '-c',
+    'core.commitGraph=false',
+    'rev-list',
+    '--end-of-options',
+    head,
+  ])
   if (listed.status !== PRESENT) {
     reachableByHead.set(head, null)
     return null

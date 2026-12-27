@@ -315,7 +315,6 @@ export function createGenesisReader(root, sharedCache) {
   }
 
   readSnapshot.prefetchOids = loadBlobsBatch
-  readSnapshot.markCommitResolved = (oid) => history.markCommitResolved?.(oid)
   return readSnapshot
 }
 
@@ -363,17 +362,28 @@ export function createCommitReader(root) {
       input: missing.join('\n') + '\n',
       maxBuffer: 16 * 1024 * 1024,
     })
+    const staged = []
     let offset = 0
     for (const oid of missing) {
       const end = batch.indexOf(10, offset)
       if (end < 0) return
       const [actual, type, sizeText] = batch.subarray(offset, end).toString('utf8').split(' ')
       const size = Number(sizeText)
-      if (actual !== oid || type !== 'commit' || !Number.isSafeInteger(size) || size < 0) return
+      if (
+        actual !== oid ||
+        type !== 'commit' ||
+        !Number.isSafeInteger(size) ||
+        size < 0 ||
+        end + size + 1 >= batch.length ||
+        batch[end + size + 1] !== 10
+      )
+        return
       const bytes = batch.subarray(end + 1, end + size + 1)
-      cache.set(oid, parseCommitObject(oid, bytes))
+      staged.push([oid, parseCommitObject(oid, bytes)])
       offset = end + size + 2
     }
+    if (offset !== batch.length) return
+    for (const [oid, parsed] of staged) cache.set(oid, parsed)
   }
 
   const readCommit = (revision) => {

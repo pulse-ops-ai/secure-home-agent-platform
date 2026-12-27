@@ -16,18 +16,20 @@ from pathlib import Path
 
 import pytest
 
-from ci_sharding import partition_items, validate_shard_args
+from ci_sharding import order_unique_items, partition_items, validate_shard_args
 from workflow_model import governance_jobs, has_condition, job_sections
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "checks.yml"
 
 
-def _pytest_env() -> dict[str, str]:
+def _pytest_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
     existing = env.get("PYTHONPATH", "")
     tests_dir = str(REPO_ROOT / "tests")
     env["PYTHONPATH"] = f"{tests_dir}{os.pathsep}{existing}" if existing else tests_dir
+    if extra:
+        env.update(extra)
     return env
 
 
@@ -36,7 +38,7 @@ def _pytest_bin() -> str:
     return str(candidate) if candidate.is_file() else sys.executable
 
 
-def _collect_nodeids(*extra_args: str) -> list[str]:
+def _collect_nodeids(*extra_args: str, env_extra: dict[str, str] | None = None) -> list[str]:
     pytest_bin = _pytest_bin()
     cmd = (
         [pytest_bin, "-p", "ci_sharding", "--collect-only", "-q", *extra_args]
@@ -55,7 +57,7 @@ def _collect_nodeids(*extra_args: str) -> list[str]:
     result = subprocess.run(
         cmd,
         cwd=REPO_ROOT,
-        env=_pytest_env(),
+        env=_pytest_env(env_extra),
         capture_output=True,
         text=True,
     )
@@ -121,6 +123,49 @@ def test_full_suite_collection_partitions_cleanly_for_ci_shard_count() -> None:
 
     assert total_selected == len(full)
     assert seen == set(full)
+
+
+def test_order_unique_items_sorts_and_refuses_duplicate_nodeids() -> None:
+    class _FakeItem:
+        def __init__(self, nodeid: str) -> None:
+            self.nodeid = nodeid
+
+    ordered = order_unique_items(
+        [_FakeItem("tests/b.py::z"), _FakeItem("tests/a.py::b"), _FakeItem("tests/a.py::a")]
+    )
+    assert [item.nodeid for item in ordered] == [
+        "tests/a.py::a",
+        "tests/a.py::b",
+        "tests/b.py::z",
+    ]
+    with pytest.raises(pytest.UsageError, match="duplicate collected nodeid"):
+        order_unique_items([_FakeItem("tests/a.py::dup"), _FakeItem("tests/a.py::dup")])
+
+
+def test_sharding_is_deterministic_across_pythonhashseed() -> None:
+    """Shard assignments must be identical regardless of PYTHONHASHSEED."""
+    targets = ["tests/test_affected_targets.py", "tests/test_ci_sharding.py"]
+    num_shards = 3
+    baseline = [
+        _collect_nodeids(
+            f"--shard-id={shard_id}",
+            f"--num-shards={num_shards}",
+            *targets,
+            env_extra={"PYTHONHASHSEED": "1"},
+        )
+        for shard_id in range(1, num_shards + 1)
+    ]
+    for seed in ("42", "999999"):
+        observed = [
+            _collect_nodeids(
+                f"--shard-id={shard_id}",
+                f"--num-shards={num_shards}",
+                *targets,
+                env_extra={"PYTHONHASHSEED": seed},
+            )
+            for shard_id in range(1, num_shards + 1)
+        ]
+        assert observed == baseline, f"shard partition drifted under PYTHONHASHSEED={seed}"
 
 
 @pytest.mark.parametrize(
@@ -200,6 +245,10 @@ def test_checks_workflow_shards_are_contiguous_unconditional_and_aggregated() ->
         "checks.yml must aggregate all classifier matrix shards into one completeness gate"
     )
     gate = all_jobs["classifier-complete"]
+    assert re.search(r"^\s+name:\s*affected-target calculation\s*$", gate, re.MULTILINE), (
+        "classifier-complete must preserve the canonical 'affected-target calculation' check name"
+    )
     assert "needs: classifier" in gate
     assert "if: always()" in gate
+    assert "RESULT: ${{ needs.classifier.result }}" in gate
     assert 'if [ "$RESULT" != "success" ]; then' in gate

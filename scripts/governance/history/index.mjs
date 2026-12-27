@@ -79,7 +79,13 @@ export function createHistoryReader(repoRoot) {
 
   const loadKnownCommits = () => {
     if (knownCommits !== undefined) return knownCommits
-    const listed = run(repoRoot, ['rev-list', 'HEAD'])
+    const listed = run(repoRoot, [
+      '-c',
+      'core.commitGraph=false',
+      'rev-list',
+      '--end-of-options',
+      'HEAD',
+    ])
     if (listed.status !== PRESENT) {
       knownCommits = null
       return null
@@ -135,12 +141,6 @@ export function createHistoryReader(repoRoot) {
       resolvedCommits.set(revision, resolved)
       resolvedCommits.set(oid, resolved)
       return resolved
-    },
-
-    markCommitResolved(oid) {
-      if (typeof oid === 'string' && COMMIT_OID.test(oid) && !resolvedCommits.has(oid)) {
-        resolvedCommits.set(oid, { status: PRESENT, oid })
-      }
     },
 
     /** What object type does this name resolve to? Reported, never judged. */
