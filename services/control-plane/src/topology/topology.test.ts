@@ -399,10 +399,8 @@ describe('household topology schema and validation (issue #30)', () => {
     })
 
     it('rejects __proto__, constructor, and prototype keys from JSON and plain objects', () => {
-      const protoJson = JSON.stringify(SINGLE_GARAGE_HOUSEHOLD_TOPOLOGY_INPUT).replace(
-        '{',
-        '{"__proto__":{"polluted":true},',
-      )
+      const baseJson = JSON.stringify(SINGLE_GARAGE_HOUSEHOLD_TOPOLOGY_INPUT)
+      const protoJson = `{"__proto__":{"polluted":true},${baseJson.slice(1)}`
       const protoErr = captureValidationError(() => parseHouseholdTopologyJson(protoJson))
       expect(protoErr.issues.some((i) => i.code === 'forbidden_prototype_key')).toBe(true)
 
