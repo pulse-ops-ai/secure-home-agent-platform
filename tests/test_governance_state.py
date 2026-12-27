@@ -5296,13 +5296,35 @@ def frozen_candidate(root: Path = REPOSITORY_ROOT) -> tuple[dict[str, bytes], st
     }, payload["sourceLayout"]
 
 
+GOVERNANCE_HARNESS_FILES = frozenset(
+    {
+        "scripts/render-governance-state.mjs",
+        "scripts/query-governance-state.mjs",
+        "tests/test_governance_state.py",
+        "tests/test_governance_acceptance_audit.py",
+    }
+)
+GOVERNANCE_HARNESS_PREFIXES = (
+    "scripts/governance/",
+    "tests/fixtures/governance/genesis/",
+)
+
+
+def _is_governance_harness_path(rel: str) -> bool:
+    return rel in GOVERNANCE_HARNESS_FILES or rel.startswith(GOVERNANCE_HARNESS_PREFIXES)
+
+
 def isolated_genesis(tmp_path: Path, name: str = "isolated-genesis") -> Path:
     """Explicitly reconstruct PRE-activation test history, never real authority.
 
-    After promotion the raw bytes come from the lifecycle loader. A pre-owner
-    fixture uses their bound planning checkpoint for its counterfactual source;
-    an attested fixture uses the exact attested activation base. Neither is an
-    inferred candidate origin or a production activation-base selection.
+    Grounds counterfactual pre-activation fixtures at the frozen candidate's own
+    verified planning checkpoint (`frozen_preparation_sources`) — or at the
+    explicit `activationBaseCommit` once attested — and overlays only the
+    governance tooling and governance tests under test plus the frozen candidate
+    bundle. This keeps frozen-candidate verification isolated from unrelated
+    product files advancing on `main` while PR #131 remains parked, without
+    altering the frozen 182-row inventory, `discoverConsumers`, or any negative
+    control (`ADV-G46`/`ADV-G73`/`ADV-G90`).
     """
     frozen, layout = frozen_candidate(REPOSITORY_ROOT)
     root = tmp_path / name
@@ -5312,17 +5334,15 @@ def isolated_genesis(tmp_path: Path, name: str = "isolated-genesis") -> Path:
         capture_output=True,
         text=True,
     )
-    revision = git(REPOSITORY_ROOT, "rev-parse", "HEAD")
-    excluded: set[str] = set()
-    if layout != "pre-promotion":
-        if layout == "attested-activation-base":
-            revision = registry(REPOSITORY_ROOT)["attestations"]["genesis"]["activationBaseCommit"]
-        else:
-            manifest = json.loads(frozen["source-manifest.json"])
-            revision, _ = frozen_preparation_sources(REPOSITORY_ROOT, manifest)
-        scopes, _ = pr3_scope_inputs()
-        excluded = set().union(*(scopes[key] for key in ["8.2", "8.2a", "8.3", "8.4", "8.5"]))
+    if layout == "attested-activation-base":
+        revision = registry(REPOSITORY_ROOT)["attestations"]["genesis"]["activationBaseCommit"]
+    else:
+        manifest = json.loads(frozen["source-manifest.json"])
+        revision, _ = frozen_preparation_sources(REPOSITORY_ROOT, manifest)
+    scopes, _ = pr3_scope_inputs()
+    excluded = set().union(*(scopes[key] for key in ["8.2", "8.2a", "8.3", "8.4", "8.5"]))
     git(root, "checkout", "--quiet", "--detach", revision)
+    tracked = git(REPOSITORY_ROOT, "ls-files", "-z")
     changed = subprocess.run(
         ["git", "diff", "--name-only", "-z", "HEAD"],
         cwd=REPOSITORY_ROOT,
@@ -5337,15 +5357,10 @@ def isolated_genesis(tmp_path: Path, name: str = "isolated-genesis") -> Path:
         capture_output=True,
         text=True,
     ).stdout
-    if layout != "pre-promotion":
-        # Keep current test/production subjects outside the counterfactual seam.
-        changed += git(REPOSITORY_ROOT, "ls-files", "-z")
-    for name in sorted(set((changed + untracked).split("\0")) - {""} - excluded):
-        if layout != "pre-promotion" and re.fullmatch(r"docs/decisions/ADR-\d{4}-.+\.md", name):
-            # A counterfactual pre-activation tree keeps source-era ADR bytes.
-            # Later proposals or terminal headers must not enter its raw seed.
+    for rel in sorted(set((tracked + changed + untracked).split("\0")) - {""} - excluded):
+        if not _is_governance_harness_path(rel):
             continue
-        source, target = REPOSITORY_ROOT / name, root / name
+        source, target = REPOSITORY_ROOT / rel, root / rel
         if source.is_file():
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
@@ -9491,6 +9506,65 @@ process.exitCode=problems.length?1:0
     assert result.returncode == 0, (result.stdout, result.stderr)
     payload = json.loads(result.stdout)
     assert payload == {"problems": [], "discovered": 182, "rows": 182}
+
+
+def test_isolated_genesis_decouples_product_evolution_while_preserving_adv_g46(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Product files outside governance must not break pre-activation fixtures,
+    while uninventoried claims inside the reconstructed candidate still fail ADV-G46."""
+    repo_copy = tmp_path / "product-evolution-repo"
+    subprocess.run(
+        ["git", "clone", "--quiet", "--shared", str(REPOSITORY_ROOT), str(repo_copy)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    git(repo_copy, "config", "user.name", "fixture")
+    git(repo_copy, "config", "user.email", "fixture@example.invalid")
+    git(repo_copy, "config", "commit.gpgsign", "false")
+    # Copy current gate-under-test file into repo_copy before adding product files.
+    shutil.copy2(
+        REPOSITORY_ROOT / "tests/test_governance_state.py",
+        repo_copy / "tests/test_governance_state.py",
+    )
+    product_code = repo_copy / "services/control-plane/src/identity/probe.ts"
+    product_code.parent.mkdir(parents=True, exist_ok=True)
+    product_code.write_text(
+        "// Implements accepted ADR-0012; unresolved decisions U2 and U3 remain open.\n"
+        "export const unresolvedDecisions = ['U2', 'U3'] as const\n"
+    )
+    product_spec = repo_copy / "openspec/changes/product-probe/proposal.md"
+    product_spec.parent.mkdir(parents=True, exist_ok=True)
+    product_spec.write_text(
+        "# Proposal\n\nFollows accepted ADR-0012 while U1, U8, U9 remain open.\n"
+    )
+    git(repo_copy, "add", "-A")
+    git(repo_copy, "commit", "-qm", "TEST ordinary product evolution outside governance")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.modules[__name__], "REPOSITORY_ROOT", repo_copy)
+        reconstructed = isolated_genesis(tmp_path, "reconstructed-from-product-head")
+
+    base = git(reconstructed, "rev-parse", "HEAD")
+    ok_run, ok_payload = run_freshness(reconstructed, base)
+    assert ok_run.returncode == 0 and ok_payload["ok"], (ok_payload, ok_run.stderr)
+    assert not (reconstructed / "services/control-plane/src/identity/probe.ts").exists()
+    assert not (reconstructed / "openspec/changes/product-probe/proposal.md").exists()
+
+    # Negative control: introducing an uninventoried governance surface directly
+    # into the reconstructed candidate subject STILL fails closed with ADV-G46.
+    intruder = reconstructed / "docs/architecture/uninventoried-claim.md"
+    intruder.write_text("ADR-0020 is Accepted and U4 is resolved.\n")
+    git(reconstructed, "add", "docs/architecture/uninventoried-claim.md")
+    git(reconstructed, "commit", "-qm", "HOSTILE uninventoried claim in candidate")
+    bad_base = git(reconstructed, "rev-parse", "HEAD")
+    bad_run, bad_payload = run_freshness(reconstructed, bad_base)
+    assert bad_run.returncode == 1 and bad_payload["ok"] is False
+    assert any(
+        p["code"] == "ADV-G46" and "uninventoried-claim.md" in p["path"]
+        for p in bad_payload["problems"]
+    ), bad_payload
 
 
 # D7.3a: explicit preparation composes proof, never substitutes for attestation.

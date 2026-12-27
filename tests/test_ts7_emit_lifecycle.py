@@ -60,22 +60,27 @@ def artifact_digests(root: Path) -> dict[str, str]:
 
 
 def test_ordinary_emitted_source_can_change_without_rewriting_history(tmp_path: Path) -> None:
-    """Drive the false-freeze case with real TS7 emission, outside the working tree."""
+    """Drive the false-freeze case with real TS7 emission, outside the working tree.
+
+    Installs the frozen lockfile offline inside the disposable clone and compiles
+    via `tsconfig.build.json` so ordinary runtime dependencies (e.g., Winston,
+    `@types/node`) resolve identically to real workspace builds while proving
+    ordinary source changes never require rewriting frozen cutover evidence.
+    """
     root = clone(tmp_path)
     before_evidence = artifact_digests(root)
+    checked(root, "pnpm", "install", "--frozen-lockfile", "--offline")
     source = root / "packages/logging/src/index.ts"
-    compiler = REPO / "node_modules/.bin/tsc"
+    tsconfig = root / "packages/logging/tsconfig.build.json"
+    compiler = root / "node_modules/.bin/tsc"
     output = tmp_path / "output"
 
     def emit() -> bytes:
         checked(
-            tmp_path,
+            root,
             str(compiler),
-            str(source),
-            "--target",
-            "es2023",
-            "--module",
-            "esnext",
+            "-p",
+            str(tsconfig),
             "--outDir",
             str(output),
         )
