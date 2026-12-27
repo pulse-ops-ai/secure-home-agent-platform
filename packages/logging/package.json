@@ -22,10 +22,14 @@
     "test": "vitest run --passWithNoTests",
     "build": "tsc -p tsconfig.build.json"
   },
+  "dependencies": {
+    "winston": "catalog:"
+  },
   "devDependencies": {
     "@secure-home/lint-config": "workspace:*",
     "@secure-home/testing": "workspace:*",
     "@secure-home/tsconfig": "workspace:*",
+    "@types/node": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
   }

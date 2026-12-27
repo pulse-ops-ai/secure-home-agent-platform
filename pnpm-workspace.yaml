@@ -44,8 +44,8 @@ packages:
 # version. The lockfile records what actually resolved.
 #
 # Only what the workspace foundation and its validation genuinely need is here.
-# Next.js and Winston are named by ADR-0012 but belong to the issues that
-# implement them (#28 and the web-shell issue).
+# Next.js belongs to the web-shell issue; Winston arrived with issue #26 for
+# @secure-home/logging and the control-plane application shell.
 # ---------------------------------------------------------------------------
 catalog:
   # Node type definitions. Required: shared tooling and its tests use Node
@@ -116,11 +116,11 @@ catalog:
   # Runner domain contracts: the single authored contract source (ADR-0012
   # §7), added by L2/#51 (runner-domain-contracts).
   zod: 4.4.3
-  # The ADR-0012 application framework, added by L4/#27 for the INERT
-  # runner-control application shell (design D2/D8). Present so the module
-  # tree and composition boundary are typed and buildable; NOTHING in this
-  # repository executes a bootstrap or binds a listener — RO-EX-07 proves
-  # the shell stays inert, and activation is a later operational act.
+  # The ADR-0012 application framework, originally added by L4/#27 for the INERT
+  # runner-control application shell (design D2/D8) and shared by services/control-plane
+  # (#26). For runner-control, RO-EX-07 continues to prove that runner-control
+  # neither executes a bootstrap nor binds a listener; services/control-plane
+  # executes a local loopback shell behind fail-closed boundary placeholders.
   #
   # Fastify is reached only through @nestjs/platform-fastify, which pins it
   # as its own dependency: the platform adapter is the supported seam, so
@@ -134,6 +134,9 @@ catalog:
   # orchestration modules stay framework-free regardless (D2).
   reflect-metadata: 0.2.2
   rxjs: 7.8.2
+  # Structured JSON logger behind @secure-home/logging (ADR-0012 §14, #26).
+  # Pinned exact; ships its own TypeScript declarations and zero install scripts.
+  winston: 3.19.0
   # Test runner and coverage. V8 coverage is built into Node — no native
   # compilation, so it works on the ARM64 Pi and on x86_64 CI alike.
   vitest: 4.1.10
