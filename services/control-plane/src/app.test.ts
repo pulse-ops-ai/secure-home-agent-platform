@@ -1,0 +1,296 @@
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { Writable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+
+import { type AuditPort } from './audit/index.js'
+import { type AuthorizationPort, isPermit } from './authorization/index.js'
+import { startControlPlane } from './bootstrap.js'
+import { type HouseholdStateBoundaryPort } from './household-state/index.js'
+import { type IdentityBoundaryPort } from './identity/index.js'
+import { CONTROL_PLANE_TOKENS } from './tokens.js'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const packageRoot = resolve(here, '..')
+
+function createLogCapture(): {
+  stream: Writable
+  records: () => Array<Record<string, unknown>>
+} {
+  let buffer = ''
+  const stream = new Writable({
+    write(chunk: unknown, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+      buffer +=
+        typeof chunk === 'string'
+          ? chunk
+          : Buffer.isBuffer(chunk)
+            ? chunk.toString('utf8')
+            : String(chunk)
+      callback()
+    },
+  })
+  return {
+    stream,
+    records: () =>
+      buffer
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>),
+  }
+}
+
+describe('Control-plane NestJS/Fastify application', () => {
+  it('serves /health and /ready, correlates logs, returns 503 while draining, and shuts down idempotently', async () => {
+    const logCapture = createLogCapture()
+    const running = await startControlPlane({
+      env: {
+        CONTROL_PLANE_HOST: '127.0.0.1',
+        CONTROL_PLANE_PORT: '0',
+        CONTROL_PLANE_ENV: 'test',
+        CONTROL_PLANE_LOG_LEVEL: 'info',
+      },
+      logDestination: logCapture.stream,
+    })
+
+    try {
+      expect(running.port).toBeGreaterThan(0)
+
+      // Liveness check with caller-supplied correlation header
+      const healthRes = await fetch(`${running.url}/health`, {
+        headers: { 'x-correlation-id': 'test-corr-health' },
+      })
+      expect(healthRes.status).toBe(200)
+      expect(healthRes.headers.get('x-correlation-id')).toBe('test-corr-health')
+      expect(healthRes.headers.get('x-request-id')).toBeTruthy()
+      const healthBody = (await healthRes.json()) as Record<string, unknown>
+      expect(healthBody['status']).toBe('ok')
+      expect(healthBody['service']).toBe('control-plane')
+      expect(healthBody['lifecycleState']).toBe('ready')
+
+      // Readiness check when ready
+      const readyRes = await fetch(`${running.url}/ready`, {
+        headers: { 'x-correlation-id': 'test-corr-ready' },
+      })
+      expect(readyRes.status).toBe(200)
+      const readyBody = (await readyRes.json()) as Record<string, unknown>
+      expect(readyBody['status']).toBe('ready')
+      expect(readyBody['checks']).toEqual({ config: 'ok', lifecycle: 'ok' })
+      expect(readyBody['boundaries']).toEqual({
+        identity: 'unconfigured_placeholder',
+        householdState: 'unconfigured_placeholder',
+        authorization: 'fail_closed_placeholder',
+        audit: 'ephemeral_bootstrap_memory',
+      })
+
+      // Unknown route returns RFC 9457 Problem Details with correlationId
+      const notFoundRes = await fetch(`${running.url}/v1/unknown-route`, {
+        headers: { 'x-correlation-id': 'test-corr-404' },
+      })
+      expect(notFoundRes.status).toBe(404)
+      expect(notFoundRes.headers.get('content-type')).toContain('application/problem+json')
+      const problemBody = (await notFoundRes.json()) as Record<string, unknown>
+      expect(problemBody['status']).toBe(404)
+      expect(problemBody['code']).toBe('NOT_FOUND')
+      expect(problemBody['instance']).toBe('/v1/unknown-route')
+      expect(problemBody['correlationId']).toBe('test-corr-404')
+
+      // Transition to draining causes /ready to fail closed with 503
+      running.healthService.setLifecycleState('draining')
+      const drainingRes = await fetch(`${running.url}/ready`)
+      expect(drainingRes.status).toBe(503)
+      const drainingBody = (await drainingRes.json()) as Record<string, unknown>
+      expect(drainingBody['status']).toBe('not_ready')
+      expect(drainingBody['lifecycleState']).toBe('draining')
+
+      // Verify DI-wired boundary placeholders and ports fail closed inside Nest container
+      const identity = running.app.get<IdentityBoundaryPort>(CONTROL_PLANE_TOKENS.identityBoundary)
+      const household = running.app.get<HouseholdStateBoundaryPort>(
+        CONTROL_PLANE_TOKENS.householdStateBoundary,
+      )
+      const authz = running.app.get<AuthorizationPort>(CONTROL_PLANE_TOKENS.authorizationPort)
+      const audit = running.app.get<AuditPort>(CONTROL_PLANE_TOKENS.auditPort)
+
+      const idOutcome = await identity.verifyCallerIdentity({
+        headers: { 'x-platform-edge-sub': 'spoofed' },
+        correlationId: 'app-di-1',
+      })
+      expect(idOutcome.outcome).toBe('unauthenticated')
+
+      const stateOutcome = await household.readEntityState({
+        resourceType: 'garage-door',
+        resourceId: 'door-1',
+        correlationId: 'app-di-1',
+      })
+      expect(stateOutcome.outcome).toBe('unavailable')
+
+      const decision = await authz.authorize({
+        principal: { sub: 'agent-1', type: 'agent' },
+        actor: 'runner',
+        action: 'garage:read',
+        resource: 'door-1',
+        sensitivity: 'household-sensitive',
+        correlationId: 'app-di-1',
+      })
+      expect(isPermit(decision)).toBe(false)
+      expect(audit.listRecent()).toHaveLength(1)
+    } finally {
+      // Idempotent double close
+      await Promise.all([running.close('test'), running.close('test-duplicate')])
+    }
+
+    expect(running.healthService.getLifecycleState()).toBe('stopped')
+
+    const logs = logCapture.records()
+    expect(logs.some((r) => r['message'] === 'control_plane.started')).toBe(true)
+    expect(
+      logs.some(
+        (r) =>
+          r['message'] === 'http.request.completed' &&
+          r['correlationId'] === 'test-corr-health' &&
+          r['statusCode'] === 200,
+      ),
+    ).toBe(true)
+    expect(logs.filter((r) => r['message'] === 'control_plane.shutdown.started')).toHaveLength(1)
+    expect(logs.filter((r) => r['message'] === 'control_plane.shutdown.completed')).toHaveLength(1)
+  })
+
+  it('rejects invalid configuration at startup before binding a listener', async () => {
+    await expect(
+      startControlPlane({
+        env: { CONTROL_PLANE_PORT: 'not-a-number' },
+        silentLogs: true,
+      }),
+    ).rejects.toThrow('Invalid control-plane configuration')
+  })
+
+  it('starts the built entrypoint, answers HTTP probes, and shuts down cleanly on SIGTERM', async () => {
+    const mainJs = resolve(packageRoot, 'dist/main.js')
+    if (!existsSync(mainJs)) {
+      // dist/main.js is built prior to CI/local verification; skip live binary spawn only if unbuilt
+      return
+    }
+
+    const child = spawn(process.execPath, [mainJs], {
+      env: {
+        ...process.env,
+        CONTROL_PLANE_HOST: '127.0.0.1',
+        CONTROL_PLANE_PORT: '0',
+        CONTROL_PLANE_ENV: 'test',
+        CONTROL_PLANE_LOG_LEVEL: 'info',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    let stdout = ''
+    let stderr = ''
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8')
+    })
+
+    const startedUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL')
+        rejectUrl(new Error(`Timed out waiting for startup log. stdout=${stdout} stderr=${stderr}`))
+      }, 10_000)
+
+      child.on('exit', (code) => {
+        clearTimeout(timer)
+        rejectUrl(
+          new Error(`Process exited prematurely with code ${String(code)}: stderr=${stderr}`),
+        )
+      })
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8')
+        for (const line of stdout.split('\n')) {
+          const trimmed = line.trim()
+          if (!trimmed.startsWith('{')) continue
+          try {
+            const parsed = JSON.parse(trimmed) as Record<string, unknown>
+            if (
+              parsed['message'] === 'control_plane.started' &&
+              typeof parsed['url'] === 'string'
+            ) {
+              clearTimeout(timer)
+              resolveUrl(parsed['url'])
+              return
+            }
+          } catch {
+            // partial JSON line; wait for next chunk
+          }
+        }
+      })
+    })
+
+    const res = await fetch(`${startedUrl}/ready`)
+    expect(res.status).toBe(200)
+
+    const exitCode = await new Promise<number | null>((resolveExit) => {
+      child.once('exit', (code) => {
+        resolveExit(code)
+      })
+      child.kill('SIGTERM')
+    })
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe('')
+    const parsedLogs = stdout
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0)
+      .map((l) => JSON.parse(l) as Record<string, unknown>)
+    expect(
+      parsedLogs.some(
+        (entry) =>
+          entry['message'] === 'control_plane.shutdown.completed' && entry['reason'] === 'SIGTERM',
+      ),
+    ).toBe(true)
+  })
+
+  it('exits non-zero with structured stderr error when built entrypoint receives invalid config', async () => {
+    const mainJs = resolve(packageRoot, 'dist/main.js')
+    if (!existsSync(mainJs)) {
+      return
+    }
+
+    const secretSentinel = 'cli-secret-must-not-echo'
+    const child = spawn(process.execPath, [mainJs], {
+      env: {
+        ...process.env,
+        CONTROL_PLANE_PORT: '99999',
+        CONTROL_PLANE_HA_TOKEN: secretSentinel,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8')
+    })
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8')
+    })
+
+    const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL')
+        rejectExit(new Error('Timed out waiting for config-rejection exit'))
+      }, 10_000)
+      child.once('exit', (code) => {
+        clearTimeout(timer)
+        resolveExit(code)
+      })
+    })
+
+    expect(exitCode).toBe(1)
+    expect(stdout).toBe('')
+    expect(stderr).not.toContain(secretSentinel)
+    const errLog = JSON.parse(stderr.trim()) as Record<string, unknown>
+    expect(errLog['level']).toBe('error')
+    expect(errLog['message']).toBe('control_plane.config.invalid')
+  })
+})

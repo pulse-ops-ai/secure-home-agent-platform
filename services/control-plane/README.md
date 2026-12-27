@@ -2,17 +2,48 @@
 
 Household control plane.
 
-> **Status: package boundary only.** No NestJS module, no Fastify adapter, no HTTP surface, no enforcement path — that is **issue #26**. The manifest, tsconfig, and an empty `src/index.ts` exist so the deployable boundary is discoverable, compiles, and can be depended on.
+> **Status: bootstrap application shell implemented (issue #26).** Provides a
+> locally executable modular NestJS 11 / Fastify application with `/health` and
+> `/ready` endpoints, Zod-validated startup configuration, structured Winston
+> logging via [`@secure-home/logging`](../../packages/logging/), graceful
+> `SIGINT`/`SIGTERM` shutdown, RFC 9457 Problem Details error responses,
+> fail-closed identity and household-state placeholders, a fail-closed
+> authorization port, and an ephemeral in-memory audit port.
+>
+> **Not implemented / still blocked:** no Home Assistant client or credentials
+> ([U10](../../docs/architecture/unresolved-decisions.md#u10)), no OpenFGA
+> deployment or bounded offline authorization
+> ([U1](../../docs/architecture/unresolved-decisions.md#u1),
+> [U8](../../docs/architecture/unresolved-decisions.md#u8),
+> [U9](../../docs/architecture/unresolved-decisions.md#u9)), no L6 identity
+> envelope issuer or workload identity
+> ([U2](../../docs/architecture/unresolved-decisions.md#u2),
+> [U3](../../docs/architecture/unresolved-decisions.md#u3)), no persistence
+> schema or repository
+> ([U11](../../docs/architecture/unresolved-decisions.md#u11)), no household
+> domain contract slice (issue #28), and no deployment assets.
 
 ## What belongs here
 
 - The household API surface and the governed enforcement point clients and agents
   re-enter through.
 - Authorization enforcement, deterministic safety policy, action mediation, and
-  automations — as **Nest modules in this one process**
+  automations — as **separate Nest modules in this one process**
   ([ADR-0012 §5](../../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md)).
   They sit on one request path behind one enforcement point and must fail closed
   together.
+
+### Current modules
+
+| Module | Directory | Bootstrap posture |
+|---|---|---|
+| Configuration | `src/config/` | Strict Zod validation over `CONTROL_PLANE_*` at boot; rejects unknown namespace keys; no committed secrets |
+| Logging | `src/logging/` | Structured JSON Winston logger via `@secure-home/logging` with `AsyncLocalStorage` request context and key redaction |
+| Health & Readiness | `src/health/` | `GET /health` (liveness) and `GET /ready` (readiness, returns `503` while `starting`/`draining`/`stopped`) |
+| Identity Boundary | `src/identity/` | Fail-closed placeholder (`UnconfiguredIdentityBoundary`); never trusts network position or unverified edge headers |
+| Household State | `src/household-state/` | Honest `unavailable` placeholder (`UnconfiguredHouseholdStateBoundary`); no Home Assistant client or persistence |
+| Authorization Port | `src/authorization/` | Separate module; PDP request excludes payloads/commands; `FailClosedAuthorizationPort` denies and audits every denial |
+| Audit Port | `src/audit/` | Separate contract from logging; `InMemoryAuditPort` explicitly marked `ephemeral_bootstrap_memory` until U11 |
 
 ## What does not belong here
 
@@ -26,14 +57,81 @@ Household control plane.
 - **The runner substrate** — that is [`../runner-control/`](../runner-control/),
   a separate process on purpose.
 
+## Configuration
+
+All runtime configuration uses the `CONTROL_PLANE_*` namespace and is validated
+at boot before any socket is bound. Unrecognized `CONTROL_PLANE_*` variables
+cause an immediate startup refusal.
+
+| Variable | Default | Allowed values |
+|---|---|---|
+| `CONTROL_PLANE_HOST` | `127.0.0.1` | Non-empty host or IP address |
+| `CONTROL_PLANE_PORT` | `3000` | Integer `0`–`65535` (`0` selects an ephemeral OS port) |
+| `CONTROL_PLANE_ENV` | `development` | `development`, `test`, `production` |
+| `CONTROL_PLANE_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` |
+| `CONTROL_PLANE_SHUTDOWN_TIMEOUT_MS` | `10000` | Integer `100`–`60000` |
+| `CONTROL_PLANE_SERVICE_NAME` | `control-plane` | Non-empty service label |
+
+## Local Startup and Verification Procedure
+
+Prerequisites: Node.js `>= 22` (Node 24 LTS recommended) with Corepack `pnpm`.
+
+1. **Install dependencies and build:**
+
+   ```sh
+   pnpm install --frozen-lockfile
+   pnpm --filter @secure-home/control-plane... run build
+   ```
+
+2. **Start the service locally (loopback `127.0.0.1:3000` by default):**
+
+   ```sh
+   CONTROL_PLANE_HOST=127.0.0.1 \
+   CONTROL_PLANE_PORT=3000 \
+   CONTROL_PLANE_LOG_LEVEL=info \
+   pnpm --filter @secure-home/control-plane run start
+   ```
+
+   Wait for the structured JSON log line with `"message":"control_plane.started"`.
+
+3. **Verify liveness, readiness, and error handling from another terminal:**
+
+   ```sh
+   curl -i -H 'x-correlation-id: local-smoke-1' http://127.0.0.1:3000/health
+   curl -i -H 'x-correlation-id: local-smoke-2' http://127.0.0.1:3000/ready
+   curl -i -H 'x-correlation-id: local-smoke-3' http://127.0.0.1:3000/v1/nonexistent
+   ```
+
+   Expected outcomes:
+   - `GET /health` → HTTP `200` with `"status":"ok"` and `"lifecycleState":"ready"`.
+   - `GET /ready` → HTTP `200` with `"status":"ready"`, `"checks":{"config":"ok","lifecycle":"ok"}`, and explicit unconfigured/fail-closed placeholder statuses under `"boundaries"`.
+   - `GET /v1/nonexistent` → HTTP `404` with `content-type: application/problem+json` and matching `"correlationId":"local-smoke-3"`.
+
+4. **Verify configuration rejection at boot:**
+
+   ```sh
+   CONTROL_PLANE_PORT=99999 pnpm --filter @secure-home/control-plane run start
+   ```
+
+   Exits with status `1` and emits a structured `control_plane.config.invalid`
+   JSON record to `stderr` without binding a port.
+
+5. **Verify graceful shutdown:**
+
+   Press `Ctrl+C` (`SIGINT`) or send `SIGTERM` to the running process. It
+   transitions to `draining` (`/ready` returns `503`), closes the Fastify
+   listener, logs `"control_plane.shutdown.completed"`, flushes Winston, and
+   exits with status `0`.
+
 ## Governed by
 
-[`../../AGENTS.md`](../../AGENTS.md) · ADRs [0002](../../docs/decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md), [0004](../../docs/decisions/ADR-0004-treat-agents-as-clients.md), [0005](../../docs/decisions/ADR-0005-separate-capability-authorization-and-safety.md), [0008](../../docs/decisions/ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md), [0012](../../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md)
+[`../../AGENTS.md`](../../AGENTS.md) · ADRs [0002](../../docs/decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md), [0004](../../docs/decisions/ADR-0004-treat-agents-as-clients.md), [0005](../../docs/decisions/ADR-0005-separate-capability-authorization-and-safety.md), [0008](../../docs/decisions/ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md), [0009](../../docs/decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md), [0012](../../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md)
 
 ## Validation
 
 ```sh
+pnpm --filter @secure-home/control-plane run build
 pnpm --filter @secure-home/control-plane run lint
 pnpm --filter @secure-home/control-plane run typecheck
-pnpm --filter @secure-home/control-plane run build
+pnpm --filter @secure-home/control-plane run test
 ```

@@ -2,7 +2,7 @@
   "name": "@secure-home/control-plane",
   "version": "0.0.0",
   "private": true,
-  "description": "Household control plane \u2014 boundary only, no application bootstrap.",
+  "description": "Household control plane \u2014 modular NestJS/Fastify application shell with health, validated configuration, structured logging, graceful shutdown, fail-closed boundary placeholders, and authorization/audit ports (no live integrations).",
   "license": "UNLICENSED",
   "type": "module",
   "main": "dist/index.js",
@@ -17,15 +17,27 @@
     "dist"
   ],
   "scripts": {
-    "lint": "secure-home-lint src",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run --passWithNoTests",
-    "build": "tsc -p tsconfig.build.json"
+    "lint": "pnpm run deps && secure-home-lint src",
+    "typecheck": "pnpm run deps && tsc --noEmit",
+    "test": "pnpm run deps && vitest run --passWithNoTests",
+    "build": "tsc -p tsconfig.build.json",
+    "deps": "pnpm --filter @secure-home/logging run build",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@nestjs/common": "catalog:",
+    "@nestjs/core": "catalog:",
+    "@nestjs/platform-fastify": "catalog:",
+    "@secure-home/logging": "workspace:*",
+    "reflect-metadata": "catalog:",
+    "rxjs": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@secure-home/lint-config": "workspace:*",
     "@secure-home/testing": "workspace:*",
     "@secure-home/tsconfig": "workspace:*",
+    "@types/node": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
   }

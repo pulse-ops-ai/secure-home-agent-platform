@@ -1,3 +1,7 @@
 {
-  "extends": "@secure-home/tsconfig/library"
+  "extends": "@secure-home/tsconfig/library",
+  "compilerOptions": {
+    "types": ["node"]
+  },
+  "exclude": ["src/**/*.test.ts", "dist", "node_modules", "coverage"]
 }

@@ -1,3 +1,9 @@
 {
-  "extends": "@secure-home/tsconfig/service"
+  "extends": "@secure-home/tsconfig/service",
+  "compilerOptions": {
+    "types": ["node"],
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true
+  },
+  "exclude": ["src/**/*.test.ts", "dist", "node_modules", "coverage"]
 }

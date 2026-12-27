@@ -1,0 +1,221 @@
+import 'reflect-metadata'
+import { type Writable } from 'node:stream'
+import { NestFactory } from '@nestjs/core'
+import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify'
+import {
+  createLogger,
+  createRequestContextStore,
+  type RequestContextStore,
+  type StructuredLogger,
+} from '@secure-home/logging'
+
+import { ControlPlaneModule } from './app.module.js'
+import { type ControlPlaneConfig, parseControlPlaneConfig } from './config/index.js'
+import { type HealthService } from './health/index.js'
+import {
+  type FastifyHookTarget,
+  ProblemDetailsFilter,
+  registerRequestContextHooks,
+} from './http/index.js'
+import { NestStructuredLogger } from './logging/index.js'
+import { CONTROL_PLANE_TOKENS } from './tokens.js'
+
+export interface CreateControlPlaneOptions {
+  readonly config?: ControlPlaneConfig
+  readonly env?: Readonly<Record<string, string | undefined>>
+  readonly logDestination?: Writable
+  readonly silentLogs?: boolean
+}
+
+export interface ControlPlaneRuntime {
+  readonly app: NestFastifyApplication
+  readonly config: ControlPlaneConfig
+  readonly logger: StructuredLogger
+  readonly contextStore: RequestContextStore
+  readonly healthService: HealthService
+}
+
+export interface RunningControlPlane extends ControlPlaneRuntime {
+  readonly address: string
+  readonly port: number
+  readonly url: string
+  close(reason?: string): Promise<void>
+}
+
+export async function createControlPlaneApp(
+  options: CreateControlPlaneOptions = {},
+): Promise<ControlPlaneRuntime> {
+  const config = options.config ?? parseControlPlaneConfig(options.env ?? {})
+  const contextStore = createRequestContextStore()
+  const logger =
+    options.silentLogs === true
+      ? createLogger({
+          service: config.serviceName,
+          environment: config.environment,
+          level: config.logLevel,
+          contextStore,
+          silent: true,
+        })
+      : createLogger({
+          service: config.serviceName,
+          environment: config.environment,
+          level: config.logLevel,
+          contextStore,
+          destination: options.logDestination ?? process.stdout,
+        })
+
+  const adapter = new FastifyAdapter({ logger: false })
+  const nestLogger = new NestStructuredLogger(logger.child({ component: 'nestjs' }))
+
+  const app = await NestFactory.create<NestFastifyApplication>(
+    ControlPlaneModule.register({ config, logger, contextStore }),
+    adapter,
+    {
+      logger: nestLogger,
+      abortOnError: true,
+    },
+  )
+
+  const fastifyInstance = app.getHttpAdapter().getInstance() as unknown as FastifyHookTarget
+  registerRequestContextHooks(fastifyInstance, contextStore, logger.child({ component: 'http' }))
+  app.useGlobalFilters(new ProblemDetailsFilter(logger.child({ component: 'http' }), contextStore))
+
+  const healthService = app.get<HealthService>(CONTROL_PLANE_TOKENS.healthService)
+
+  return {
+    app,
+    config,
+    logger,
+    contextStore,
+    healthService,
+  }
+}
+
+export async function startControlPlane(
+  options: CreateControlPlaneOptions = {},
+): Promise<RunningControlPlane> {
+  const runtime = await createControlPlaneApp(options)
+  const { app, config, logger, healthService } = runtime
+
+  try {
+    await app.listen(config.port, config.host)
+  } catch (error) {
+    healthService.setLifecycleState('stopped')
+    logger.error('control_plane.start.failed', {
+      host: config.host,
+      port: config.port,
+      error: error instanceof Error ? error : String(error),
+    })
+    await app.close().catch(() => undefined)
+    await logger.close()
+    throw error
+  }
+
+  const serverAddress = app.getHttpServer().address()
+  const boundPort =
+    typeof serverAddress === 'object' && serverAddress !== null ? serverAddress.port : config.port
+  const boundHost =
+    typeof serverAddress === 'object' && serverAddress !== null
+      ? serverAddress.address
+      : config.host
+  const formattedHost = boundHost.includes(':') ? `[${boundHost}]` : boundHost
+  const url = `http://${formattedHost}:${String(boundPort)}`
+
+  healthService.setLifecycleState('ready')
+  logger.info('control_plane.started', {
+    host: boundHost,
+    port: boundPort,
+    url,
+    environment: config.environment,
+  })
+
+  let shutdownPromise: Promise<void> | undefined
+  const close = (reason = 'requested'): Promise<void> => {
+    if (shutdownPromise !== undefined) {
+      return shutdownPromise
+    }
+    shutdownPromise = (async () => {
+      healthService.setLifecycleState('draining')
+      logger.info('control_plane.shutdown.started', {
+        reason,
+        timeoutMs: config.shutdownTimeoutMs,
+      })
+
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          app.close(),
+          new Promise<never>((_, reject) => {
+            timeoutHandle = setTimeout(() => {
+              reject(
+                new Error(`Control-plane shutdown exceeded ${String(config.shutdownTimeoutMs)}ms`),
+              )
+            }, config.shutdownTimeoutMs)
+            timeoutHandle.unref()
+          }),
+        ])
+      } finally {
+        if (timeoutHandle !== undefined) {
+          clearTimeout(timeoutHandle)
+        }
+        healthService.setLifecycleState('stopped')
+        logger.info('control_plane.shutdown.completed', { reason })
+        await logger.close()
+      }
+    })()
+
+    return shutdownPromise
+  }
+
+  return {
+    ...runtime,
+    address: boundHost,
+    port: boundPort,
+    url,
+    close,
+  }
+}
+
+export interface SignalHandlerOptions {
+  readonly signals?: readonly NodeJS.Signals[]
+  readonly onExit?: (code: number) => void
+}
+
+/**
+ * Registers idempotent POSIX signal handlers (`SIGINT`, `SIGTERM`) that drain
+ * the Fastify server, flush Winston logs, and exit cleanly.
+ */
+export function attachSignalHandlers(
+  running: RunningControlPlane,
+  options: SignalHandlerOptions = {},
+): () => void {
+  const signals: readonly NodeJS.Signals[] = options.signals ?? ['SIGINT', 'SIGTERM']
+  const exit =
+    options.onExit ??
+    ((code: number) => {
+      process.exitCode = code
+    })
+
+  const listeners = new Map<NodeJS.Signals, () => void>()
+
+  for (const signal of signals) {
+    const handler = (): void => {
+      void running
+        .close(signal)
+        .then(() => {
+          exit(0)
+        })
+        .catch(() => {
+          exit(1)
+        })
+    }
+    listeners.set(signal, handler)
+    process.on(signal, handler)
+  }
+
+  return () => {
+    for (const [signal, handler] of listeners) {
+      process.off(signal, handler)
+    }
+  }
+}
