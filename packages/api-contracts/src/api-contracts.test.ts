@@ -272,6 +272,30 @@ describe('defineOperation and defineOperationCatalog hostile guards (ADV-008, AD
         response: z.strictObject({ at: z.date() }),
       }),
     ).toThrow(OperationContractError)
+
+    // B2: unrepresentable Zod schema inside params throws OperationContractError (never raw Error).
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        params: z.strictObject({ itemId: z.date() }),
+      }),
+    ).toThrow(OperationContractError)
+
+    // B2: non-strict params schema fails whether path has placeholders or zero placeholders.
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        params: z.object({ itemId: z.string().min(1) }),
+      }),
+    ).toThrow(OperationContractError)
+
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        path: '/v1/items',
+        params: z.object({}),
+      }),
+    ).toThrow(OperationContractError)
   })
 
   it('rejects duplicate operationId and colliding route templates in catalog (ADV-009)', () => {
@@ -352,5 +376,45 @@ describe('deterministic single-source OpenAPI 3.1.0 projection (EX-HH-006, PROP-
     expect(GarageDoorStateParams.parse({ doorId: 'door:garage-main' }).doorId).toBe(
       'door:garage-main',
     )
+
+    // Minor 3: confirm GetGarageDoorState.response carries top-level examples and invalid examples fail validation.
+    const responseExamples = GetGarageDoorState.response.meta()?.['examples']
+    expect(Array.isArray(responseExamples) && responseExamples.length > 0).toBe(true)
+
+    const badExampleOp = defineOperation({
+      operationId: 'test.badExample',
+      method: 'GET',
+      path: '/v1/bad-example',
+      summary: 'Fixture with an invalid schema example.',
+      response: z
+        .strictObject({
+          count: z.int().positive(),
+        })
+        .meta({
+          id: 'BadExampleResponse',
+          examples: [{ count: -1 }],
+        }),
+      capability: 'household.items.read',
+      sensitivity: 'non-sensitive',
+      sideEffect: 'read-only',
+      confirmation: 'none',
+      idempotency: 'inherent',
+      audit: {
+        onSuccess: 'household.state.read',
+        onDenied: 'household.authz.decided',
+      },
+      degradedMode: {
+        class: 'CONTINUE',
+        note: 'Fixture only.',
+      },
+      mcp: {
+        eligible: false,
+        reason: 'Fixture only.',
+      },
+    })
+    const badCatalog = defineOperationCatalog([badExampleOp])
+    const badDoc = projectOpenApiDocument(badCatalog, info)
+    const badViolations = validateProjectedOpenApiDocument(badDoc, badCatalog)
+    expect(badViolations.some((v) => v.includes('fails its own Zod schema'))).toBe(true)
   })
 })

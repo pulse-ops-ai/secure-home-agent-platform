@@ -59,10 +59,10 @@
         "principal": { "$ref": "#/$defs/HouseholdPrincipal" },
         "agent_provenance": { "$ref": "#/$defs/__schema11" },
         "deciding_control": { "$ref": "#/$defs/__schema15" },
-        "reason_code": { "$ref": "#/$defs/AuthorizationReasonCode" },
-        "unavailable_dependency": { "$ref": "#/$defs/__schema16" },
-        "event_type": { "$ref": "#/$defs/__schema18" },
-        "outcome": { "$ref": "#/$defs/__schema19" }
+        "reason_code": { "$ref": "#/$defs/__schema16" },
+        "unavailable_dependency": { "$ref": "#/$defs/__schema17" },
+        "event_type": { "$ref": "#/$defs/__schema19" },
+        "outcome": { "$ref": "#/$defs/__schema20" }
       },
       "required": [
         "contract_id",
@@ -150,7 +150,7 @@
       "required": ["sub", "principal_type", "acting"],
       "additionalProperties": false,
       "title": "Household principal",
-      "description": "Authenticated caller identity with explicit principal type and discriminated acting attribution (ADR-0004).",
+      "description": "Authenticated caller identity with explicit principal type and discriminated acting attribution (ADR-0004). For agent principals, `delegated` names the human actor and `autonomous` declares no human actor; for direct interactive `user` or `service` callers acting on their own behalf with no separate delegator, use `{ kind: \"autonomous\" }` (or `delegated` only when acting on behalf of another subject).",
       "examples": [
         {
           "sub": "agent:garage-reader-run-1",
@@ -160,6 +160,11 @@
         {
           "sub": "agent:nightly-audit-run-1",
           "principal_type": "agent",
+          "acting": { "kind": "autonomous" }
+        },
+        {
+          "sub": "user:household-owner-1",
+          "principal_type": "user",
           "acting": { "kind": "autonomous" }
         }
       ]
@@ -265,38 +270,15 @@
       "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$"
     },
     "__schema15": { "type": "string", "const": "authentication" },
-    "AuthorizationReasonCode": {
-      "type": "string",
-      "enum": [
-        "relationship_permitted",
-        "relationship_denied",
-        "delegation_missing",
-        "delegation_denied",
-        "actor_unauthorized",
-        "autonomous_not_permitted",
-        "capability_missing",
-        "authentication_invalid",
-        "credential_expired",
-        "safety_envelope_exceeded",
-        "degraded_fail_closed",
-        "bounded_authority_unimplemented",
-        "dependency_unavailable",
-        "binding_mismatch",
-        "policy_model_incompatible",
-        "unclassified_capability"
-      ],
-      "title": "Authorization reason code",
-      "description": "Closed machine-readable reason vocabulary for authorization and enforcement verdicts.",
-      "examples": ["relationship_permitted", "delegation_missing", "dependency_unavailable"]
-    },
-    "__schema16": {
+    "__schema16": { "type": "string", "const": "authentication_succeeded" },
+    "__schema17": {
       "description": "Named unavailable dependency when degradation contributed to the outcome.",
       "examples": ["policy-decision-point"],
-      "$ref": "#/$defs/__schema17"
+      "$ref": "#/$defs/__schema18"
     },
-    "__schema17": { "type": "string", "minLength": 1 },
-    "__schema18": { "type": "string", "const": "household.authn.succeeded" },
-    "__schema19": { "type": "string", "const": "succeeded" },
+    "__schema18": { "type": "string", "minLength": 1 },
+    "__schema19": { "type": "string", "const": "household.authn.succeeded" },
+    "__schema20": { "type": "string", "const": "succeeded" },
     "HouseholdAuthnFailedEvent": {
       "type": "object",
       "properties": {
@@ -310,11 +292,11 @@
         "boundary": { "$ref": "#/$defs/AuditBoundary" },
         "principal": { "$ref": "#/$defs/HouseholdPrincipal" },
         "agent_provenance": { "$ref": "#/$defs/__schema11" },
-        "deciding_control": { "$ref": "#/$defs/__schema20" },
+        "deciding_control": { "$ref": "#/$defs/__schema21" },
         "reason_code": { "$ref": "#/$defs/AuthorizationReasonCode" },
-        "unavailable_dependency": { "$ref": "#/$defs/__schema16" },
-        "event_type": { "$ref": "#/$defs/__schema21" },
-        "outcome": { "$ref": "#/$defs/__schema22" }
+        "unavailable_dependency": { "$ref": "#/$defs/__schema17" },
+        "event_type": { "$ref": "#/$defs/__schema22" },
+        "outcome": { "$ref": "#/$defs/__schema23" }
       },
       "required": [
         "contract_id",
@@ -334,10 +316,46 @@
       "title": "Household authentication failed event",
       "description": "Durable audit record emitted when caller authentication failed; carries zero credential values."
     },
-    "__schema20": { "type": "string", "const": "authentication" },
-    "__schema21": { "type": "string", "const": "household.authn.failed" },
-    "__schema22": { "type": "string", "const": "failed" },
+    "__schema21": { "type": "string", "const": "authentication" },
+    "AuthorizationReasonCode": {
+      "type": "string",
+      "enum": [
+        "authentication_succeeded",
+        "relationship_permitted",
+        "relationship_denied",
+        "delegation_missing",
+        "delegation_denied",
+        "actor_unauthorized",
+        "autonomous_not_permitted",
+        "capability_missing",
+        "authentication_invalid",
+        "credential_expired",
+        "safety_envelope_exceeded",
+        "degraded_continue_permitted",
+        "emergency_policy_permitted",
+        "degraded_fail_closed",
+        "bounded_authority_unimplemented",
+        "dependency_unavailable",
+        "binding_mismatch",
+        "policy_model_incompatible",
+        "unclassified_capability"
+      ],
+      "title": "Authorization reason code",
+      "description": "Closed machine-readable reason vocabulary for authorization and enforcement verdicts.",
+      "examples": ["relationship_permitted", "delegation_missing", "dependency_unavailable"]
+    },
+    "__schema22": { "type": "string", "const": "household.authn.failed" },
+    "__schema23": { "type": "string", "const": "failed" },
     "HouseholdAuthzDecidedEvent": {
+      "oneOf": [
+        { "$ref": "#/$defs/HouseholdAuthzPermittedEvent" },
+        { "$ref": "#/$defs/HouseholdAuthzDeniedEvent" },
+        { "$ref": "#/$defs/HouseholdAuthzIndeterminateEvent" }
+      ],
+      "title": "Household authorization decided event",
+      "description": "Durable audit record for a relationship authorization or safety-policy verdict (`permitted` | `denied` | fail-closed `indeterminate` requiring `unavailable_dependency`)."
+    },
+    "HouseholdAuthzPermittedEvent": {
       "type": "object",
       "properties": {
         "contract_id": { "$ref": "#/$defs/__schema0" },
@@ -352,13 +370,13 @@
         "agent_provenance": { "$ref": "#/$defs/__schema11" },
         "deciding_control": { "$ref": "#/$defs/DecidingControl" },
         "reason_code": { "$ref": "#/$defs/AuthorizationReasonCode" },
-        "unavailable_dependency": { "$ref": "#/$defs/__schema16" },
-        "event_type": { "$ref": "#/$defs/__schema23" },
-        "outcome": { "$ref": "#/$defs/__schema24" },
+        "unavailable_dependency": { "$ref": "#/$defs/__schema17" },
+        "event_type": { "$ref": "#/$defs/__schema24" },
         "decision_id": { "$ref": "#/$defs/__schema25" },
         "action": { "$ref": "#/$defs/ActionCapability" },
         "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
-        "policy_model_version": { "$ref": "#/$defs/__schema29" }
+        "policy_model_version": { "$ref": "#/$defs/__schema29" },
+        "outcome": { "$ref": "#/$defs/__schema30" }
       },
       "required": [
         "contract_id",
@@ -372,14 +390,14 @@
         "deciding_control",
         "reason_code",
         "event_type",
-        "outcome",
         "decision_id",
         "action",
-        "resource"
+        "resource",
+        "outcome"
       ],
       "additionalProperties": false,
-      "title": "Household authorization decided event",
-      "description": "Durable audit record for a relationship authorization or safety-policy verdict."
+      "title": "Household authorization permitted event",
+      "description": "Durable audit record emitted when authorization permitted a requested action."
     },
     "DecidingControl": {
       "type": "string",
@@ -388,8 +406,7 @@
       "description": "Named control responsible for an enforcement verdict (ADR-0005). Every denial names the deciding control.",
       "examples": ["authorization", "safety_policy", "authentication", "sandbox_capability"]
     },
-    "__schema23": { "type": "string", "const": "household.authz.decided" },
-    "__schema24": { "type": "string", "enum": ["permitted", "denied", "indeterminate"] },
+    "__schema24": { "type": "string", "const": "household.authz.decided" },
     "__schema25": {
       "description": "Authorization decision identifier joining to the decision record.",
       "examples": ["dec-01j0000000000000000000001"],
@@ -468,6 +485,104 @@
       "examples": ["1.0.0"],
       "$ref": "#/$defs/__schema14"
     },
+    "__schema30": { "type": "string", "const": "permitted" },
+    "HouseholdAuthzDeniedEvent": {
+      "type": "object",
+      "properties": {
+        "contract_id": { "$ref": "#/$defs/__schema0" },
+        "contract_version": { "$ref": "#/$defs/__schema1" },
+        "event_id": { "$ref": "#/$defs/__schema2" },
+        "occurred_at": { "$ref": "#/$defs/__schema3" },
+        "request_id": { "$ref": "#/$defs/__schema4" },
+        "correlation_id": { "$ref": "#/$defs/__schema5" },
+        "causation_id": { "$ref": "#/$defs/__schema6" },
+        "boundary": { "$ref": "#/$defs/AuditBoundary" },
+        "principal": { "$ref": "#/$defs/HouseholdPrincipal" },
+        "agent_provenance": { "$ref": "#/$defs/__schema11" },
+        "deciding_control": { "$ref": "#/$defs/DecidingControl" },
+        "reason_code": { "$ref": "#/$defs/AuthorizationReasonCode" },
+        "unavailable_dependency": { "$ref": "#/$defs/__schema17" },
+        "event_type": { "$ref": "#/$defs/__schema24" },
+        "decision_id": { "$ref": "#/$defs/__schema25" },
+        "action": { "$ref": "#/$defs/ActionCapability" },
+        "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
+        "policy_model_version": { "$ref": "#/$defs/__schema29" },
+        "outcome": { "$ref": "#/$defs/__schema31" }
+      },
+      "required": [
+        "contract_id",
+        "contract_version",
+        "event_id",
+        "occurred_at",
+        "request_id",
+        "correlation_id",
+        "boundary",
+        "principal",
+        "deciding_control",
+        "reason_code",
+        "event_type",
+        "decision_id",
+        "action",
+        "resource",
+        "outcome"
+      ],
+      "additionalProperties": false,
+      "title": "Household authorization denied event",
+      "description": "Durable audit record emitted when authorization or safety policy denied an action."
+    },
+    "__schema31": { "type": "string", "const": "denied" },
+    "HouseholdAuthzIndeterminateEvent": {
+      "type": "object",
+      "properties": {
+        "contract_id": { "$ref": "#/$defs/__schema0" },
+        "contract_version": { "$ref": "#/$defs/__schema1" },
+        "event_id": { "$ref": "#/$defs/__schema2" },
+        "occurred_at": { "$ref": "#/$defs/__schema3" },
+        "request_id": { "$ref": "#/$defs/__schema4" },
+        "correlation_id": { "$ref": "#/$defs/__schema5" },
+        "causation_id": { "$ref": "#/$defs/__schema6" },
+        "boundary": { "$ref": "#/$defs/AuditBoundary" },
+        "principal": { "$ref": "#/$defs/HouseholdPrincipal" },
+        "agent_provenance": { "$ref": "#/$defs/__schema11" },
+        "deciding_control": { "$ref": "#/$defs/DecidingControl" },
+        "reason_code": { "$ref": "#/$defs/AuthorizationReasonCode" },
+        "unavailable_dependency": { "$ref": "#/$defs/__schema32" },
+        "event_type": { "$ref": "#/$defs/__schema24" },
+        "decision_id": { "$ref": "#/$defs/__schema25" },
+        "action": { "$ref": "#/$defs/ActionCapability" },
+        "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
+        "policy_model_version": { "$ref": "#/$defs/__schema29" },
+        "outcome": { "$ref": "#/$defs/__schema33" }
+      },
+      "required": [
+        "contract_id",
+        "contract_version",
+        "event_id",
+        "occurred_at",
+        "request_id",
+        "correlation_id",
+        "boundary",
+        "principal",
+        "deciding_control",
+        "reason_code",
+        "unavailable_dependency",
+        "event_type",
+        "decision_id",
+        "action",
+        "resource",
+        "outcome"
+      ],
+      "additionalProperties": false,
+      "title": "Household authorization indeterminate event",
+      "description": "Durable audit record emitted when authorization could not be decided; requires naming the unavailable dependency."
+    },
+    "__schema32": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Required named unavailable dependency that prevented rendering a live authorization decision (ADR-0008, ADR-0009).",
+      "examples": ["policy-decision-point"]
+    },
+    "__schema33": { "type": "string", "const": "indeterminate" },
     "HouseholdBindingFailureEvent": {
       "type": "object",
       "properties": {
@@ -483,16 +598,16 @@
         "agent_provenance": { "$ref": "#/$defs/__schema11" },
         "deciding_control": { "$ref": "#/$defs/DecidingControl" },
         "reason_code": { "$ref": "#/$defs/AuthorizationReasonCode" },
-        "unavailable_dependency": { "$ref": "#/$defs/__schema16" },
-        "event_type": { "$ref": "#/$defs/__schema30" },
-        "outcome": { "$ref": "#/$defs/__schema31" },
-        "decision_id": { "$ref": "#/$defs/__schema32" },
+        "unavailable_dependency": { "$ref": "#/$defs/__schema17" },
+        "event_type": { "$ref": "#/$defs/__schema34" },
+        "outcome": { "$ref": "#/$defs/__schema35" },
+        "decision_id": { "$ref": "#/$defs/__schema36" },
         "expected_action": { "$ref": "#/$defs/ActionCapability" },
         "observed_action": { "$ref": "#/$defs/ActionCapability" },
         "expected_resource_id": { "$ref": "#/$defs/PlatformResourceId" },
         "observed_resource_id": { "$ref": "#/$defs/PlatformResourceId" },
         "mismatch_kind": { "$ref": "#/$defs/BindingMismatchKind" },
-        "policy_model_version": { "$ref": "#/$defs/__schema33" }
+        "policy_model_version": { "$ref": "#/$defs/__schema37" }
       },
       "required": [
         "contract_id",
@@ -518,14 +633,14 @@
       "title": "Household authorization binding failure event",
       "description": "Distinct security audit event emitted when bound-approval verification fails (ADR-0008 §3)."
     },
-    "__schema30": { "type": "string", "const": "household.authz.binding_failure" },
-    "__schema31": {
+    "__schema34": { "type": "string", "const": "household.authz.binding_failure" },
+    "__schema35": {
       "type": "string",
       "const": "binding_failure",
       "description": "Distinct intrusion-signal outcome, never collapsed into ordinary denial.",
       "examples": ["binding_failure"]
     },
-    "__schema32": {
+    "__schema36": {
       "description": "Decision identifier carried by the mismatched approval.",
       "examples": ["dec-01j0000000000000000000001"],
       "$ref": "#/$defs/CorrelationId"
@@ -544,7 +659,7 @@
       "description": "Specific bound-approval claim that failed verification (ADR-0008 §3).",
       "examples": ["resource_id", "action_type", "request_digest"]
     },
-    "__schema33": { "$ref": "#/$defs/__schema14" },
+    "__schema37": { "$ref": "#/$defs/__schema14" },
     "HouseholdStateReadEvent": {
       "type": "object",
       "properties": {
@@ -560,14 +675,14 @@
         "agent_provenance": { "$ref": "#/$defs/__schema11" },
         "deciding_control": { "$ref": "#/$defs/DecidingControl" },
         "reason_code": { "$ref": "#/$defs/AuthorizationReasonCode" },
-        "unavailable_dependency": { "$ref": "#/$defs/__schema16" },
-        "event_type": { "$ref": "#/$defs/__schema34" },
-        "outcome": { "$ref": "#/$defs/__schema35" },
-        "operation_id": { "$ref": "#/$defs/__schema36" },
+        "unavailable_dependency": { "$ref": "#/$defs/__schema17" },
+        "event_type": { "$ref": "#/$defs/__schema38" },
+        "outcome": { "$ref": "#/$defs/__schema39" },
+        "operation_id": { "$ref": "#/$defs/__schema40" },
         "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
         "state_outcome": { "$ref": "#/$defs/StateOutcomeKind" },
-        "freshness_status": { "$ref": "#/$defs/__schema37" },
-        "decision_id": { "$ref": "#/$defs/__schema38" }
+        "freshness_status": { "$ref": "#/$defs/__schema41" },
+        "decision_id": { "$ref": "#/$defs/__schema42" }
       },
       "required": [
         "contract_id",
@@ -588,11 +703,16 @@
       ],
       "additionalProperties": false,
       "title": "Household state read audit event",
-      "description": "Durable audit record for a governed household state read and its state outcome."
+      "description": "Durable audit record for a completed governed household state read and its state outcome."
     },
-    "__schema34": { "type": "string", "const": "household.state.read" },
-    "__schema35": { "type": "string", "enum": ["succeeded", "denied", "degraded_refused"] },
-    "__schema36": {
+    "__schema38": { "type": "string", "const": "household.state.read" },
+    "__schema39": {
+      "type": "string",
+      "const": "succeeded",
+      "description": "State read succeeded (authorization denials route to `household.authz.decided` and degraded refusals to `household.degraded.refused`).",
+      "examples": ["succeeded"]
+    },
+    "__schema40": {
       "type": "string",
       "minLength": 1,
       "description": "Stable operation identifier executed for this state read.",
@@ -605,7 +725,7 @@
       "description": "Discriminant separating established observations (`known`) from unestablished (`unknown`), unreachable (`unavailable`), and conflicting (`ambiguous`) outcomes.",
       "examples": ["known", "unknown", "unavailable", "ambiguous"]
     },
-    "__schema37": { "$ref": "#/$defs/StateFreshnessStatus" },
+    "__schema41": { "$ref": "#/$defs/StateFreshnessStatus" },
     "StateFreshnessStatus": {
       "type": "string",
       "enum": ["fresh", "stale"],
@@ -613,7 +733,7 @@
       "description": "Orthogonal freshness of a known observation. `stale` means a real value older than the freshness budget — never collapsed into `unknown` or `unavailable`.",
       "examples": ["fresh", "stale"]
     },
-    "__schema38": { "$ref": "#/$defs/CorrelationId" },
+    "__schema42": { "$ref": "#/$defs/CorrelationId" },
     "HouseholdDegradedRefusedEvent": {
       "type": "object",
       "properties": {
@@ -629,15 +749,15 @@
         "agent_provenance": { "$ref": "#/$defs/__schema11" },
         "deciding_control": { "$ref": "#/$defs/DecidingControl" },
         "reason_code": { "$ref": "#/$defs/AuthorizationReasonCode" },
-        "unavailable_dependency": { "$ref": "#/$defs/__schema39" },
-        "event_type": { "$ref": "#/$defs/__schema40" },
-        "outcome": { "$ref": "#/$defs/__schema41" },
-        "operation_id": { "$ref": "#/$defs/__schema42" },
+        "unavailable_dependency": { "$ref": "#/$defs/__schema43" },
+        "event_type": { "$ref": "#/$defs/__schema44" },
+        "outcome": { "$ref": "#/$defs/__schema45" },
+        "operation_id": { "$ref": "#/$defs/__schema46" },
         "action": { "$ref": "#/$defs/ActionCapability" },
         "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
         "outage_mode": { "$ref": "#/$defs/OutageMode" },
         "declared_degraded_class": { "$ref": "#/$defs/DegradedModeClass" },
-        "effective_degraded_posture": { "$ref": "#/$defs/__schema43" }
+        "effective_degraded_posture": { "$ref": "#/$defs/__schema47" }
       },
       "required": [
         "contract_id",
@@ -664,15 +784,15 @@
       "title": "Household degraded-mode refusal event",
       "description": "Durable audit record emitted whenever degraded-mode posture refuses an operation, naming the unavailable dependency."
     },
-    "__schema39": {
+    "__schema43": {
       "type": "string",
       "minLength": 1,
       "description": "Required named unavailable dependency causing this degraded refusal (ADR-0009).",
       "examples": ["policy-decision-point"]
     },
-    "__schema40": { "type": "string", "const": "household.degraded.refused" },
-    "__schema41": { "type": "string", "const": "degraded_refused" },
-    "__schema42": {
+    "__schema44": { "type": "string", "const": "household.degraded.refused" },
+    "__schema45": { "type": "string", "const": "degraded_refused" },
+    "__schema46": {
       "type": "string",
       "minLength": 1,
       "description": "Stable operation identifier refused under degraded mode.",
@@ -692,6 +812,6 @@
       "description": "Declared degraded-mode posture assigned per (operation, requester) (ADR-0009). Until U1 is closed by an ADR, BOUNDED behaves as FAIL_CLOSED.",
       "examples": ["CONTINUE", "BOUNDED", "FAIL_CLOSED", "EMERGENCY"]
     },
-    "__schema43": { "type": "string", "const": "FAIL_CLOSED" }
+    "__schema47": { "type": "string", "const": "FAIL_CLOSED" }
   }
 }

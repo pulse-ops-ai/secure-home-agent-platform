@@ -25,7 +25,7 @@ export interface ProblemTaxonomyEntry {
   readonly title: string
   readonly defaultStatus: number
   readonly category: ProblemCategory
-  readonly defaultDecidingControl?: DecidingControlT
+  readonly expectedDecidingControl?: DecidingControlT
   readonly requiresDecidingControl: boolean
   readonly requiresUnavailableDependency: boolean
 }
@@ -46,7 +46,7 @@ export const PROBLEM_TAXONOMY: Readonly<Record<ProblemCodeT, ProblemTaxonomyEntr
     title: 'Authentication required',
     defaultStatus: 401,
     category: 'authentication',
-    defaultDecidingControl: 'authentication',
+    expectedDecidingControl: 'authentication',
     requiresDecidingControl: true,
     requiresUnavailableDependency: false,
   },
@@ -56,7 +56,7 @@ export const PROBLEM_TAXONOMY: Readonly<Record<ProblemCodeT, ProblemTaxonomyEntr
     title: 'Authentication invalid',
     defaultStatus: 401,
     category: 'authentication',
-    defaultDecidingControl: 'authentication',
+    expectedDecidingControl: 'authentication',
     requiresDecidingControl: true,
     requiresUnavailableDependency: false,
   },
@@ -66,7 +66,7 @@ export const PROBLEM_TAXONOMY: Readonly<Record<ProblemCodeT, ProblemTaxonomyEntr
     title: 'Authentication credential expired',
     defaultStatus: 401,
     category: 'authentication',
-    defaultDecidingControl: 'authentication',
+    expectedDecidingControl: 'authentication',
     requiresDecidingControl: true,
     requiresUnavailableDependency: false,
   },
@@ -76,7 +76,7 @@ export const PROBLEM_TAXONOMY: Readonly<Record<ProblemCodeT, ProblemTaxonomyEntr
     title: 'Authorization denied',
     defaultStatus: 403,
     category: 'authorization',
-    defaultDecidingControl: 'authorization',
+    expectedDecidingControl: 'authorization',
     requiresDecidingControl: true,
     requiresUnavailableDependency: false,
   },
@@ -86,7 +86,7 @@ export const PROBLEM_TAXONOMY: Readonly<Record<ProblemCodeT, ProblemTaxonomyEntr
     title: 'Delegation authorization denied',
     defaultStatus: 403,
     category: 'authorization',
-    defaultDecidingControl: 'authorization',
+    expectedDecidingControl: 'authorization',
     requiresDecidingControl: true,
     requiresUnavailableDependency: false,
   },
@@ -96,7 +96,7 @@ export const PROBLEM_TAXONOMY: Readonly<Record<ProblemCodeT, ProblemTaxonomyEntr
     title: 'Approval binding verification failed',
     defaultStatus: 403,
     category: 'binding_failure',
-    defaultDecidingControl: 'authorization',
+    expectedDecidingControl: 'authorization',
     requiresDecidingControl: true,
     requiresUnavailableDependency: false,
   },
@@ -106,7 +106,7 @@ export const PROBLEM_TAXONOMY: Readonly<Record<ProblemCodeT, ProblemTaxonomyEntr
     title: 'Deterministic safety policy denied',
     defaultStatus: 403,
     category: 'safety_policy',
-    defaultDecidingControl: 'safety_policy',
+    expectedDecidingControl: 'safety_policy',
     requiresDecidingControl: true,
     requiresUnavailableDependency: false,
   },
@@ -116,7 +116,7 @@ export const PROBLEM_TAXONOMY: Readonly<Record<ProblemCodeT, ProblemTaxonomyEntr
     title: 'Sandbox capability denied',
     defaultStatus: 403,
     category: 'sandbox_capability',
-    defaultDecidingControl: 'sandbox_capability',
+    expectedDecidingControl: 'sandbox_capability',
     requiresDecidingControl: true,
     requiresUnavailableDependency: false,
   },
@@ -135,7 +135,7 @@ export const PROBLEM_TAXONOMY: Readonly<Record<ProblemCodeT, ProblemTaxonomyEntr
     title: 'Bounded degraded operation failed closed',
     defaultStatus: 503,
     category: 'degraded',
-    defaultDecidingControl: 'authorization',
+    expectedDecidingControl: 'authorization',
     requiresDecidingControl: false,
     requiresUnavailableDependency: true,
   },

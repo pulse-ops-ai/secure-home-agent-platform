@@ -138,6 +138,24 @@ const validateFilterValue = (
   }
 }
 
+const ownGet = <T>(record: Readonly<Record<string, T>>, key: string): T | undefined =>
+  Object.hasOwn(record, key) ? record[key] : undefined
+
+const valueSchemaForType = (valueType: FieldValueType | undefined): z.ZodType => {
+  switch (valueType) {
+    case 'string':
+      return z.string()
+    case 'number':
+      return z.number().finite()
+    case 'boolean':
+      return z.boolean()
+    case 'iso_datetime':
+      return z.iso.datetime()
+    case undefined:
+      return QueryScalarSchema
+  }
+}
+
 export const validateQueryAst = (
   config: AnyProjectionConfig,
   rawInput: unknown,
@@ -171,7 +189,7 @@ export const validateQueryAst = (
   for (let idx = 0; idx < requestedFields.length; idx += 1) {
     const field = requestedFields[idx]
     if (field === undefined) continue
-    const spec = config.fields[field]
+    const spec = ownGet(config.fields, field)
     if (!spec) {
       errors.push({
         path: `fields[${idx}]`,
@@ -205,7 +223,7 @@ export const validateQueryAst = (
   for (let idx = 0; idx < (input.filters ?? []).length; idx += 1) {
     const clause = input.filters?.[idx]
     if (!clause) continue
-    const spec = config.fields[clause.field]
+    const spec = ownGet(config.fields, clause.field)
     if (!spec) {
       errors.push({
         path: `filters[${idx}].field`,
@@ -256,7 +274,7 @@ export const validateQueryAst = (
     for (let idx = 0; idx < input.sort.length; idx += 1) {
       const clause = input.sort[idx]
       if (!clause) continue
-      const spec = config.fields[clause.field]
+      const spec = ownGet(config.fields, clause.field)
       if (!spec) {
         errors.push({
           path: `sort[${idx}].field`,
@@ -285,7 +303,7 @@ export const validateQueryAst = (
       validatedSort.push({ field: clause.field, direction: clause.direction })
     }
     const lastRequested = validatedSort[validatedSort.length - 1]
-    const lastRequestedSpec = lastRequested ? config.fields[lastRequested.field] : undefined
+    const lastRequestedSpec = lastRequested ? ownGet(config.fields, lastRequested.field) : undefined
     if (lastRequestedSpec && !lastRequestedSpec.uniqueTieBreaker) {
       if (!seenSortFields.has(config.tieBreaker.field)) {
         validatedSort.push({ ...config.tieBreaker })
@@ -300,7 +318,7 @@ export const validateQueryAst = (
   for (let idx = 0; idx < (input.includes ?? []).length; idx += 1) {
     const inc = input.includes?.[idx]
     if (!inc) continue
-    const spec = config.includes[inc.name]
+    const spec = ownGet(config.includes, inc.name)
     if (!spec) {
       errors.push({
         path: `includes[${idx}].name`,
@@ -395,6 +413,10 @@ export const parseQueryAst = (
 /**
  * Generates a strict publishable Zod schema for a module's query surface from
  * its single `ProjectionConfig` declaration (ADR-0012 §12).
+ *
+ * Per-field filter operators and value shapes, as well as per-include maxDepth
+ * and maxItems bounds, are encoded directly into discriminated union branches
+ * so the projected Zod / OpenAPI schema enforces the exact declared bounds.
  */
 export const createQueryInputSchema = (config: AnyProjectionConfig): z.ZodType => {
   const selectable = Object.entries(config.fields)
@@ -403,31 +425,53 @@ export const createQueryInputSchema = (config: AnyProjectionConfig): z.ZodType =
   const sortable = Object.entries(config.fields)
     .filter(([, spec]) => spec.sortable)
     .map(([name]) => name)
-  const filterable = Object.entries(config.fields)
-    .filter(([, spec]) => spec.filter !== undefined)
-    .map(([name]) => name)
-  const includeNames = Object.keys(config.includes)
 
   const selectableFieldEnum = z.enum(selectable as [string, ...string[]])
   const sortableFieldEnum = z.enum(sortable as [string, ...string[]])
 
-  const filterItemSchema =
-    filterable.length > 0
-      ? z.strictObject({
-          field: z.enum(filterable as [string, ...string[]]),
-          operator: FilterOperator,
-          value: z.union([QueryScalarSchema, z.array(QueryScalarSchema).min(1)]),
-        })
-      : z.never()
+  const filterBranches = Object.entries(config.fields)
+    .filter(
+      (entry): entry is [string, NonNullable<(typeof entry)[1]>] => entry[1].filter !== undefined,
+    )
+    .map(([name, spec]) => {
+      const operators = spec.filter?.operators ?? []
+      const scalar = valueSchemaForType(spec.filter?.valueType)
+      const valueSchema = z.union([scalar, z.array(scalar).min(1)])
+      return z.strictObject({
+        field: z.literal(name),
+        operator: z.enum(operators as [FilterOperatorT, ...FilterOperatorT[]]),
+        value: valueSchema,
+      })
+    })
 
-  const includeItemSchema =
-    includeNames.length > 0
-      ? z.strictObject({
-          name: z.enum(includeNames as [string, ...string[]]),
-          depth: z.int().min(1).max(config.maxIncludeDepth).optional(),
-          limit: z.int().min(1).optional(),
-        })
-      : z.never()
+  const [firstFilter, ...restFilters] = filterBranches
+  const filterItemSchema: z.ZodType =
+    firstFilter === undefined
+      ? z.never()
+      : restFilters.length === 0
+        ? firstFilter
+        : z.discriminatedUnion('field', [firstFilter, ...restFilters])
+
+  const includeBranches = Object.entries(config.includes).map(([name, spec]) => {
+    const effectiveMaxDepth = Math.min(spec.maxDepth, config.maxIncludeDepth)
+    const limitSchema =
+      spec.maxItems !== undefined
+        ? z.int().min(1).max(spec.maxItems).optional()
+        : z.int().min(1).optional()
+    return z.strictObject({
+      name: z.literal(name),
+      depth: z.int().min(1).max(effectiveMaxDepth).optional(),
+      limit: limitSchema,
+    })
+  })
+
+  const [firstInclude, ...restIncludes] = includeBranches
+  const includeItemSchema: z.ZodType =
+    firstInclude === undefined
+      ? z.never()
+      : restIncludes.length === 0
+        ? firstInclude
+        : z.discriminatedUnion('name', [firstInclude, ...restIncludes])
 
   return z
     .strictObject({

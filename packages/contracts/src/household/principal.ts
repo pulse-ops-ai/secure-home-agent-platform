@@ -131,7 +131,7 @@ export const HouseholdPrincipal = z
     id: 'HouseholdPrincipal',
     title: 'Household principal',
     description:
-      'Authenticated caller identity with explicit principal type and discriminated acting attribution (ADR-0004).',
+      'Authenticated caller identity with explicit principal type and discriminated acting attribution (ADR-0004). For agent principals, `delegated` names the human actor and `autonomous` declares no human actor; for direct interactive `user` or `service` callers acting on their own behalf with no separate delegator, use `{ kind: "autonomous" }` (or `delegated` only when acting on behalf of another subject).',
     examples: [
       {
         sub: 'agent:garage-reader-run-1',
@@ -141,6 +141,11 @@ export const HouseholdPrincipal = z
       {
         sub: 'agent:nightly-audit-run-1',
         principal_type: 'agent',
+        acting: { kind: 'autonomous' },
+      },
+      {
+        sub: 'user:household-owner-1',
+        principal_type: 'user',
         acting: { kind: 'autonomous' },
       },
     ],

@@ -164,17 +164,23 @@ const isOptionalOrDefaultSchema = (schema: z.ZodType): boolean => {
   return schema.safeParse(undefined).success
 }
 
-const assertPublishableSchema = (label: string, schema: z.ZodType, violations: string[]): void => {
+const assertPublishableSchema = (
+  label: string,
+  schema: z.ZodType,
+  violations: string[],
+  io: 'input' | 'output' = 'output',
+): Record<string, unknown> | undefined => {
   try {
-    z.toJSONSchema(schema, {
+    return z.toJSONSchema(schema, {
       target: 'draft-2020-12',
       unrepresentable: 'throw',
-      io: 'output',
+      io,
       reused: 'ref',
-    })
+    }) as Record<string, unknown>
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     violations.push(`${label} schema is not JSON-Schema publishable: ${message}`)
+    return undefined
   }
 }
 
@@ -215,46 +221,50 @@ export const validateOperationContractInput = (
     violations.push(`HTTP ${input.method} operations must not declare a request body`)
   }
 
-  // Hard rule: path parameters must match route template 1-to-1 and never be optional (ADR-0012 §8).
+  // Hard rule: path parameters must match route template 1-to-1, be strict, and never be optional (ADR-0012 §8).
   if (pathParams.length > 0 && input.params === undefined) {
     violations.push(
       `path "${input.path}" declares placeholders (${pathParams.join(', ')}) but no params schema was supplied`,
     )
-  } else if (pathParams.length === 0 && input.params !== undefined) {
-    const schemaKeys = Object.keys(input.params.shape)
-    if (schemaKeys.length > 0) {
-      violations.push(
-        `params schema declares keys (${schemaKeys.join(', ')}) absent from path "${input.path}"`,
-      )
-    }
   } else if (input.params !== undefined) {
     const schemaKeys = Object.keys(input.params.shape)
-    const schemaKeySet = new Set(schemaKeys)
-    for (const placeholder of pathParams) {
-      if (!schemaKeySet.has(placeholder)) {
-        violations.push(`path placeholder "{${placeholder}}" is missing from params schema`)
-      }
-    }
-    for (const key of schemaKeys) {
-      if (!uniquePathParams.has(key)) {
-        violations.push(`params schema field "${key}" does not appear in path "${input.path}"`)
-      }
-      const fieldSchema = input.params.shape[key]
-      if (fieldSchema && isOptionalOrDefaultSchema(fieldSchema as z.ZodType)) {
+    if (pathParams.length === 0) {
+      if (schemaKeys.length > 0) {
         violations.push(
-          `path parameter "${key}" must be required; optional or defaulted path parameters are contract errors (ADR-0012 §8)`,
+          `params schema declares keys (${schemaKeys.join(', ')}) absent from path "${input.path}"`,
         )
       }
+    } else {
+      const schemaKeySet = new Set(schemaKeys)
+      for (const placeholder of pathParams) {
+        if (!schemaKeySet.has(placeholder)) {
+          violations.push(`path placeholder "{${placeholder}}" is missing from params schema`)
+        }
+      }
+      for (const key of schemaKeys) {
+        if (!uniquePathParams.has(key)) {
+          violations.push(`params schema field "${key}" does not appear in path "${input.path}"`)
+        }
+        const fieldSchema = input.params.shape[key]
+        if (fieldSchema && isOptionalOrDefaultSchema(fieldSchema as z.ZodType)) {
+          violations.push(
+            `path parameter "${key}" must be required; optional or defaulted path parameters are contract errors (ADR-0012 §8)`,
+          )
+        }
+      }
     }
-    // Verify params schema is strict (rejects undeclared properties).
-    const projectedParams = z.toJSONSchema(input.params, {
-      target: 'draft-2020-12',
-      unrepresentable: 'throw',
-      io: 'output',
-      reused: 'ref',
-    }) as Record<string, unknown>
-    if (projectedParams['additionalProperties'] !== false) {
-      violations.push('params schema must use z.strictObject(...)')
+    // Verify params schema is publishable AND strict (check input mode so strip-mode z.object is caught).
+    const projectedParamsInput = assertPublishableSchema(
+      'params',
+      input.params,
+      violations,
+      'input',
+    )
+    if (projectedParamsInput !== undefined) {
+      assertPublishableSchema('params', input.params, violations, 'output')
+      if (projectedParamsInput['additionalProperties'] !== false) {
+        violations.push('params schema must use z.strictObject(...)')
+      }
     }
   }
 
@@ -334,7 +344,6 @@ export const validateOperationContractInput = (
     violations.push(`responseStatus ${status} must be a 2xx integer status code`)
   }
 
-  if (input.params !== undefined) assertPublishableSchema('params', input.params, violations)
   if (input.query !== undefined) assertPublishableSchema('query', input.query, violations)
   if (input.body !== undefined) assertPublishableSchema('body', input.body, violations)
   assertPublishableSchema('response', input.response, violations)

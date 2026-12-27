@@ -263,6 +263,7 @@ export interface EnvelopeSchemaOptions {
   readonly id?: string
   readonly title?: string
   readonly description?: string
+  readonly examples?: readonly unknown[]
 }
 
 /** Single-resource response envelope factory (`ResourceResponse<T>`). */
@@ -292,6 +293,7 @@ export const ResourceResponse = <T extends z.ZodType>(
       description:
         options?.description ??
         'Canonical single-resource response envelope carrying typed data and correlation/warning metadata.',
+      ...(options?.examples !== undefined ? { examples: options.examples } : {}),
     })
 
 /** Collection response envelope factory (`CollectionResponse<T>`). */
@@ -325,6 +327,7 @@ export const CollectionResponse = <T extends z.ZodType>(
       description:
         options?.description ??
         'Canonical cursor-paginated collection response envelope with explicit count mode, query echo, and warnings.',
+      ...(options?.examples !== undefined ? { examples: options.examples } : {}),
     })
 
 export const OperationAcceptedResponse = z
@@ -367,7 +370,7 @@ export const OperationAcceptedResponse = z
         poll_path: '/v1/operations/op-01j0000000000000000000001',
         accepted_at: '2026-08-06T12:00:01Z',
         meta: {
-          operation_id: 'garage.getDoorState',
+          operation_id: 'household.diagnostics.refresh',
           request_id: 'req-01j0000000000000000000001',
           correlation_id: 'corr-01j0000000000000000000001',
           generated_at: '2026-08-06T12:00:01Z',
@@ -378,10 +381,45 @@ export const OperationAcceptedResponse = z
     ],
   })
 
+const EXAMPLE_GARAGE_KNOWN_OUTCOME = {
+  outcome: 'known' as const,
+  resource: {
+    kind: 'device' as const,
+    id: 'door:garage-main',
+    sensitivity: 'household-sensitive' as const,
+    home_id: 'home:primary',
+    area_id: 'area:garage',
+    capability_class: 'capability:garage_door',
+  },
+  value: { position: 'closed' as const },
+  freshness: {
+    status: 'fresh' as const,
+    observed_at: '2026-08-06T12:00:00Z',
+    received_at: '2026-08-06T12:00:01Z',
+    max_age_seconds: 60,
+  },
+}
+
+const EXAMPLE_GARAGE_RESPONSE_META = {
+  operation_id: 'garage.getDoorState',
+  request_id: 'req-01j0000000000000000000001',
+  correlation_id: 'corr-01j0000000000000000000001',
+  generated_at: '2026-08-06T12:00:01Z',
+  schema_version: '1.0.0',
+  warnings: [],
+}
+
 export const GarageDoorStateResourceResponse = ResourceResponse(GarageDoorStateOutcome, {
   id: 'GarageDoorStateResourceResponse',
   title: 'Garage door state resource response',
   description: 'Single-resource response envelope carrying a GarageDoorStateOutcome.',
+  examples: [
+    {
+      kind: 'resource',
+      data: EXAMPLE_GARAGE_KNOWN_OUTCOME,
+      meta: EXAMPLE_GARAGE_RESPONSE_META,
+    },
+  ],
 })
 
 export const GarageDoorStateCollectionResponse = CollectionResponse(GarageDoorStateOutcome, {
@@ -389,6 +427,31 @@ export const GarageDoorStateCollectionResponse = CollectionResponse(GarageDoorSt
   title: 'Garage door state collection response',
   description:
     'Cursor-paginated collection response envelope carrying GarageDoorStateOutcome items.',
+  examples: [
+    {
+      kind: 'collection',
+      data: [EXAMPLE_GARAGE_KNOWN_OUTCOME],
+      page: {
+        has_next_page: false,
+        has_previous_page: false,
+        start_cursor: 'Y3Vyc29yX3YxXzAwMDE',
+        end_cursor: 'Y3Vyc29yX3YxXzAwMDE',
+        page_size: 20,
+        count: { mode: 'none' },
+      },
+      query: {
+        filters: [],
+        sort: [
+          { field: 'observed_at', direction: 'desc' },
+          { field: 'id', direction: 'asc' },
+        ],
+        default_sort_applied: true,
+        fields: ['id', 'area_id', 'outcome', 'position', 'freshness_status', 'observed_at'],
+        includes: [],
+      },
+      meta: { ...EXAMPLE_GARAGE_RESPONSE_META, query_model_version: '1.0.0' },
+    },
+  ],
 })
 
 export const ResponseEnvelopeContract = z

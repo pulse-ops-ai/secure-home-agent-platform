@@ -165,6 +165,7 @@ export const HouseholdAuthnSucceededEvent = z
     event_type: z.literal('household.authn.succeeded'),
     outcome: z.literal('succeeded'),
     deciding_control: z.literal('authentication'),
+    reason_code: z.literal('authentication_succeeded'),
   })
   .meta({
     id: 'HouseholdAuthnSucceededEvent',
@@ -186,26 +187,75 @@ export const HouseholdAuthnFailedEvent = z
       'Durable audit record emitted when caller authentication failed; carries zero credential values.',
   })
 
-export const HouseholdAuthzDecidedEvent = z
+const authzDecisionFields = {
+  ...auditEnvelope,
+  event_type: z.literal('household.authz.decided'),
+  decision_id: CorrelationId.meta({
+    description: 'Authorization decision identifier joining to the decision record.',
+    examples: ['dec-01j0000000000000000000001'],
+  }),
+  action: ActionCapability,
+  resource: HouseholdResourceRef,
+  policy_model_version: SemVer.optional().meta({
+    description: 'Policy model version that produced the decision, when reachable.',
+    examples: ['1.0.0'],
+  }),
+} as const
+
+export const HouseholdAuthzPermittedEvent = z
   .strictObject({
-    ...auditEnvelope,
-    event_type: z.literal('household.authz.decided'),
-    outcome: z.enum(['permitted', 'denied', 'indeterminate']),
-    decision_id: CorrelationId.meta({
-      description: 'Authorization decision identifier joining to the decision record.',
-      examples: ['dec-01j0000000000000000000001'],
-    }),
-    action: ActionCapability,
-    resource: HouseholdResourceRef,
-    policy_model_version: SemVer.optional().meta({
-      description: 'Policy model version that produced the decision, when reachable.',
-      examples: ['1.0.0'],
-    }),
+    ...authzDecisionFields,
+    outcome: z.literal('permitted'),
   })
+  .meta({
+    id: 'HouseholdAuthzPermittedEvent',
+    title: 'Household authorization permitted event',
+    description: 'Durable audit record emitted when authorization permitted a requested action.',
+  })
+
+export const HouseholdAuthzDeniedEvent = z
+  .strictObject({
+    ...authzDecisionFields,
+    outcome: z.literal('denied'),
+  })
+  .meta({
+    id: 'HouseholdAuthzDeniedEvent',
+    title: 'Household authorization denied event',
+    description:
+      'Durable audit record emitted when authorization or safety policy denied an action.',
+  })
+
+export const HouseholdAuthzIndeterminateEvent = z
+  .strictObject({
+    ...authzDecisionFields,
+    outcome: z.literal('indeterminate'),
+    unavailable_dependency: z
+      .string()
+      .min(1)
+      .meta({
+        description:
+          'Required named unavailable dependency that prevented rendering a live authorization decision (ADR-0008, ADR-0009).',
+        examples: ['policy-decision-point'],
+      }),
+  })
+  .meta({
+    id: 'HouseholdAuthzIndeterminateEvent',
+    title: 'Household authorization indeterminate event',
+    description:
+      'Durable audit record emitted when authorization could not be decided; requires naming the unavailable dependency.',
+  })
+
+export const HouseholdAuthzDecidedEvent = z
+  .discriminatedUnion('outcome', [
+    HouseholdAuthzPermittedEvent,
+    HouseholdAuthzDeniedEvent,
+    HouseholdAuthzIndeterminateEvent,
+  ])
   .meta({
     id: 'HouseholdAuthzDecidedEvent',
     title: 'Household authorization decided event',
-    description: 'Durable audit record for a relationship authorization or safety-policy verdict.',
+    description:
+      'Durable audit record for a relationship authorization or safety-policy verdict (`permitted` | `denied` | fail-closed `indeterminate` requiring `unavailable_dependency`).',
   })
 
 export const HouseholdBindingFailureEvent = z
@@ -238,7 +288,11 @@ export const HouseholdStateReadEvent = z
   .strictObject({
     ...auditEnvelope,
     event_type: z.literal('household.state.read'),
-    outcome: z.enum(['succeeded', 'denied', 'degraded_refused']),
+    outcome: z.literal('succeeded').meta({
+      description:
+        'State read succeeded (authorization denials route to `household.authz.decided` and degraded refusals to `household.degraded.refused`).',
+      examples: ['succeeded'],
+    }),
     operation_id: z
       .string()
       .min(1)
@@ -254,7 +308,8 @@ export const HouseholdStateReadEvent = z
   .meta({
     id: 'HouseholdStateReadEvent',
     title: 'Household state read audit event',
-    description: 'Durable audit record for a governed household state read and its state outcome.',
+    description:
+      'Durable audit record for a completed governed household state read and its state outcome.',
   })
 
 export const HouseholdDegradedRefusedEvent = z

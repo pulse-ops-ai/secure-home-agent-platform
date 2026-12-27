@@ -47,7 +47,7 @@ freshness metadata (`fresh | stale`, `observed_at`, `received_at`, optional
 #### Scenario: Ambiguous state requires conflicting candidates
 
 - **GIVEN** an observation with `outcome: "ambiguous"` carrying fewer than two
-  `candidate_positions`
+  `candidate_states`
 - **WHEN** the observation is parsed against `GarageDoorStateOutcome`
 - **THEN** parsing fails closed
 

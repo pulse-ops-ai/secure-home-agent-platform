@@ -54,11 +54,9 @@ export const resolveEffectiveDegradedPosture = (
     case 'FAIL_CLOSED':
       return 'FAIL_CLOSED'
     case 'EMERGENCY':
-      // ADR-0009 §2: EMERGENCY applies only to deterministic local life-safety
-      // automation — never interactive human or agent requests.
-      return requester === undefined || requester === 'predeclared_local_automation'
-        ? 'EMERGENCY'
-        : 'FAIL_CLOSED'
+      // ADR-0009 §2: EMERGENCY applies ONLY when requester is explicitly
+      // `predeclared_local_automation`. Omitted or other requesters fail closed.
+      return requester === 'predeclared_local_automation' ? 'EMERGENCY' : 'FAIL_CLOSED'
   }
 }
 
@@ -124,7 +122,10 @@ export const classifyDegradedOperation = (
     requester: input.requester,
     outageMode: input.outageMode,
     unavailableDependency: dependency,
-    reasonCode: 'relationship_permitted',
+    reasonCode:
+      effectivePosture === 'EMERGENCY'
+        ? 'emergency_policy_permitted'
+        : 'degraded_continue_permitted',
     u1BoundedFallbackApplied: false,
     requiresAudit: true,
   }

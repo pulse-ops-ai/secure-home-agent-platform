@@ -274,14 +274,41 @@ export const projectOpenApiDocument = (
   }
 }
 
-const validateSchemaExamples = (label: string, schema: z.ZodType, violations: string[]): void => {
+const validateSchemaExamples = (
+  label: string,
+  schema: z.ZodType,
+  violations: string[],
+  visited: Set<z.ZodType> = new Set(),
+): void => {
+  if (visited.has(schema)) return
+  visited.add(schema)
+
   const meta = schema.meta()
   const examples = meta?.['examples']
-  if (!Array.isArray(examples)) return
-  for (let idx = 0; idx < examples.length; idx += 1) {
-    const res = schema.safeParse(examples[idx])
-    if (!res.success) {
-      violations.push(`${label} example[${idx}] fails its own Zod schema: ${res.error.message}`)
+  if (Array.isArray(examples)) {
+    for (let idx = 0; idx < examples.length; idx += 1) {
+      const res = schema.safeParse(examples[idx])
+      if (!res.success) {
+        violations.push(`${label} example[${idx}] fails its own Zod schema: ${res.error.message}`)
+      }
+    }
+  }
+
+  // Recurse into nested object, array, optional/nullable, and union schemas so
+  // nested component examples are validated alongside top-level examples.
+  if (schema instanceof z.ZodObject) {
+    for (const [key, child] of Object.entries(schema.shape)) {
+      validateSchemaExamples(`${label}.${key}`, child as z.ZodType, violations, visited)
+    }
+  } else if (schema instanceof z.ZodArray) {
+    validateSchemaExamples(`${label}[]`, schema.element as z.ZodType, violations, visited)
+  } else if (schema instanceof z.ZodOptional || schema instanceof z.ZodNullable) {
+    validateSchemaExamples(label, schema.unwrap() as z.ZodType, violations, visited)
+  } else if (schema instanceof z.ZodUnion || schema instanceof z.ZodDiscriminatedUnion) {
+    const options = schema.options as readonly z.ZodType[]
+    for (let idx = 0; idx < options.length; idx += 1) {
+      const option = options[idx]
+      if (option) validateSchemaExamples(`${label}[union:${idx}]`, option, violations, visited)
     }
   }
 }

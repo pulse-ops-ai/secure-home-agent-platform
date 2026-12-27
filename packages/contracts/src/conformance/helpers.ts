@@ -61,6 +61,7 @@ export const FORBIDDEN_STRUCTURAL_NAMES = [
   'typeorm',
   'kysely',
   'ajv',
+  'zod',
 ]
 
 export const FORBIDDEN_STRUCTURAL_PHRASES = ['home_assistant', 'home-assistant']

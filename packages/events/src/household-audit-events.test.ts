@@ -52,7 +52,7 @@ describe('household audit events (EX-HH-003, ADV-005)', () => {
         event_type: 'household.authn.succeeded',
         outcome: 'succeeded',
         deciding_control: 'authentication',
-        reason_code: 'relationship_permitted',
+        reason_code: 'authentication_succeeded',
       }),
       HouseholdAuditEvent.parse({
         ...BASE_ATTRIBUTION,
@@ -168,6 +168,65 @@ describe('household audit events (EX-HH-003, ADV-005)', () => {
         deciding_control: 'authentication',
         reason_code: 'authentication_invalid',
         raw_payload: { extra: true },
+      }).success,
+    ).toBe(false)
+  })
+
+  it('enforces B3/B4 schema constraints: state.read only succeeded, indeterminate authz requires unavailable_dependency, authn.succeeded requires authentication_succeeded', () => {
+    // household.state.read rejects denied or degraded_refused outcomes (routed to authz.decided / degraded.refused).
+    for (const illegalOutcome of ['denied', 'degraded_refused']) {
+      expect(
+        HouseholdAuditEvent.safeParse({
+          ...BASE_ATTRIBUTION,
+          event_type: 'household.state.read',
+          outcome: illegalOutcome,
+          deciding_control: 'authorization',
+          reason_code: 'relationship_denied',
+          operation_id: 'garage.getDoorState',
+          resource: GARAGE_RESOURCE,
+          state_outcome: 'unknown',
+        }).success,
+      ).toBe(false)
+    }
+
+    // household.authz.decided with outcome: indeterminate requires unavailable_dependency.
+    expect(
+      HouseholdAuditEvent.safeParse({
+        ...BASE_ATTRIBUTION,
+        boundary: 'policy_decision_point',
+        event_type: 'household.authz.decided',
+        outcome: 'indeterminate',
+        deciding_control: 'authorization',
+        reason_code: 'dependency_unavailable',
+        decision_id: 'dec-01j0000000000000000000009',
+        action: 'household.garage.read',
+        resource: GARAGE_RESOURCE,
+      }).success,
+    ).toBe(false)
+
+    expect(
+      HouseholdAuditEvent.parse({
+        ...BASE_ATTRIBUTION,
+        boundary: 'policy_decision_point',
+        event_type: 'household.authz.decided',
+        outcome: 'indeterminate',
+        deciding_control: 'authorization',
+        reason_code: 'dependency_unavailable',
+        unavailable_dependency: 'policy-decision-point',
+        decision_id: 'dec-01j0000000000000000000009',
+        action: 'household.garage.read',
+        resource: GARAGE_RESOURCE,
+      }).outcome,
+    ).toBe('indeterminate')
+
+    // household.authn.succeeded rejects non-authn reason codes like relationship_permitted.
+    expect(
+      HouseholdAuditEvent.safeParse({
+        ...BASE_ATTRIBUTION,
+        event_type: 'household.authn.succeeded',
+        outcome: 'succeeded',
+        deciding_control: 'authentication',
+        reason_code: 'relationship_permitted',
       }).success,
     ).toBe(false)
   })

@@ -46,6 +46,16 @@ export const createProblemDetails = (input: CreateProblemDetailsInput): ProblemD
   }
 
   if (
+    entry.expectedDecidingControl !== undefined &&
+    decidingControl !== undefined &&
+    decidingControl !== entry.expectedDecidingControl
+  ) {
+    throw new Error(
+      `Problem code "${input.code}" expects decidingControl "${entry.expectedDecidingControl}", got "${decidingControl}"`,
+    )
+  }
+
+  if (
     entry.requiresUnavailableDependency &&
     (input.unavailableDependency === undefined || input.unavailableDependency.trim().length === 0)
   ) {

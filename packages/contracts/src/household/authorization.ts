@@ -45,6 +45,7 @@ export const AuthorizationVerdict = z.enum(AUTHORIZATION_VERDICTS).meta({
 })
 
 export const AUTHORIZATION_REASON_CODES = [
+  'authentication_succeeded',
   'relationship_permitted',
   'relationship_denied',
   'delegation_missing',
@@ -55,6 +56,8 @@ export const AUTHORIZATION_REASON_CODES = [
   'authentication_invalid',
   'credential_expired',
   'safety_envelope_exceeded',
+  'degraded_continue_permitted',
+  'emergency_policy_permitted',
   'degraded_fail_closed',
   'bounded_authority_unimplemented',
   'dependency_unavailable',

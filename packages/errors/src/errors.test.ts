@@ -113,6 +113,23 @@ describe('fail-closed problem construction guards (EX-HH-004, ADV-006)', () => {
         detail: 'Missing control',
       }),
     ).toThrow(/decidingControl/)
+
+    // Mismatched decidingControl against expectedDecidingControl is refused.
+    expect(() =>
+      createProblemDetails({
+        code: 'safety.policy_denied',
+        decidingControl: 'authentication',
+        detail: 'Wrong deciding control',
+      }),
+    ).toThrow(/expects decidingControl/)
+
+    expect(() =>
+      createProblemDetails({
+        code: 'authorization.denied',
+        decidingControl: 'sandbox_capability',
+        detail: 'Wrong deciding control',
+      }),
+    ).toThrow(/expects decidingControl/)
   })
 
   it('refuses degraded and unavailable problems without an explicit unavailableDependency (ADR-0009)', () => {
@@ -187,12 +204,32 @@ describe('degraded-mode classification and U1 BOUNDED -> FAIL_CLOSED posture (MU
     expect(unclassified.problemCode).toBe('degraded.unclassified_fail_closed')
   })
 
-  it('fences EMERGENCY strictly away from interactive human and agent requesters (ADR-0009 §2)', () => {
+  it('fences EMERGENCY strictly to explicit predeclared_local_automation and emits dedicated non-authz reason codes (ADR-0009 §2)', () => {
+    expect(resolveEffectiveDegradedPosture('EMERGENCY')).toBe('FAIL_CLOSED')
     expect(resolveEffectiveDegradedPosture('EMERGENCY', 'predeclared_local_automation')).toBe(
       'EMERGENCY',
     )
     expect(resolveEffectiveDegradedPosture('EMERGENCY', 'interactive_human')).toBe('FAIL_CLOSED')
     expect(resolveEffectiveDegradedPosture('EMERGENCY', 'agent')).toBe('FAIL_CLOSED')
+
+    const allowedContinue = classifyDegradedOperation({
+      declaredClass: 'CONTINUE',
+      requester: 'interactive_human',
+      outageMode: 'wan_down',
+      unavailableDependency: 'policy-decision-point',
+    })
+    expect(allowedContinue.permitted).toBe(true)
+    expect(allowedContinue.reasonCode).toBe('degraded_continue_permitted')
+
+    const allowedEmergency = classifyDegradedOperation({
+      declaredClass: 'EMERGENCY',
+      requester: 'predeclared_local_automation',
+      outageMode: 'wan_down',
+      unavailableDependency: 'policy-decision-point',
+    })
+    expect(allowedEmergency.permitted).toBe(true)
+    expect(allowedEmergency.effectivePosture).toBe('EMERGENCY')
+    expect(allowedEmergency.reasonCode).toBe('emergency_policy_permitted')
 
     const refusedAgentEmergency = classifyDegradedOperation({
       declaredClass: 'EMERGENCY',

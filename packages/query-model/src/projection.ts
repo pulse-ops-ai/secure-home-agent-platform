@@ -18,6 +18,17 @@ const RESOURCE_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/
 const FIELD_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/
 const VALID_OPERATOR_SET = new Set<string>(FILTER_OPERATORS)
 
+const ownGet = <T>(record: Readonly<Record<string, T>>, key: string): T | undefined =>
+  Object.hasOwn(record, key) ? record[key] : undefined
+
+const toNullProtoFrozen = <T extends Readonly<Record<string, unknown>>>(source: T): T => {
+  const copy = Object.create(null) as Record<string, unknown>
+  for (const [key, value] of Object.entries(source)) {
+    copy[key] = value
+  }
+  return Object.freeze(copy) as T
+}
+
 export class ProjectionConfigError extends Error {
   public readonly violations: readonly string[]
 
@@ -54,7 +65,7 @@ export const defineProjectionConfig = <
         `field "${name}" must be a simple identifier matching ${FIELD_NAME_RE.source}`,
       )
     }
-    const spec = input.fields[name]
+    const spec = ownGet(input.fields, name)
     if (!spec) continue
     if (spec.always) {
       if (!spec.selectable) {
@@ -84,7 +95,7 @@ export const defineProjectionConfig = <
   }
   const seenDefaults = new Set<string>()
   for (const name of input.defaultFields) {
-    const spec = input.fields[name]
+    const spec = ownGet(input.fields, name)
     if (!spec) {
       violations.push(`defaultFields references undeclared field "${name}"`)
     } else if (!spec.selectable) {
@@ -103,7 +114,7 @@ export const defineProjectionConfig = <
   }
   const seenSort = new Set<string>()
   for (const clause of input.defaultSort) {
-    const spec = input.fields[clause.field]
+    const spec = ownGet(input.fields, clause.field)
     if (!spec) {
       violations.push(`defaultSort references undeclared field "${clause.field}"`)
     } else if (!spec.sortable) {
@@ -117,7 +128,7 @@ export const defineProjectionConfig = <
 
   const lastSort = input.defaultSort[input.defaultSort.length - 1]
   if (lastSort !== undefined) {
-    const lastSpec = input.fields[lastSort.field]
+    const lastSpec = ownGet(input.fields, lastSort.field)
     if (lastSpec !== undefined && !lastSpec.uniqueTieBreaker) {
       violations.push(
         `defaultSort must end in a field marked uniqueTieBreaker:true (got "${lastSort.field}")`,
@@ -172,8 +183,8 @@ export const defineProjectionConfig = <
   return Object.freeze({
     queryModelVersion: QUERY_MODEL_VERSION,
     resource: input.resource,
-    fields: Object.freeze({ ...input.fields }),
-    includes: Object.freeze({ ...includes }),
+    fields: toNullProtoFrozen(input.fields),
+    includes: toNullProtoFrozen(includes),
     defaultFields: Object.freeze([...input.defaultFields]),
     alwaysFields: Object.freeze(alwaysFields),
     defaultSort: Object.freeze(input.defaultSort.map((s) => Object.freeze({ ...s }))),

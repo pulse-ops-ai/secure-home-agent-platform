@@ -222,4 +222,84 @@ describe('fail-closed hostile query rejections (ADV-007)', () => {
       QueryValidationException,
     )
   })
+
+  it('blocks prototype-property bypasses (constructor, toString, __proto__) across fields, filters, sort, and includes (B1)', () => {
+    expect(Object.getPrototypeOf(GarageDoorListProjection.fields)).toBeNull()
+    expect(Object.getPrototypeOf(GarageDoorListProjection.includes)).toBeNull()
+
+    for (const key of ['constructor', 'toString', 'valueOf', '__proto__']) {
+      const fRes = validateQueryAst(GarageDoorListProjection, { fields: [key] })
+      expect(fRes.ok).toBe(false)
+      if (!fRes.ok) {
+        expect(fRes.errors.some((e) => e.code === 'undeclared_field')).toBe(true)
+      }
+
+      const fltRes = validateQueryAst(GarageDoorListProjection, {
+        filters: [{ field: key, operator: 'eq', value: 'x' }],
+      })
+      expect(fltRes.ok).toBe(false)
+      if (!fltRes.ok) {
+        expect(fltRes.errors.some((e) => e.code === 'undeclared_filter_field')).toBe(true)
+      }
+
+      const sortRes = validateQueryAst(GarageDoorListProjection, {
+        sort: [{ field: key, direction: 'asc' }],
+      })
+      expect(sortRes.ok).toBe(false)
+      if (!sortRes.ok) {
+        expect(sortRes.errors.some((e) => e.code === 'undeclared_sort_field')).toBe(true)
+      }
+
+      const incRes = validateQueryAst(GarageDoorListProjection, {
+        includes: [{ name: key }],
+      })
+      expect(incRes.ok).toBe(false)
+      if (!incRes.ok) {
+        expect(incRes.errors.some((e) => e.code === 'undeclared_include')).toBe(true)
+      }
+    }
+
+    // Specific B1 PoC: constructor + area (2) + recent_reads (5) = 7 > maxIncludeCost (6) must reject BOTH.
+    const combined = validateQueryAst(GarageDoorListProjection, {
+      includes: [{ name: 'constructor' }, { name: 'area' }, { name: 'recent_reads' }],
+    })
+    expect(combined.ok).toBe(false)
+    if (!combined.ok) {
+      expect(combined.errors.some((e) => e.code === 'undeclared_include')).toBe(true)
+      expect(combined.errors.some((e) => e.code === 'include_cost_exceeded')).toBe(true)
+    }
+  })
+
+  it('narrows per-field filter operators and per-include bounds in createQueryInputSchema (Minor 2)', () => {
+    const querySchema = createQueryInputSchema(GarageDoorListProjection)
+
+    // Valid per-field operator and bounded include pass.
+    expect(
+      querySchema.safeParse({
+        filters: [{ field: 'area_id', operator: 'eq', value: 'area:garage' }],
+        includes: [{ name: 'recent_reads', depth: 1, limit: 10 }],
+      }).success,
+    ).toBe(true)
+
+    // Disallowed operator for area_id ('contains' is not allowed on area_id) rejected by Zod schema.
+    expect(
+      querySchema.safeParse({
+        filters: [{ field: 'area_id', operator: 'contains', value: 'garage' }],
+      }).success,
+    ).toBe(false)
+
+    // Exceeded maxItems on recent_reads (limit 11 > 10) rejected by Zod schema.
+    expect(
+      querySchema.safeParse({
+        includes: [{ name: 'recent_reads', depth: 1, limit: 11 }],
+      }).success,
+    ).toBe(false)
+
+    // Exceeded maxDepth on area (depth 2 > 1) rejected by Zod schema.
+    expect(
+      querySchema.safeParse({
+        includes: [{ name: 'area', depth: 2 }],
+      }).success,
+    ).toBe(false)
+  })
 })
