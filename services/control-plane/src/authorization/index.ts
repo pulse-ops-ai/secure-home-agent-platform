@@ -2,6 +2,7 @@ export { AuthorizationModule } from './authorization.module.js'
 export {
   FailClosedAuthorizationPort,
   isPermit,
+  type ActorAttribution,
   type AuthorizationDecision,
   type AuthorizationDecisionRequest,
   type AuthorizationPort,

@@ -116,11 +116,11 @@ catalog:
   # Runner domain contracts: the single authored contract source (ADR-0012
   # §7), added by L2/#51 (runner-domain-contracts).
   zod: 4.4.3
-  # The ADR-0012 application framework, added by L4/#27 for the INERT
-  # runner-control application shell (design D2/D8). Present so the module
-  # tree and composition boundary are typed and buildable; NOTHING in this
-  # repository executes a bootstrap or binds a listener — RO-EX-07 proves
-  # the shell stays inert, and activation is a later operational act.
+  # The ADR-0012 application framework, originally added by L4/#27 for the INERT
+  # runner-control application shell (design D2/D8) and shared by services/control-plane
+  # (#26). For runner-control, RO-EX-07 continues to prove that runner-control
+  # neither executes a bootstrap nor binds a listener; services/control-plane
+  # executes a local loopback shell behind fail-closed boundary placeholders.
   #
   # Fastify is reached only through @nestjs/platform-fastify, which pins it
   # as its own dependency: the platform adapter is the supported seam, so

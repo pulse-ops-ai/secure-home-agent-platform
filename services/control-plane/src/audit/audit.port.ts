@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { Injectable } from '@nestjs/common'
 
+import { type ActorAttribution, type PrincipalType } from '../identity/index.js'
+
 export type AuditOutcome = 'permit' | 'deny' | 'binding_failure' | 'indeterminate' | 'unavailable'
 
 export type AuditDurability = 'ephemeral_bootstrap_memory'
@@ -14,9 +16,11 @@ export interface AuditRecordInput {
   readonly correlationId: string
   readonly causationId?: string
   readonly principalSub?: string
-  readonly actor?: string
+  readonly principalType?: PrincipalType
+  readonly actor?: ActorAttribution
   readonly action?: string
   readonly resource?: string
+  readonly sensitivity?: string
   readonly unavailableDependency?: string
   readonly detail?: string
 }
@@ -42,6 +46,12 @@ export interface AuditPort {
 
 const DEFAULT_MAX_RECORDS = 1000
 
+function freezeActor(actor: ActorAttribution): ActorAttribution {
+  return actor.kind === 'delegated'
+    ? Object.freeze({ kind: 'delegated', sub: actor.sub })
+    : Object.freeze({ kind: 'autonomous' })
+}
+
 /**
  * Ephemeral in-memory bootstrap implementation of `AuditPort`.
  *
@@ -55,12 +65,31 @@ export class InMemoryAuditPort implements AuditPort {
   private readonly records: AuditRecord[] = []
 
   public constructor(maxRecords: number = DEFAULT_MAX_RECORDS) {
-    this.maxRecords = maxRecords > 0 ? maxRecords : DEFAULT_MAX_RECORDS
+    this.maxRecords =
+      Number.isSafeInteger(maxRecords) && maxRecords > 0 ? maxRecords : DEFAULT_MAX_RECORDS
   }
 
   public record(entry: AuditRecordInput): Promise<AuditRecord> {
+    // Pick only declared AuditRecordInput fields so callers cannot smuggle
+    // arbitrary payloads, request bodies, or credentials into audit records.
     const captured: AuditRecord = Object.freeze({
-      ...entry,
+      eventName: entry.eventName,
+      boundary: entry.boundary,
+      outcome: entry.outcome,
+      decidingControl: entry.decidingControl,
+      reasonCode: entry.reasonCode,
+      correlationId: entry.correlationId,
+      ...(entry.causationId !== undefined ? { causationId: entry.causationId } : {}),
+      ...(entry.principalSub !== undefined ? { principalSub: entry.principalSub } : {}),
+      ...(entry.principalType !== undefined ? { principalType: entry.principalType } : {}),
+      ...(entry.actor !== undefined ? { actor: freezeActor(entry.actor) } : {}),
+      ...(entry.action !== undefined ? { action: entry.action } : {}),
+      ...(entry.resource !== undefined ? { resource: entry.resource } : {}),
+      ...(entry.sensitivity !== undefined ? { sensitivity: entry.sensitivity } : {}),
+      ...(entry.unavailableDependency !== undefined
+        ? { unavailableDependency: entry.unavailableDependency }
+        : {}),
+      ...(entry.detail !== undefined ? { detail: entry.detail } : {}),
       eventId: randomUUID(),
       occurredAt: new Date().toISOString(),
       durability: this.durability,

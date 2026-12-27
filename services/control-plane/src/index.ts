@@ -28,7 +28,6 @@ export {
   type DenyAuthorizationDecision,
   type IndeterminateAuthorizationDecision,
   type PermitAuthorizationDecision,
-  type PrincipalType,
 } from './authorization/index.js'
 export {
   attachSignalHandlers,
@@ -75,17 +74,21 @@ export {
 export {
   ProblemDetailsFilter,
   registerRequestContextHooks,
+  sanitizeCorrelationHeader,
+  stripQueryString,
   type FastifyHookTarget,
   type ProblemDetails,
 } from './http/index.js'
 export {
   IdentityModule,
   UnconfiguredIdentityBoundary,
+  type ActorAttribution,
   type AuthenticatedIdentityOutcome,
   type IdentityBoundaryPort,
   type IdentityBoundaryStatus,
   type IdentityVerificationInput,
   type IdentityVerificationOutcome,
+  type PrincipalType,
   type UnauthenticatedIdentityOutcome,
 } from './identity/index.js'
 export { LoggingModule, NestStructuredLogger, type LoggingModuleOptions } from './logging/index.js'

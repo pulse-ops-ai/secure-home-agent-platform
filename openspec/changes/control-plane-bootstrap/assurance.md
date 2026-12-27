@@ -107,6 +107,10 @@ Removing the `unknown CONTROL_PLANE_*` check, removing recursive log redaction, 
 
 `not_applicable` — this change introduces a locally runnable application shell with no live deployment, no external dependencies, and no mutation of existing runtime services or governance state. Rollback is reverting the branch commit.
 
+## Knowledge Promotion Determination (ADR-0014)
+
+`not_promoted` — this bootstrap shell implements accepted ADR-0012 structure with no new reusable domain knowledge bundle or architectural precedent requiring promotion under ADR-0014; the adjacent `scripts/check-source-imports.mjs` stdout-flush fix is tracked in its own prerequisite PR with dedicated regression tests.
+
 ## Assurance Completeness
 
 - Unresolved state-model questions: none for #26 scope.

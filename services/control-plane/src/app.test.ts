@@ -3,13 +3,17 @@ import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import { type ArgumentsHost, HttpException, HttpStatus } from '@nestjs/common'
+import { createLogger, createRequestContextStore, REDACTED_VALUE } from '@secure-home/logging'
+import { describe, expect, it, vi } from 'vitest'
 
 import { type AuditPort } from './audit/index.js'
 import { type AuthorizationPort, isPermit } from './authorization/index.js'
-import { startControlPlane } from './bootstrap.js'
+import { attachSignalHandlers, type RunningControlPlane, startControlPlane } from './bootstrap.js'
 import { type HouseholdStateBoundaryPort } from './household-state/index.js'
+import { ProblemDetailsFilter } from './http/index.js'
 import { type IdentityBoundaryPort } from './identity/index.js'
+import { NestStructuredLogger } from './logging/index.js'
 import { CONTROL_PLANE_TOKENS } from './tokens.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -18,6 +22,7 @@ const packageRoot = resolve(here, '..')
 function createLogCapture(): {
   stream: Writable
   records: () => Array<Record<string, unknown>>
+  raw: () => string
 } {
   let buffer = ''
   const stream = new Writable({
@@ -33,6 +38,7 @@ function createLogCapture(): {
   })
   return {
     stream,
+    raw: () => buffer,
     records: () =>
       buffer
         .split('\n')
@@ -43,7 +49,7 @@ function createLogCapture(): {
 }
 
 describe('Control-plane NestJS/Fastify application', () => {
-  it('serves /health and /ready, correlates logs, returns 503 while draining, and shuts down idempotently', async () => {
+  it('serves /health and /ready, correlates logs without leaking query strings, returns 503 while draining, and shuts down idempotently', async () => {
     const logCapture = createLogCapture()
     const running = await startControlPlane({
       env: {
@@ -55,13 +61,19 @@ describe('Control-plane NestJS/Fastify application', () => {
       logDestination: logCapture.stream,
     })
 
+    const qsSecretHealth = 'fixture-qs-health-sentinel'
+    const qsSecret404 = 'fixture-qs-404-sentinel'
+
     try {
       expect(running.port).toBeGreaterThan(0)
 
-      // Liveness check with caller-supplied correlation header
-      const healthRes = await fetch(`${running.url}/health`, {
-        headers: { 'x-correlation-id': 'test-corr-health' },
-      })
+      // Liveness check with caller-supplied correlation header and sensitive query string
+      const healthRes = await fetch(
+        `${running.url}/health?access_token=${encodeURIComponent(qsSecretHealth)}`,
+        {
+          headers: { 'x-correlation-id': 'test-corr-health' },
+        },
+      )
       expect(healthRes.status).toBe(200)
       expect(healthRes.headers.get('x-correlation-id')).toBe('test-corr-health')
       expect(healthRes.headers.get('x-request-id')).toBeTruthy()
@@ -69,6 +81,14 @@ describe('Control-plane NestJS/Fastify application', () => {
       expect(healthBody['status']).toBe('ok')
       expect(healthBody['service']).toBe('control-plane')
       expect(healthBody['lifecycleState']).toBe('ready')
+
+      // Invalid oversized correlation header is rejected and replaced with a generated UUID
+      const oversizedHeaderRes = await fetch(`${running.url}/health`, {
+        headers: { 'x-correlation-id': 'x'.repeat(256) },
+      })
+      expect(oversizedHeaderRes.status).toBe(200)
+      const echoedCorr = oversizedHeaderRes.headers.get('x-correlation-id')
+      expect(echoedCorr).toMatch(/^[0-9a-f-]{36}$/)
 
       // Readiness check when ready
       const readyRes = await fetch(`${running.url}/ready`, {
@@ -85,10 +105,13 @@ describe('Control-plane NestJS/Fastify application', () => {
         audit: 'ephemeral_bootstrap_memory',
       })
 
-      // Unknown route returns RFC 9457 Problem Details with correlationId
-      const notFoundRes = await fetch(`${running.url}/v1/unknown-route`, {
-        headers: { 'x-correlation-id': 'test-corr-404' },
-      })
+      // Unknown route returns RFC 9457 Problem Details with stripped instance and correlationId
+      const notFoundRes = await fetch(
+        `${running.url}/v1/unknown-route?api_key=${encodeURIComponent(qsSecret404)}`,
+        {
+          headers: { 'x-correlation-id': 'test-corr-404' },
+        },
+      )
       expect(notFoundRes.status).toBe(404)
       expect(notFoundRes.headers.get('content-type')).toContain('application/problem+json')
       const problemBody = (await notFoundRes.json()) as Record<string, unknown>
@@ -128,7 +151,7 @@ describe('Control-plane NestJS/Fastify application', () => {
 
       const decision = await authz.authorize({
         principal: { sub: 'agent-1', type: 'agent' },
-        actor: 'runner',
+        actor: { kind: 'delegated', sub: 'user-1' },
         action: 'garage:read',
         resource: 'door-1',
         sensitivity: 'household-sensitive',
@@ -143,6 +166,10 @@ describe('Control-plane NestJS/Fastify application', () => {
 
     expect(running.healthService.getLifecycleState()).toBe('stopped')
 
+    const rawLogs = logCapture.raw()
+    expect(rawLogs).not.toContain(qsSecretHealth)
+    expect(rawLogs).not.toContain(qsSecret404)
+
     const logs = logCapture.records()
     expect(logs.some((r) => r['message'] === 'control_plane.started')).toBe(true)
     expect(
@@ -150,6 +177,7 @@ describe('Control-plane NestJS/Fastify application', () => {
         (r) =>
           r['message'] === 'http.request.completed' &&
           r['correlationId'] === 'test-corr-health' &&
+          r['url'] === '/health' &&
           r['statusCode'] === 200,
       ),
     ).toBe(true)
@@ -166,12 +194,238 @@ describe('Control-plane NestJS/Fastify application', () => {
     ).rejects.toThrow('Invalid control-plane configuration')
   })
 
+  it('logs control_plane.start.failed and cleans up when binding an already-occupied port', async () => {
+    const first = await startControlPlane({
+      env: { CONTROL_PLANE_HOST: '127.0.0.1', CONTROL_PLANE_PORT: '0', CONTROL_PLANE_ENV: 'test' },
+      silentLogs: true,
+    })
+    const secondLogs = createLogCapture()
+
+    try {
+      await expect(
+        startControlPlane({
+          env: {
+            CONTROL_PLANE_HOST: '127.0.0.1',
+            CONTROL_PLANE_PORT: String(first.port),
+            CONTROL_PLANE_ENV: 'test',
+          },
+          logDestination: secondLogs.stream,
+        }),
+      ).rejects.toThrow()
+
+      expect(secondLogs.records().some((r) => r['message'] === 'control_plane.start.failed')).toBe(
+        true,
+      )
+    } finally {
+      await first.close('test-cleanup')
+    }
+  })
+
+  it('logs control_plane.shutdown.failed without unhandled rejection when shutdown exceeds timeout', async () => {
+    const logCapture = createLogCapture()
+    const running = await startControlPlane({
+      env: {
+        CONTROL_PLANE_HOST: '127.0.0.1',
+        CONTROL_PLANE_PORT: '0',
+        CONTROL_PLANE_ENV: 'test',
+        CONTROL_PLANE_SHUTDOWN_TIMEOUT_MS: '100',
+      },
+      logDestination: logCapture.stream,
+    })
+
+    const originalClose = running.app.close.bind(running.app)
+    let rejectStuckClose: ((err: Error) => void) | undefined
+    vi.spyOn(running.app, 'close').mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectStuckClose = reject
+        }),
+    )
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+
+    try {
+      await expect(running.close('timeout-test')).rejects.toThrow(
+        'Control-plane shutdown exceeded 100ms',
+      )
+
+      // Trigger a late rejection from the hanging app.close() and confirm no unhandledRejection fires
+      rejectStuckClose?.(new Error('late close failure'))
+      await new Promise((resolveTick) => setTimeout(resolveTick, 20))
+
+      expect(unhandled).toEqual([])
+      expect(running.healthService.getLifecycleState()).toBe('stopped')
+
+      const records = logCapture.records()
+      expect(records.some((r) => r['message'] === 'control_plane.shutdown.failed')).toBe(true)
+      expect(records.some((r) => r['message'] === 'control_plane.shutdown.completed')).toBe(false)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      vi.restoreAllMocks()
+      await originalClose()
+    }
+  })
+
+  it('attaches once-only signal handlers that detach on first signal and propagate failure exit code', async () => {
+    const closeSpy = vi.fn().mockResolvedValue(undefined)
+    const fakeRunning = {
+      close: closeSpy,
+    } as unknown as RunningControlPlane
+
+    const exitCodes: number[] = []
+    const detach = attachSignalHandlers(fakeRunning, {
+      signals: ['SIGUSR2'],
+      onExit: (code) => {
+        exitCodes.push(code)
+      },
+    })
+
+    try {
+      const before = process.listenerCount('SIGUSR2')
+      expect(before).toBeGreaterThanOrEqual(1)
+
+      process.emit('SIGUSR2')
+      process.emit('SIGUSR2')
+      await new Promise((resolveTick) => setTimeout(resolveTick, 10))
+
+      expect(closeSpy).toHaveBeenCalledTimes(1)
+      expect(closeSpy).toHaveBeenCalledWith('SIGUSR2')
+      expect(exitCodes).toEqual([0])
+      expect(process.listenerCount('SIGUSR2')).toBe(before - 1)
+    } finally {
+      detach()
+    }
+
+    // Failure path passes exit code 1 once
+    const failingRunning = {
+      close: vi.fn().mockRejectedValue(new Error('close failed')),
+    } as unknown as RunningControlPlane
+    const failureExitCodes: number[] = []
+    const detachFail = attachSignalHandlers(failingRunning, {
+      signals: ['SIGUSR2'],
+      onExit: (code) => {
+        failureExitCodes.push(code)
+      },
+    })
+    try {
+      process.emit('SIGUSR2')
+      await new Promise((resolveTick) => setTimeout(resolveTick, 10))
+      expect(failureExitCodes).toEqual([1])
+    } finally {
+      detachFail()
+    }
+  })
+
+  it('ProblemDetailsFilter hides internal 500 details, logs 5xx HttpExceptions, strips query strings, and handles array correlation headers', async () => {
+    const logCapture = createLogCapture()
+    const contextStore = createRequestContextStore()
+    const logger = createLogger({
+      service: 'control-plane',
+      level: 'info',
+      contextStore,
+      destination: logCapture.stream,
+    })
+    const filter = new ProblemDetailsFilter(logger, contextStore)
+
+    const invokeFilter = (
+      exception: unknown,
+      request: {
+        url: string
+        method: string
+        headers?: Readonly<Record<string, string | readonly string[] | undefined>>
+      },
+    ): { status: number; payload: Record<string, unknown> } => {
+      let sentStatus = 0
+      let sentPayload: Record<string, unknown> = {}
+      const reply = {
+        code(statusCode: number) {
+          sentStatus = statusCode
+          return reply
+        },
+        header() {
+          return reply
+        },
+        send(payload: unknown) {
+          sentPayload = payload as Record<string, unknown>
+          return reply
+        },
+      }
+      const host = {
+        switchToHttp: () => ({
+          getRequest: () => request,
+          getResponse: () => reply,
+        }),
+      } as unknown as ArgumentsHost
+
+      filter.catch(exception, host)
+      return { status: sentStatus, payload: sentPayload }
+    }
+
+    const unhandledQuery = new URLSearchParams([['token', 'must-not-appear']]).toString()
+    const unhandled = invokeFilter(new Error('secret database connection string'), {
+      method: 'GET',
+      url: `/v1/state?${unhandledQuery}`,
+      headers: { 'x-correlation-id': ['corr-array-1', 'corr-array-2'] },
+    })
+    expect(unhandled.status).toBe(500)
+    expect(unhandled.payload['detail']).toBe('An unexpected internal error occurred.')
+    expect(unhandled.payload['instance']).toBe('/v1/state')
+    expect(unhandled.payload['correlationId']).toBe('corr-array-1')
+
+    const serverHttpQuery = new URLSearchParams([['secret', 'hidden-503']]).toString()
+    const serverHttp = invokeFilter(
+      new HttpException('downstream unavailable', HttpStatus.SERVICE_UNAVAILABLE),
+      {
+        method: 'GET',
+        url: `/v1/ready?${serverHttpQuery}`,
+      },
+    )
+    expect(serverHttp.status).toBe(503)
+    expect(serverHttp.payload['instance']).toBe('/v1/ready')
+
+    await logger.close()
+    const raw = logCapture.raw()
+    expect(raw).not.toContain('must-not-appear')
+    expect(raw).not.toContain('hidden-503')
+
+    const records = logCapture.records()
+    expect(records.some((r) => r['message'] === 'http.request.unhandled_error')).toBe(true)
+    expect(records.some((r) => r['message'] === 'http.request.server_error')).toBe(true)
+  })
+
+  it('NestStructuredLogger redacts object messages and preserves single Error parameters', async () => {
+    const logCapture = createLogCapture()
+    const logger = createLogger({
+      service: 'control-plane',
+      level: 'debug',
+      destination: logCapture.stream,
+    })
+    const nestLogger = new NestStructuredLogger(logger)
+
+    const objMessage = Object.fromEntries([
+      ['apiKey', 'fixture-nest-secret'],
+      ['status', 'starting'],
+    ])
+    nestLogger.log(objMessage, 'BootstrapContext')
+    nestLogger.error('bootstrap failed', new Error('single-error-param'))
+    await logger.close()
+
+    expect(logCapture.raw()).not.toContain('fixture-nest-secret')
+    const records = logCapture.records()
+    expect(records[0]?.['message']).toContain(REDACTED_VALUE)
+    expect(records[0]?.['nestContext']).toBe('BootstrapContext')
+    expect(records[1]?.['error']).toEqual({ name: 'Error', message: 'single-error-param' })
+  })
+
   it('starts the built entrypoint, answers HTTP probes, and shuts down cleanly on SIGTERM', async () => {
     const mainJs = resolve(packageRoot, 'dist/main.js')
-    if (!existsSync(mainJs)) {
-      // dist/main.js is built prior to CI/local verification; skip live binary spawn only if unbuilt
-      return
-    }
+    expect(existsSync(mainJs), 'dist/main.js must be built before running entrypoint tests').toBe(
+      true,
+    )
 
     const child = spawn(process.execPath, [mainJs], {
       env: {
@@ -190,71 +444,88 @@ describe('Control-plane NestJS/Fastify application', () => {
       stderr += chunk.toString('utf8')
     })
 
-    const startedUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
-      const timer = setTimeout(() => {
-        child.kill('SIGKILL')
-        rejectUrl(new Error(`Timed out waiting for startup log. stdout=${stdout} stderr=${stderr}`))
-      }, 10_000)
+    try {
+      const startedUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL')
+          rejectUrl(
+            new Error(`Timed out waiting for startup log. stdout=${stdout} stderr=${stderr}`),
+          )
+        }, 10_000)
 
-      child.on('exit', (code) => {
-        clearTimeout(timer)
-        rejectUrl(
-          new Error(`Process exited prematurely with code ${String(code)}: stderr=${stderr}`),
-        )
-      })
+        const onPrematureExit = (code: number | null): void => {
+          clearTimeout(timer)
+          rejectUrl(
+            new Error(`Process exited prematurely with code ${String(code)}: stderr=${stderr}`),
+          )
+        }
+        child.once('exit', onPrematureExit)
 
-      child.stdout.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8')
-        for (const line of stdout.split('\n')) {
-          const trimmed = line.trim()
-          if (!trimmed.startsWith('{')) continue
-          try {
-            const parsed = JSON.parse(trimmed) as Record<string, unknown>
-            if (
-              parsed['message'] === 'control_plane.started' &&
-              typeof parsed['url'] === 'string'
-            ) {
-              clearTimeout(timer)
-              resolveUrl(parsed['url'])
-              return
+        const onStdout = (chunk: Buffer): void => {
+          stdout += chunk.toString('utf8')
+          for (const line of stdout.split('\n')) {
+            const trimmed = line.trim()
+            if (!trimmed.startsWith('{')) continue
+            try {
+              const parsed = JSON.parse(trimmed) as Record<string, unknown>
+              if (
+                parsed['message'] === 'control_plane.started' &&
+                typeof parsed['url'] === 'string'
+              ) {
+                clearTimeout(timer)
+                child.off('exit', onPrematureExit)
+                resolveUrl(parsed['url'])
+                return
+              }
+            } catch {
+              // partial JSON line; wait for next chunk
             }
-          } catch {
-            // partial JSON line; wait for next chunk
           }
         }
+        child.stdout.on('data', onStdout)
       })
-    })
 
-    const res = await fetch(`${startedUrl}/ready`)
-    expect(res.status).toBe(200)
+      const res = await fetch(`${startedUrl}/ready`)
+      expect(res.status).toBe(200)
 
-    const exitCode = await new Promise<number | null>((resolveExit) => {
-      child.once('exit', (code) => {
-        resolveExit(code)
+      const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL')
+          rejectExit(new Error('Timed out waiting for SIGTERM shutdown'))
+        }, 10_000)
+        child.once('exit', (code) => {
+          clearTimeout(timer)
+          resolveExit(code)
+        })
+        child.kill('SIGTERM')
       })
-      child.kill('SIGTERM')
-    })
 
-    expect(exitCode).toBe(0)
-    expect(stderr).toBe('')
-    const parsedLogs = stdout
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0)
-      .map((l) => JSON.parse(l) as Record<string, unknown>)
-    expect(
-      parsedLogs.some(
-        (entry) =>
-          entry['message'] === 'control_plane.shutdown.completed' && entry['reason'] === 'SIGTERM',
-      ),
-    ).toBe(true)
+      expect(exitCode).toBe(0)
+      expect(stderr).toBe('')
+      const parsedLogs = stdout
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+      expect(
+        parsedLogs.some(
+          (entry) =>
+            entry['message'] === 'control_plane.shutdown.completed' &&
+            entry['reason'] === 'SIGTERM',
+        ),
+      ).toBe(true)
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL')
+      }
+    }
   })
 
   it('exits non-zero with structured stderr error when built entrypoint receives invalid config', async () => {
     const mainJs = resolve(packageRoot, 'dist/main.js')
-    if (!existsSync(mainJs)) {
-      return
-    }
+    expect(existsSync(mainJs), 'dist/main.js must be built before running entrypoint tests').toBe(
+      true,
+    )
 
     const secretSentinel = 'cli-secret-must-not-echo'
     const child = spawn(process.execPath, [mainJs], {
@@ -275,22 +546,28 @@ describe('Control-plane NestJS/Fastify application', () => {
       stderr += chunk.toString('utf8')
     })
 
-    const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
-      const timer = setTimeout(() => {
-        child.kill('SIGKILL')
-        rejectExit(new Error('Timed out waiting for config-rejection exit'))
-      }, 10_000)
-      child.once('exit', (code) => {
-        clearTimeout(timer)
-        resolveExit(code)
+    try {
+      const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL')
+          rejectExit(new Error('Timed out waiting for config-rejection exit'))
+        }, 10_000)
+        child.once('exit', (code) => {
+          clearTimeout(timer)
+          resolveExit(code)
+        })
       })
-    })
 
-    expect(exitCode).toBe(1)
-    expect(stdout).toBe('')
-    expect(stderr).not.toContain(secretSentinel)
-    const errLog = JSON.parse(stderr.trim()) as Record<string, unknown>
-    expect(errLog['level']).toBe('error')
-    expect(errLog['message']).toBe('control_plane.config.invalid')
+      expect(exitCode).toBe(1)
+      expect(stdout).toBe('')
+      expect(stderr).not.toContain(secretSentinel)
+      const errLog = JSON.parse(stderr.trim()) as Record<string, unknown>
+      expect(errLog['level']).toBe('error')
+      expect(errLog['message']).toBe('control_plane.config.invalid')
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL')
+      }
+    }
   })
 })

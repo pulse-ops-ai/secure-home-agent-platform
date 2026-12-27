@@ -1,5 +1,5 @@
 import { type LoggerService } from '@nestjs/common'
-import { type StructuredLogger } from '@secure-home/logging'
+import { redactMetadata, type StructuredLogger } from '@secure-home/logging'
 
 function formatMessage(message: unknown): string {
   if (typeof message === 'string') {
@@ -7,6 +7,13 @@ function formatMessage(message: unknown): string {
   }
   if (message instanceof Error) {
     return message.message
+  }
+  if (typeof message === 'object' && message !== null && !Array.isArray(message)) {
+    try {
+      return JSON.stringify(redactMetadata(message as Record<string, unknown>))
+    } catch {
+      return '[UnserializableObject]'
+    }
   }
   try {
     return JSON.stringify(message)
@@ -17,6 +24,16 @@ function formatMessage(message: unknown): string {
 
 function extractNestContext(optionalParams: readonly unknown[]): Record<string, unknown> {
   const meta: Record<string, unknown> = {}
+  if (optionalParams.length === 1) {
+    const only = optionalParams[0]
+    if (typeof only === 'string' && only.length > 0) {
+      meta['nestContext'] = only
+    } else if (only instanceof Error) {
+      meta['error'] = only
+    }
+    return meta
+  }
+
   const last = optionalParams.at(-1)
   if (typeof last === 'string' && last.length > 0) {
     meta['nestContext'] = last

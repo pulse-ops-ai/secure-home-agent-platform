@@ -10,7 +10,11 @@ import {
 } from '@secure-home/logging'
 
 import { ControlPlaneModule } from './app.module.js'
-import { type ControlPlaneConfig, parseControlPlaneConfig } from './config/index.js'
+import {
+  type ControlPlaneConfig,
+  ControlPlaneConfigSchema,
+  parseControlPlaneConfig,
+} from './config/index.js'
 import { type HealthService } from './health/index.js'
 import {
   type FastifyHookTarget,
@@ -45,7 +49,10 @@ export interface RunningControlPlane extends ControlPlaneRuntime {
 export async function createControlPlaneApp(
   options: CreateControlPlaneOptions = {},
 ): Promise<ControlPlaneRuntime> {
-  const config = options.config ?? parseControlPlaneConfig(options.env ?? {})
+  const config =
+    options.config !== undefined
+      ? ControlPlaneConfigSchema.parse(options.config)
+      : parseControlPlaneConfig(options.env ?? {})
   const contextStore = createRequestContextStore()
   const logger =
     options.silentLogs === true
@@ -67,14 +74,23 @@ export async function createControlPlaneApp(
   const adapter = new FastifyAdapter({ logger: false })
   const nestLogger = new NestStructuredLogger(logger.child({ component: 'nestjs' }))
 
-  const app = await NestFactory.create<NestFastifyApplication>(
-    ControlPlaneModule.register({ config, logger, contextStore }),
-    adapter,
-    {
-      logger: nestLogger,
-      abortOnError: true,
-    },
-  )
+  let app: NestFastifyApplication
+  try {
+    app = await NestFactory.create<NestFastifyApplication>(
+      ControlPlaneModule.register({ config, logger, contextStore }),
+      adapter,
+      {
+        logger: nestLogger,
+        abortOnError: true,
+      },
+    )
+  } catch (error) {
+    logger.error('control_plane.bootstrap.failed', {
+      error: error instanceof Error ? error : String(error),
+    })
+    await logger.close()
+    throw error
+  }
 
   const fastifyInstance = app.getHttpAdapter().getInstance() as unknown as FastifyHookTarget
   registerRequestContextHooks(fastifyInstance, contextStore, logger.child({ component: 'http' }))
@@ -142,9 +158,16 @@ export async function startControlPlane(
       })
 
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined
+      const appClosePromise = app.close()
+      // Prevent late rejection from app.close() after a timeout win from
+      // becoming an UnhandledPromiseRejection.
+      appClosePromise.catch(() => undefined)
+
+      let shutdownError: unknown
+      let failed = false
       try {
         await Promise.race([
-          app.close(),
+          appClosePromise,
           new Promise<never>((_, reject) => {
             timeoutHandle = setTimeout(() => {
               reject(
@@ -154,13 +177,27 @@ export async function startControlPlane(
             timeoutHandle.unref()
           }),
         ])
+      } catch (error) {
+        failed = true
+        shutdownError = error
       } finally {
         if (timeoutHandle !== undefined) {
           clearTimeout(timeoutHandle)
         }
         healthService.setLifecycleState('stopped')
-        logger.info('control_plane.shutdown.completed', { reason })
+        if (failed) {
+          logger.error('control_plane.shutdown.failed', {
+            reason,
+            error: shutdownError instanceof Error ? shutdownError : String(shutdownError),
+          })
+        } else {
+          logger.info('control_plane.shutdown.completed', { reason })
+        }
         await logger.close()
+      }
+
+      if (failed) {
+        throw shutdownError
       }
     })()
 
@@ -182,40 +219,59 @@ export interface SignalHandlerOptions {
 }
 
 /**
- * Registers idempotent POSIX signal handlers (`SIGINT`, `SIGTERM`) that drain
- * the Fastify server, flush Winston logs, and exit cleanly.
+ * Registers idempotent POSIX signal handlers (`SIGINT`, `SIGTERM`) that detach
+ * immediately once triggered, drain the Fastify server, flush Winston logs,
+ * and invoke `onExit` at most once.
  */
 export function attachSignalHandlers(
   running: RunningControlPlane,
   options: SignalHandlerOptions = {},
 ): () => void {
   const signals: readonly NodeJS.Signals[] = options.signals ?? ['SIGINT', 'SIGTERM']
-  const exit =
+  const exitCallback =
     options.onExit ??
     ((code: number) => {
       process.exitCode = code
     })
 
   const listeners = new Map<NodeJS.Signals, () => void>()
+  let triggered = false
+  let exited = false
+
+  const detach = (): void => {
+    for (const [signal, handler] of listeners) {
+      process.off(signal, handler)
+    }
+    listeners.clear()
+  }
+
+  const exitOnce = (code: number): void => {
+    if (exited) {
+      return
+    }
+    exited = true
+    exitCallback(code)
+  }
 
   for (const signal of signals) {
     const handler = (): void => {
+      if (triggered) {
+        return
+      }
+      triggered = true
+      detach()
       void running
         .close(signal)
         .then(() => {
-          exit(0)
+          exitOnce(0)
         })
         .catch(() => {
-          exit(1)
+          exitOnce(1)
         })
     }
     listeners.set(signal, handler)
     process.on(signal, handler)
   }
 
-  return () => {
-    for (const [signal, handler] of listeners) {
-      process.off(signal, handler)
-    }
-  }
+  return detach
 }

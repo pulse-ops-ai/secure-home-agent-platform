@@ -39,12 +39,13 @@ function createCaptureStream(): {
 }
 
 describe('@secure-home/logging', () => {
-  it('emits structured JSON lines with UTC timestamp, level, service, and metadata', async () => {
+  it('emits structured JSON lines with UTC timestamp, level, service, defaultMeta, and metadata', async () => {
     const capture = createCaptureStream()
     const logger = createLogger({
       service: 'control-plane',
       environment: 'test',
       level: 'info',
+      defaultMeta: { build: 'bootstrap' },
       destination: capture.stream,
     })
 
@@ -58,10 +59,22 @@ describe('@secure-home/logging', () => {
     expect(entry?.['level']).toBe('info')
     expect(entry?.['service']).toBe('control-plane')
     expect(entry?.['environment']).toBe('test')
+    expect(entry?.['build']).toBe('bootstrap')
     expect(entry?.['message']).toBe('control_plane.started')
     expect(entry?.['port']).toBe(3000)
     expect(typeof entry?.['timestamp']).toBe('string')
     expect(Number.isNaN(Date.parse(String(entry?.['timestamp'])))).toBe(false)
+  })
+
+  it('supports silent mode without requiring a destination stream', async () => {
+    const logger = createLogger({
+      service: 'control-plane',
+      level: 'debug',
+      silent: true,
+    })
+    logger.info('silent.message', { port: 0 })
+    await logger.close()
+    expect(logger.level).toBe('debug')
   })
 
   it('respects configured log level filtering', async () => {
@@ -99,7 +112,7 @@ describe('@secure-home/logging', () => {
           correlationId: 'corr-1',
           causationId: 'cause-1',
           principalSub: 'user-a',
-          actor: 'browser',
+          actor: 'user-delegate',
         },
         async () => {
           await Promise.resolve()
@@ -127,13 +140,49 @@ describe('@secure-home/logging', () => {
     expect(first?.['correlationId']).toBe('corr-1')
     expect(first?.['causationId']).toBe('cause-1')
     expect(first?.['principalSub']).toBe('user-a')
-    expect(first?.['actor']).toBe('browser')
+    expect(first?.['actor']).toBe('user-delegate')
     expect(second?.['requestId']).toBe('req-2')
     expect(second?.['correlationId']).toBe('corr-2')
     expect(second?.['causationId']).toBeUndefined()
   })
 
-  it('recursively redacts sensitive keys and never emits raw secret values', async () => {
+  it('preserves ALS context and metadata when message contains printf tokens and blocks reserved-field spoofing', async () => {
+    const capture = createCaptureStream()
+    const contextStore = createRequestContextStore()
+    const logger = createLogger({
+      service: 'control-plane',
+      environment: 'production',
+      level: 'info',
+      contextStore,
+      destination: capture.stream,
+    })
+
+    contextStore.run({ requestId: 'req-real', correlationId: 'corr-real' }, () => {
+      logger.info('path /%s scored 50%% on %d', {
+        detail: 'kept',
+        service: 'SPOOFED_SERVICE',
+        environment: 'SPOOFED_ENV',
+        correlationId: 'SPOOFED_CORR',
+        requestId: 'SPOOFED_REQ',
+        level: 'error',
+        timestamp: '1970-01-01T00:00:00.000Z',
+        message: 'SPOOFED_MSG',
+      })
+    })
+    await logger.close()
+
+    const entry = capture.lines()[0]
+    expect(entry?.['message']).toBe('path /%s scored 50%% on %d')
+    expect(entry?.['detail']).toBe('kept')
+    expect(entry?.['service']).toBe('control-plane')
+    expect(entry?.['environment']).toBe('production')
+    expect(entry?.['correlationId']).toBe('corr-real')
+    expect(entry?.['requestId']).toBe('req-real')
+    expect(entry?.['level']).toBe('info')
+    expect(entry?.['timestamp']).not.toBe('1970-01-01T00:00:00.000Z')
+  })
+
+  it('recursively redacts sensitive keys across objects, arrays, maps, and URLs without leaking values', async () => {
     const capture = createCaptureStream()
     const logger = createLogger({
       service: 'control-plane',
@@ -146,33 +195,55 @@ describe('@secure-home/logging', () => {
     const haTokenValue = 'fixture-hatoken-sentinel'
     const passwordValue = 'fixture-pwd-sentinel'
     const clientSecretValue = 'fixture-client-sentinel'
+    const jwtValue = 'fixture-jwt-sentinel'
 
     const nestedFixture = Object.fromEntries([
       ['api_key', apiKeyValue],
       ['haToken', haTokenValue],
       ['safeField', 'visible'],
     ])
+    const endpointUrl = new URL('https://example.local/status')
+    endpointUrl.username = 'demo-user'
+    endpointUrl.searchParams.set('access_token', 'qs-hidden')
     const payload = Object.fromEntries([
       ['authorization', authValue],
       ['nested', nestedFixture],
+      [
+        'items',
+        [
+          Object.fromEntries([
+            ['jwt', jwtValue],
+            ['label', 'ok'],
+          ]),
+        ],
+      ],
       ['password', passwordValue],
       ['clientSecret', clientSecretValue],
+      ['endpoint', endpointUrl],
     ])
 
     logger.info('request.meta', payload)
     await logger.close()
 
     const raw = capture.raw()
-    expect(raw).not.toContain(authValue)
-    expect(raw).not.toContain(apiKeyValue)
-    expect(raw).not.toContain(haTokenValue)
-    expect(raw).not.toContain(passwordValue)
-    expect(raw).not.toContain(clientSecretValue)
+    for (const forbidden of [
+      authValue,
+      apiKeyValue,
+      haTokenValue,
+      passwordValue,
+      clientSecretValue,
+      jwtValue,
+      'demo-user',
+      'qs-hidden',
+    ]) {
+      expect(raw).not.toContain(forbidden)
+    }
 
     const entry = capture.lines()[0]
     expect(entry?.['authorization']).toBe(REDACTED_VALUE)
     expect(entry?.['password']).toBe(REDACTED_VALUE)
     expect(entry?.['clientSecret']).toBe(REDACTED_VALUE)
+    expect(entry?.['endpoint']).toBe('https://example.local/status')
     expect(entry?.['nested']).toEqual(
       Object.fromEntries([
         ['api_key', REDACTED_VALUE],
@@ -180,9 +251,15 @@ describe('@secure-home/logging', () => {
         ['safeField', 'visible'],
       ]),
     )
+    expect(entry?.['items']).toEqual([
+      Object.fromEntries([
+        ['jwt', REDACTED_VALUE],
+        ['label', 'ok'],
+      ]),
+    ])
   })
 
-  it('handles child bindings, circular references, and idempotent close without closing caller stream', async () => {
+  it('handles child bindings, true cycles vs DAG shared objects, BigInt, prototype keys, and writes after close safely', async () => {
     const capture = createCaptureStream()
     const logger = createLogger({
       service: 'control-plane',
@@ -197,25 +274,75 @@ describe('@secure-home/logging', () => {
 
     const circular: Record<string, unknown> = { ok: true }
     circular['self'] = circular
+    const shared = { id: 42 }
+    const protoPayload = JSON.parse('{"__proto__":{"isAdmin":true},"safe":"ok"}') as Record<
+      string,
+      unknown
+    >
 
-    child.debug('child.event', { payload: circular })
+    child.debug('child.event', {
+      payload: circular,
+      dag: { left: shared, right: shared },
+      count: 9007199254740993n,
+      protoPayload,
+      timestampValue: new Date('2026-12-27T00:00:00.000Z'),
+      bytes: new Uint8Array([1, 2, 3]),
+      tags: new Set(['a', 'b']),
+      pattern: /^ok$/i,
+      error: new Error('outer', { cause: new Error('inner') }),
+    })
     await logger.close()
     await logger.close()
+
+    // Writing after close must be a safe no-op (never ERR_STREAM_WRITE_AFTER_END)
+    expect(() => {
+      logger.info('after.close')
+      child.error('child.after.close')
+    }).not.toThrow()
 
     expect(capture.stream.writableEnded).toBe(false)
     const entry = capture.lines()[0]
     expect(entry?.['component']).toBe('health')
     expect(entry?.['token']).toBe(REDACTED_VALUE)
     expect(entry?.['payload']).toEqual({ ok: true, self: '[CIRCULAR]' })
+    expect(entry?.['dag']).toEqual({ left: { id: 42 }, right: { id: 42 } })
+    expect(entry?.['count']).toBe('9007199254740993')
+    expect(entry?.['timestampValue']).toBe('2026-12-27T00:00:00.000Z')
+    expect(entry?.['bytes']).toBe('[Binary(3 bytes)]')
+    expect(entry?.['tags']).toEqual(['a', 'b'])
+    expect(entry?.['pattern']).toBe('/^ok$/i')
+    expect(entry?.['error']).toEqual({
+      name: 'Error',
+      message: 'outer',
+      cause: { name: 'Error', message: 'inner' },
+    })
+
+    const redactedProto = redactMetadata(protoPayload)
+    expect(Object.getPrototypeOf(redactedProto)).toBe(Object.prototype)
+    expect((redactedProto as Record<string, unknown>)['isAdmin']).toBeUndefined()
+    expect(redactedProto['safe']).toBe('ok')
   })
 
-  it('identifies sensitive keys consistently', () => {
+  it('identifies sensitive keys consistently and redacts Map entries', () => {
     expect(isSensitiveKey('Authorization')).toBe(true)
     expect(isSensitiveKey('x-api-key')).toBe(true)
     expect(isSensitiveKey('refresh_token')).toBe(true)
+    expect(isSensitiveKey('signing_key')).toBe(true)
+    expect(isSensitiveKey('sessionId')).toBe(true)
+    expect(isSensitiveKey('passphrase')).toBe(true)
+    expect(isSensitiveKey('bearerHeader')).toBe(true)
+    expect(isSensitiveKey('jwtAssertion')).toBe(true)
     expect(isSensitiveKey('correlationId')).toBe(false)
-    expect(redactMetadata({ error: new Error('boom') })).toEqual({
-      error: { name: 'Error', message: 'boom' },
+
+    const map = new Map<string, unknown>([
+      ['safe', 'ok'],
+      ['secretKey', 'fixture-map-secret'],
+    ])
+    expect(redactMetadata({ entries: map })).toEqual({
+      entries: [
+        ['safe', 'ok'],
+        ['secretKey', REDACTED_VALUE],
+      ],
     })
   })
 })

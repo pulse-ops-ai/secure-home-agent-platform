@@ -18,7 +18,7 @@ Implementation is governed by:
 | Field | Value |
 |---|---|
 | Source type | `github_issue` + `user_task` |
-| Source id / link | GitHub issue #26 (`https://github.com/pulse-ops-ai/secure-home-agent-platform/issues/26`) and Assignment 3 controller instruction |
+| Source id / link | GitHub issue #26 (`https://github.com/pulse-ops-ai/secure-home-agent-platform/issues/26`) and owner product-restart authorization |
 | Authorized scope | Full application bootstrap scope of issue #26 (NestJS/Fastify shell, health/readiness, Zod config, Winston structured logging via catalog, graceful shutdown/signals, identity & household-state placeholders, authorization & audit ports, tests, local startup docs) |
 | Constraints | No live HA/OpenFGA/DB/credentials/deployment; no U1–U11 resolution; no `runner-control` absorption; no modification to `main`, PR #131, or PR #101; no publication/merge without separate authorization |
 | Owner | @mikegtech (repository owner) |

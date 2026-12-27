@@ -1,9 +1,10 @@
 import { Inject, Injectable } from '@nestjs/common'
 
 import { type AuditPort } from '../audit/index.js'
+import { type ActorAttribution, type PrincipalType } from '../identity/index.js'
 import { CONTROL_PLANE_TOKENS } from '../tokens.js'
 
-export type PrincipalType = 'human' | 'agent' | 'automation'
+export { type ActorAttribution, type PrincipalType }
 
 export type AuthorizationSensitivity = 'non-sensitive' | 'household-sensitive' | 'high-risk'
 
@@ -15,13 +16,13 @@ export interface AuthorizationPrincipal {
 /**
  * Relationship-authorization decision request (ADR-0008, trust-boundaries B5).
  *
- * Intentionally carries ONLY principal, actor, action, resource, sensitivity,
- * and correlationId — NEVER request bodies, household payloads, or device
- * commands.
+ * Intentionally carries ONLY principal, actor attribution, action, resource,
+ * sensitivity, and correlationId — NEVER request bodies, household payloads,
+ * or device commands.
  */
 export interface AuthorizationDecisionRequest {
   readonly principal: AuthorizationPrincipal
-  readonly actor: string
+  readonly actor: ActorAttribution
   readonly action: string
   readonly resource: string
   readonly sensitivity: AuthorizationSensitivity
@@ -108,9 +109,11 @@ export class FailClosedAuthorizationPort implements AuthorizationPort {
       correlationId: request.correlationId,
       ...(request.causationId !== undefined ? { causationId: request.causationId } : {}),
       principalSub: request.principal.sub,
+      principalType: request.principal.type,
       actor: request.actor,
       action: request.action,
       resource: request.resource,
+      sensitivity: request.sensitivity,
       detail: decision.detail,
     })
 

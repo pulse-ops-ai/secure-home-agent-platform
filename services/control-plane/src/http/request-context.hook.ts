@@ -33,26 +33,43 @@ export interface FastifyHookTarget {
   addHook(name: 'onResponse', hook: OnResponseHook): unknown
 }
 
-function readSingleHeader(
-  headers: Readonly<Record<string, string | readonly string[] | undefined>>,
-  name: string,
+/**
+ * Accepts bounded printable ASCII tokens without whitespace or control chars
+ * so caller-supplied correlation headers cannot inject invalid HTTP header
+ * characters or amplify structured log lines.
+ */
+const SAFE_CORRELATION_HEADER_PATTERN = /^[\x21-\x7e]{1,128}$/
+
+export function sanitizeCorrelationHeader(
+  raw: string | readonly string[] | undefined,
 ): string | undefined {
-  const value = headers[name]
-  if (typeof value === 'string') {
-    const trimmed = value.trim()
-    return trimmed.length > 0 ? trimmed : undefined
+  const candidate =
+    typeof raw === 'string'
+      ? raw.trim()
+      : Array.isArray(raw) && typeof raw[0] === 'string'
+        ? raw[0].trim()
+        : undefined
+  if (candidate === undefined || !SAFE_CORRELATION_HEADER_PATTERN.test(candidate)) {
+    return undefined
   }
-  if (Array.isArray(value) && typeof value[0] === 'string') {
-    const trimmed = value[0].trim()
-    return trimmed.length > 0 ? trimmed : undefined
-  }
-  return undefined
+  return candidate
+}
+
+/**
+ * Removes any query string from a request URL before logging or echoing it in
+ * RFC 9457 `instance` fields so query-string secrets cannot leak into logs.
+ */
+export function stripQueryString(url: string): string {
+  const queryIndex = url.indexOf('?')
+  const pathname = queryIndex === -1 ? url : url.slice(0, queryIndex)
+  return pathname.length > 0 ? pathname : '/'
 }
 
 /**
  * Registers Fastify lifecycle hooks that establish an `AsyncLocalStorage`
  * `RequestContext` per request, echo correlation headers on responses, and
- * emit structured request completion logs without logging headers or bodies.
+ * emit structured request completion logs without logging headers, query
+ * strings, or bodies.
  */
 export function registerRequestContextHooks(
   fastify: FastifyHookTarget,
@@ -63,9 +80,10 @@ export function registerRequestContextHooks(
   const contexts = new WeakMap<FastifyRequestLike, RequestContext>()
 
   fastify.addHook('onRequest', (request, reply, done) => {
-    const requestId = readSingleHeader(request.headers, 'x-request-id') ?? randomUUID()
-    const correlationId = readSingleHeader(request.headers, 'x-correlation-id') ?? requestId
-    const causationId = readSingleHeader(request.headers, 'x-causation-id')
+    const requestId = sanitizeCorrelationHeader(request.headers['x-request-id']) ?? randomUUID()
+    const correlationId =
+      sanitizeCorrelationHeader(request.headers['x-correlation-id']) ?? requestId
+    const causationId = sanitizeCorrelationHeader(request.headers['x-causation-id'])
 
     const context: RequestContext = {
       requestId,
@@ -92,7 +110,7 @@ export function registerRequestContextHooks(
     const emitLog = (): void => {
       logger.info('http.request.completed', {
         method: request.method,
-        url: request.url,
+        url: stripQueryString(request.url),
         statusCode: reply.statusCode,
         ...(durationMs !== undefined ? { durationMs: Math.round(durationMs * 100) / 100 } : {}),
       })

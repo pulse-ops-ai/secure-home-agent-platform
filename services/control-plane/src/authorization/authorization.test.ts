@@ -9,7 +9,7 @@ import {
 import { FailClosedAuthorizationPort, isPermit } from './authorization.port.js'
 
 describe('FailClosedAuthorizationPort', () => {
-  it('always denies fail-closed, names decidingControl and unavailableDependency, and audits the denial', async () => {
+  it('always denies fail-closed, names decidingControl and unavailableDependency, and audits principalType, actor, and sensitivity', async () => {
     const auditPort = new InMemoryAuditPort()
     const authz = new FailClosedAuthorizationPort(auditPort)
 
@@ -17,8 +17,8 @@ describe('FailClosedAuthorizationPort', () => {
     expect(authz.unresolvedDecisions).toEqual(['U1', 'U8', 'U9'])
 
     const decision = await authz.authorize({
-      principal: { sub: 'member-1', type: 'human' },
-      actor: 'browser',
+      principal: { sub: 'agent-1', type: 'agent' },
+      actor: { kind: 'delegated', sub: 'user-1' },
       action: 'garage:read',
       resource: 'garage-door:north',
       sensitivity: 'household-sensitive',
@@ -45,11 +45,32 @@ describe('FailClosedAuthorizationPort', () => {
       unavailableDependency: 'authorization-pdp',
       correlationId: 'corr-authz-1',
       causationId: 'cause-authz-1',
-      principalSub: 'member-1',
-      actor: 'browser',
+      principalSub: 'agent-1',
+      principalType: 'agent',
+      actor: { kind: 'delegated', sub: 'user-1' },
       action: 'garage:read',
       resource: 'garage-door:north',
+      sensitivity: 'household-sensitive',
     })
+  })
+
+  it('records explicit autonomous attribution without omitting actor', async () => {
+    const auditPort = new InMemoryAuditPort()
+    const authz = new FailClosedAuthorizationPort(auditPort)
+
+    await authz.authorize({
+      principal: { sub: 'service-scheduler', type: 'service' },
+      actor: { kind: 'autonomous' },
+      action: 'garage:read',
+      resource: 'garage-door:north',
+      sensitivity: 'household-sensitive',
+      correlationId: 'corr-authz-auto',
+    })
+
+    const audited = auditPort.listRecent()
+    expect(audited).toHaveLength(1)
+    expect(audited[0]?.principalType).toBe('service')
+    expect(audited[0]?.actor).toEqual({ kind: 'autonomous' })
   })
 
   it('propagates audit sink failures rather than silently dropping audit records', async () => {
@@ -67,7 +88,7 @@ describe('FailClosedAuthorizationPort', () => {
     await expect(
       authz.authorize({
         principal: { sub: 'agent-1', type: 'agent' },
-        actor: 'runner-sandbox',
+        actor: { kind: 'autonomous' },
         action: 'lock:unlock',
         resource: 'door:front',
         sensitivity: 'high-risk',

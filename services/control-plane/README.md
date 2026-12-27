@@ -130,7 +130,7 @@ Prerequisites: Node.js `>= 22` (Node 24 LTS recommended) with Corepack `pnpm`.
 ## Validation
 
 ```sh
-pnpm --filter @secure-home/control-plane run build
+pnpm --filter @secure-home/control-plane... run build
 pnpm --filter @secure-home/control-plane run lint
 pnpm --filter @secure-home/control-plane run typecheck
 pnpm --filter @secure-home/control-plane run test

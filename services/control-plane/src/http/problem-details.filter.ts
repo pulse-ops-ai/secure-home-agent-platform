@@ -7,6 +7,8 @@ import {
 } from '@nestjs/common'
 import { type RequestContextStore, type StructuredLogger } from '@secure-home/logging'
 
+import { sanitizeCorrelationHeader, stripQueryString } from './request-context.hook.js'
+
 export interface ProblemDetails {
   readonly type: string
   readonly title: string
@@ -66,18 +68,14 @@ function resolveCorrelationId(
   if (fromStore !== undefined) {
     return fromStore
   }
-  const rawHeader = request.headers?.['x-correlation-id']
-  if (typeof rawHeader === 'string' && rawHeader.trim().length > 0) {
-    return rawHeader.trim()
-  }
-  return undefined
+  return sanitizeCorrelationHeader(request.headers?.['x-correlation-id'])
 }
 
 /**
  * RFC 9457 Problem Details exception filter (ADR-0012 §14).
  *
  * Ensures consistent `application/problem+json` responses without leaking
- * stack traces or internal host details on unhandled errors.
+ * stack traces, query-string secrets, or internal host details on errors.
  */
 @Catch()
 export class ProblemDetailsFilter implements ExceptionFilter {
@@ -103,10 +101,10 @@ export class ProblemDetailsFilter implements ExceptionFilter {
 
     const detail = isHttp ? resolveDetail(exception) : 'An unexpected internal error occurred.'
     const correlationId = resolveCorrelationId(this.contextStore, request)
-    const instance = request.url ?? '/'
+    const instance = stripQueryString(request.url ?? '/')
 
-    if (!isHttp) {
-      this.logger.error('http.request.unhandled_error', {
+    if (!isHttp || status >= 500) {
+      this.logger.error(isHttp ? 'http.request.server_error' : 'http.request.unhandled_error', {
         method: request.method ?? 'UNKNOWN',
         url: instance,
         statusCode: status,

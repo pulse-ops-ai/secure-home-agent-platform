@@ -1,5 +1,18 @@
 import { Injectable } from '@nestjs/common'
 
+/**
+ * Canonical principal classification aligned with ADR-0004 and
+ * `docs/architecture/identity-and-authorization-flow.md`.
+ */
+export type PrincipalType = 'user' | 'service' | 'agent'
+
+/**
+ * Explicit actor attribution (ADR-0004 §6): autonomous execution must be
+ * represented explicitly rather than as an omitted or empty string.
+ */
+export type ActorAttribution =
+  { readonly kind: 'delegated'; readonly sub: string } | { readonly kind: 'autonomous' }
+
 export interface IdentityVerificationInput {
   readonly headers: Readonly<Record<string, string | readonly string[] | undefined>>
   readonly remoteAddress?: string
@@ -9,8 +22,8 @@ export interface IdentityVerificationInput {
 export interface AuthenticatedIdentityOutcome {
   readonly outcome: 'authenticated'
   readonly principalSub: string
-  readonly principalType: 'human' | 'agent' | 'automation'
-  readonly actor: string
+  readonly principalType: PrincipalType
+  readonly actor: ActorAttribution
   readonly envelopeId: string
 }
 
