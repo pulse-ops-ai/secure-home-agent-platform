@@ -3,31 +3,47 @@
 The **canonical, published** contract definitions for the platform's core
 objects — versioned, language-neutral, and the surface external consumers read.
 
-> **Status: no schema exists.** Every directory is a documented placeholder.
+> **Status: runner slice (11 schemas) and household read-only slice (8 schemas) generated.**
+> Directories `run/`, `action/`, and `automation/` remain documented placeholders
+> for future slices.
 
-> **These become a generated artifact, not a handwritten one.**
+> **These are generated artifacts, never handwritten.**
 > [ADR-0012 §16](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md)
-> (**`Accepted`** 2026-08-06) decides that the contracts are **authored in Zod**
-> and their JSON Schema is **generated** into this directory and verified in CI.
+> (**`Accepted`** 2026-08-06) decides that contracts are **authored in Zod** in
+> [`packages/contracts`](../packages/contracts/) and
+> [`packages/events`](../packages/events/) and their draft-2020-12 JSON Schemas
+> are **generated** into this directory and verified in CI against
+> [`identity-ledger.json`](identity-ledger.json).
 >
-> What ADR-0003 and ADR-0006 require is unchanged: these contracts remain
-> canonical, versioned, and language-neutral. What changes is that they can no
-> longer drift from the code that enforces them, because there is only one
-> authored source. Neither accepted ADR is edited or superseded — ADR-0012
-> refines them.
->
-> Nothing here is generated yet — the contracts package and the generation step
-> do not exist. Until they do, this directory stays empty rather than acquiring
-> handwritten files that would immediately be drift.
+> Regenerate via `pnpm --filter @secure-home/contracts run generate` and
+> `pnpm --filter @secure-home/events run generate`. Never hand-edit `.json`
+> artifacts here; accepted entries in [`identity-ledger.json`](identity-ledger.json)
+> are append-only.
 
 ## Layout
 
-| Path | Object | Governed by |
-|---|---|---|
-| [`execution-profile/`](execution-profile/) | what a run is permitted to do | [ADR-0003](../docs/decisions/ADR-0003-use-framework-neutral-runner-profiles.md), [ADR-0007](../docs/decisions/ADR-0007-route-local-remote-and-cloud-execution-explicitly.md) |
-| [`run/`](run/) | one invocation of one profile | [ADR-0006](../docs/decisions/ADR-0006-separate-agent-implementation-profile-run-and-automation.md) |
-| [`action/`](action/) | a requested household action | [ADR-0005](../docs/decisions/ADR-0005-separate-capability-authorization-and-safety.md) |
-| [`automation/`](automation/) | a persisted standing arrangement | [ADR-0006](../docs/decisions/ADR-0006-separate-agent-implementation-profile-run-and-automation.md) |
+| Path | Object | Status | Governed by |
+|---|---|---|---|
+| [`execution-profile/`](execution-profile/) | what a run is permitted to do | `1.0.0.json` generated (L2/#51) | [ADR-0003](../docs/decisions/ADR-0003-use-framework-neutral-runner-profiles.md), [ADR-0007](../docs/decisions/ADR-0007-route-local-remote-and-cloud-execution-explicitly.md) |
+| [`launch-assertion/`](launch-assertion/) | composed runner launch as data | `1.0.0.json` generated (L2/#51) | [ADR-0003](../docs/decisions/ADR-0003-use-framework-neutral-runner-profiles.md) |
+| [`path-policy/`](path-policy/) | declarative write-boundary policy | `1.0.0.json`, `2.0.0.json` generated (L2/#51) | [ADR-0003](../docs/decisions/ADR-0003-use-framework-neutral-runner-profiles.md) |
+| [`gate-registry/`](gate-registry/) | verification gate definitions | `1.0.0.json` generated (L2/#51) | [ADR-0003](../docs/decisions/ADR-0003-use-framework-neutral-runner-profiles.md) |
+| [`verification-packs/`](verification-packs/) | named verification pack bindings | `1.0.0.json` generated (L2/#51) | [ADR-0003](../docs/decisions/ADR-0003-use-framework-neutral-runner-profiles.md) |
+| [`run-record/`](run-record/) | runner invocation terminal record | `1.0.0.json` generated (L2/#51) | [ADR-0006](../docs/decisions/ADR-0006-separate-agent-implementation-profile-run-and-automation.md) |
+| [`run-event/`](run-event/) | closed platform runner event stream | `1.0.0.json` generated (L2/#51) | [ADR-0006](../docs/decisions/ADR-0006-separate-agent-implementation-profile-run-and-automation.md) |
+| [`evidence-bundle/`](evidence-bundle/) | run evidence bundle | `1.0.0.json`, `2.0.0.json` generated (L2/#51) | [ADR-0003](../docs/decisions/ADR-0003-use-framework-neutral-runner-profiles.md) |
+| [`early-termination-record/`](early-termination-record/) | early terminal run record | `1.0.0.json` generated | [ADR-0006](../docs/decisions/ADR-0006-separate-agent-implementation-profile-run-and-automation.md) |
+| [`household-resource/`](household-resource/) | canonical household resource ref & sensitivity | `1.0.0.json` generated (#28) | [ADR-0008](../docs/decisions/ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md), [ADR-0012](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) |
+| [`household-principal/`](household-principal/) | caller principal, acting context & correlation | `1.0.0.json` generated (#28) | [ADR-0004](../docs/decisions/ADR-0004-treat-agents-as-clients.md), [ADR-0012](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) |
+| [`household-state/`](household-state/) | read-only household state outcome & garage door | `1.0.0.json` generated (#28) | [ADR-0009](../docs/decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md), [ADR-0012](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) |
+| [`authorization-decision-request/`](authorization-decision-request/) | payload-free authorization decision request | `1.0.0.json` generated (#28) | [ADR-0008](../docs/decisions/ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md) |
+| [`authorization-decision/`](authorization-decision/) | discriminated authorization decision | `1.0.0.json` generated (#28) | [ADR-0005](../docs/decisions/ADR-0005-separate-capability-authorization-and-safety.md), [ADR-0008](../docs/decisions/ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md), [ADR-0009](../docs/decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md) |
+| [`problem-details/`](problem-details/) | RFC 9457 ProblemDetails & degraded diagnostics | `1.0.0.json` generated (#28) | [ADR-0005](../docs/decisions/ADR-0005-separate-capability-authorization-and-safety.md), [ADR-0009](../docs/decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md), [ADR-0012](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) |
+| [`response-envelope/`](response-envelope/) | Resource, Collection & OperationAccepted envelopes | `1.0.0.json` generated (#28) | [ADR-0012](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) |
+| [`household-audit-event/`](household-audit-event/) | household audit & outcome events | `1.0.0.json` generated (#28) | [ADR-0004](../docs/decisions/ADR-0004-treat-agents-as-clients.md), [ADR-0008](../docs/decisions/ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md), [ADR-0009](../docs/decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md) |
+| [`run/`](run/) | one invocation of one profile (placeholder) | placeholder | [ADR-0006](../docs/decisions/ADR-0006-separate-agent-implementation-profile-run-and-automation.md) |
+| [`action/`](action/) | a requested household action (actuation slice) | placeholder | [ADR-0005](../docs/decisions/ADR-0005-separate-capability-authorization-and-safety.md) |
+| [`automation/`](automation/) | a persisted standing arrangement | placeholder | [ADR-0006](../docs/decisions/ADR-0006-separate-agent-implementation-profile-run-and-automation.md) |
 
 ## What belongs here
 

@@ -12,6 +12,29 @@ import {
   ExecutionProfile,
 } from '../execution-profile/index.js'
 import {
+  AUTHORIZATION_DECISION_ID,
+  AUTHORIZATION_DECISION_REQUEST_ID,
+  AUTHORIZATION_DECISION_REQUEST_VERSION,
+  AUTHORIZATION_DECISION_VERSION,
+  AuthorizationDecision,
+  AuthorizationDecisionRequest,
+  HOUSEHOLD_PRINCIPAL_ID,
+  HOUSEHOLD_PRINCIPAL_VERSION,
+  HOUSEHOLD_RESOURCE_ID,
+  HOUSEHOLD_RESOURCE_VERSION,
+  HOUSEHOLD_STATE_ID,
+  HOUSEHOLD_STATE_VERSION,
+  HouseholdPrincipalContract,
+  HouseholdResourceContract,
+  HouseholdStateContract,
+  PROBLEM_DETAILS_ID,
+  PROBLEM_DETAILS_VERSION,
+  ProblemDetails,
+  RESPONSE_ENVELOPE_ID,
+  RESPONSE_ENVELOPE_VERSION,
+  ResponseEnvelopeContract,
+} from '../household/index.js'
+import {
   LAUNCH_ASSERTION_ID,
   LAUNCH_ASSERTION_VERSION,
   LaunchAssertion,
@@ -53,6 +76,42 @@ export const CONTRACT_ARTIFACTS: readonly ContractArtifact[] = [
     id: VERIFICATION_PACKS_ID,
     version: VERIFICATION_PACKS_VERSION,
     schema: VerificationPacks,
+  },
+  // Household read-only domain contracts (#28, `household-domain-contracts`).
+  {
+    id: HOUSEHOLD_RESOURCE_ID,
+    version: HOUSEHOLD_RESOURCE_VERSION,
+    schema: HouseholdResourceContract,
+  },
+  {
+    id: HOUSEHOLD_PRINCIPAL_ID,
+    version: HOUSEHOLD_PRINCIPAL_VERSION,
+    schema: HouseholdPrincipalContract,
+  },
+  {
+    id: HOUSEHOLD_STATE_ID,
+    version: HOUSEHOLD_STATE_VERSION,
+    schema: HouseholdStateContract,
+  },
+  {
+    id: AUTHORIZATION_DECISION_REQUEST_ID,
+    version: AUTHORIZATION_DECISION_REQUEST_VERSION,
+    schema: AuthorizationDecisionRequest,
+  },
+  {
+    id: AUTHORIZATION_DECISION_ID,
+    version: AUTHORIZATION_DECISION_VERSION,
+    schema: AuthorizationDecision,
+  },
+  {
+    id: PROBLEM_DETAILS_ID,
+    version: PROBLEM_DETAILS_VERSION,
+    schema: ProblemDetails,
+  },
+  {
+    id: RESPONSE_ENVELOPE_ID,
+    version: RESPONSE_ENVELOPE_VERSION,
+    schema: ResponseEnvelopeContract,
   },
 ]
 

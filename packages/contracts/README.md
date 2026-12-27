@@ -2,12 +2,11 @@
 
 The authored Zod contract source.
 
-> **Status: runner slice implemented.** This package is the **shared authored
-> contract source**; domain-specific issues own specific slices — the runner
-> domain contracts via **L2/#51** (under the `runner-baseline-adoption`
-> constitution, implemented by the `runner-domain-contracts` change), the
-> household/read-only contract slice via **#28**. No slice owns the package
-> globally.
+> **Status: runner slice (L2/#51) and household read-only slice (#28) implemented.**
+> This package is the **shared authored contract source**; domain-specific
+> issues own specific slices — the runner domain contracts via **L2/#51**
+> (`runner-domain-contracts`), and the household read-only contract slice via
+> **#28** (`household-domain-contracts`). No slice owns the package globally.
 
 ## Layout
 
@@ -21,6 +20,7 @@ src/
 ├── launch-assertion/  # the composed launch as data
 ├── path-policy/       # declarative write-boundary policy
 ├── verification/      # gate registry, gate outcomes, verification packs
+├── household/         # household read-only slice (state, principal, authz, envelopes, ProblemDetails)
 ├── schema/            # artifact catalog (pure) + renderer and ledger guard (build-only)
 ├── conformance/       # corpus-wide proof suites (neutrality, strictness, identity, …)
 └── tools/             # schema writer, run by `pnpm run generate`

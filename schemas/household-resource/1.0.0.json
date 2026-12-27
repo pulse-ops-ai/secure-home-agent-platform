@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:secure-home:contract:household-resource:1.0.0",
+  "type": "object",
+  "properties": {
+    "contract_id": { "$ref": "#/$defs/__schema0" },
+    "contract_version": { "$ref": "#/$defs/__schema1" },
+    "resource": { "$ref": "#/$defs/HouseholdResourceRef" }
+  },
+  "required": ["contract_id", "contract_version", "resource"],
+  "additionalProperties": false,
+  "title": "Household resource contract",
+  "description": "Versioned canonical household resource identity and sensitivity document.",
+  "examples": [
+    {
+      "contract_id": "household-resource",
+      "contract_version": "1.0.0",
+      "resource": {
+        "kind": "device",
+        "id": "door:garage-main",
+        "sensitivity": "household-sensitive",
+        "home_id": "home:primary",
+        "area_id": "area:garage",
+        "capability_class": "capability:garage_door"
+      }
+    }
+  ],
+  "$defs": {
+    "__schema0": {
+      "type": "string",
+      "const": "household-resource",
+      "description": "Stable contract identifier.",
+      "examples": ["household-resource"]
+    },
+    "__schema1": {
+      "type": "string",
+      "const": "1.0.0",
+      "description": "Exact semantic version of this contract.",
+      "examples": ["1.0.0"]
+    },
+    "HouseholdResourceRef": {
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "#/$defs/HouseholdResourceKind" },
+        "id": { "$ref": "#/$defs/PlatformResourceId" },
+        "sensitivity": { "$ref": "#/$defs/ResourceSensitivity" },
+        "home_id": { "$ref": "#/$defs/__schema2" },
+        "area_id": { "$ref": "#/$defs/__schema3" },
+        "capability_class": { "$ref": "#/$defs/__schema4" }
+      },
+      "required": ["kind", "id", "sensitivity"],
+      "additionalProperties": false,
+      "title": "Household resource reference",
+      "description": "Canonical provider-neutral reference to a household resource with explicit sensitivity classification.",
+      "examples": [
+        {
+          "kind": "device",
+          "id": "door:garage-main",
+          "sensitivity": "household-sensitive",
+          "home_id": "home:primary",
+          "area_id": "area:garage",
+          "capability_class": "capability:garage_door"
+        }
+      ]
+    },
+    "HouseholdResourceKind": {
+      "type": "string",
+      "enum": ["home", "area", "device", "entity", "capability_class"],
+      "title": "Household resource kind",
+      "description": "Canonical household resource classification used in authorization, state reads, and audit (ADR-0008).",
+      "examples": ["device", "area", "home"]
+    },
+    "PlatformResourceId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._:-]{0,127}$",
+      "title": "Platform resource identifier",
+      "description": "Stable, provider-neutral platform resource identifier. Never requires or exposes a downstream device-substrate entity ID.",
+      "examples": ["door:garage-main", "area:garage", "home:primary"]
+    },
+    "ResourceSensitivity": {
+      "type": "string",
+      "enum": ["non-sensitive", "household-sensitive", "high-risk"],
+      "title": "Resource sensitivity",
+      "description": "Declared sensitivity tier of a household resource or operation; sensitivity is declared explicitly, never inferred.",
+      "examples": ["non-sensitive", "household-sensitive", "high-risk"]
+    },
+    "__schema2": {
+      "description": "Optional enclosing home identifier for relationship inheritance.",
+      "examples": ["home:primary"],
+      "$ref": "#/$defs/PlatformResourceId"
+    },
+    "__schema3": {
+      "description": "Optional enclosing area identifier for relationship inheritance.",
+      "examples": ["area:garage"],
+      "$ref": "#/$defs/PlatformResourceId"
+    },
+    "__schema4": {
+      "description": "Optional capability class identifier associated with this resource.",
+      "examples": ["capability:garage_door"],
+      "$ref": "#/$defs/PlatformResourceId"
+    }
+  }
+}

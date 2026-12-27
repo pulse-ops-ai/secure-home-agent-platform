@@ -11,14 +11,19 @@ import { repoRoot } from './helpers.js'
 
 describe('inertness (C-EX-004)', () => {
   it('no production consumer outside the contract layer or its authorized consumers imports the contracts', () => {
-    // Two AUTHORIZED consumers, each admitted by its own owner-approved
-    // amendment under the ratified "inert contract × first consumer
-    // arrives" transition: packages/runner-core (L3/#52, 2026-08-10,
-    // under #51+#52 jointly) and services/runner-control (L4/#27,
-    // 2026-08-12). Any OTHER importer still fails.
+    // Authorized consumers, each admitted narrowly by an explicit task
+    // contract: the Layer 1–3 contract packages (`packages/contracts`,
+    // `packages/events`, plus `packages/errors`, `packages/query-model`, and
+    // `packages/api-contracts` admitted under Issue #28 / household-domain-contracts),
+    // and the runner consumers `packages/runner-core` (L3/#52) and
+    // `services/runner-control` (L4/#27). Any OTHER importer (including
+    // `services/control-plane` and `apps/web`) still fails.
     const layer = new Set([
       'packages/contracts',
       'packages/events',
+      'packages/errors',
+      'packages/query-model',
+      'packages/api-contracts',
       'packages/runner-core',
       'services/runner-control',
     ])

@@ -148,6 +148,22 @@ importers:
         version: 4.1.10(@types/node@24.10.1)(vite@8.2.0(@types/node@24.10.1)(yaml@2.9.0))
 
   packages/api-contracts:
+    dependencies:
+      '@secure-home/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@secure-home/errors':
+        specifier: workspace:*
+        version: link:../errors
+      '@secure-home/events':
+        specifier: workspace:*
+        version: link:../events
+      '@secure-home/query-model':
+        specifier: workspace:*
+        version: link:../query-model
+      zod:
+        specifier: 'catalog:'
+        version: 4.4.3
     devDependencies:
       '@secure-home/lint-config':
         specifier: workspace:*
@@ -194,6 +210,13 @@ importers:
         version: 4.1.10(@types/node@24.10.1)(vite@8.2.0(@types/node@24.10.1)(yaml@2.9.0))
 
   packages/errors:
+    dependencies:
+      '@secure-home/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      zod:
+        specifier: 'catalog:'
+        version: 4.4.3
     devDependencies:
       '@secure-home/lint-config':
         specifier: workspace:*
@@ -341,6 +364,13 @@ importers:
         version: 4.1.10(@types/node@24.10.1)(vite@8.2.0(@types/node@24.10.1)(yaml@2.9.0))
 
   packages/query-model:
+    dependencies:
+      '@secure-home/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      zod:
+        specifier: 'catalog:'
+        version: 4.4.3
     devDependencies:
       '@secure-home/lint-config':
         specifier: workspace:*

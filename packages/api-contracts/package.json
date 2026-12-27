@@ -17,10 +17,19 @@
     "dist"
   ],
   "scripts": {
-    "lint": "secure-home-lint src",
+    "deps": "pnpm --filter @secure-home/contracts run build && pnpm --filter @secure-home/errors run build && pnpm --filter @secure-home/events run build && pnpm --filter @secure-home/query-model run build",
+    "lint": "pnpm run deps && secure-home-lint src",
+    "pretypecheck": "pnpm run deps",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --passWithNoTests",
+    "test": "pnpm run deps && vitest run --passWithNoTests",
     "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@secure-home/contracts": "workspace:*",
+    "@secure-home/errors": "workspace:*",
+    "@secure-home/events": "workspace:*",
+    "@secure-home/query-model": "workspace:*",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@secure-home/lint-config": "workspace:*",

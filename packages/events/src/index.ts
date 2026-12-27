@@ -1,11 +1,10 @@
 /**
- * Run event and evidence contracts (ADR-0003, ADR-0012 §14).
+ * Run event, evidence, and household audit event contracts (ADR-0003,
+ * ADR-0004, ADR-0008, ADR-0009, ADR-0012 §14).
  *
- * Runner domain vocabulary (L2/#51, `runner-domain-contracts`): the run
- * record with its enumerated terminal vocabulary, the closed platform
- * event vocabulary, and the evidence bundle. Shared runner primitives are
- * imported from `@secure-home/contracts` — one definition, never a
- * semantically equivalent second one here.
+ * Runner domain vocabulary (L2/#51, `runner-domain-contracts`) and household
+ * audit vocabulary (#28, `household-domain-contracts`). Shared primitives are
+ * imported from `@secure-home/contracts` — one definition, never duplicated.
  */
 export {
   EarlyTerminationOutcome,
@@ -53,3 +52,31 @@ export {
   Principal,
 } from './evidence.js'
 export type { EvidenceBundleT } from './evidence.js'
+export {
+  AUDIT_BOUNDARIES,
+  AgentRunProvenance,
+  AuditBoundary,
+  BINDING_MISMATCH_KINDS,
+  BindingMismatchKind,
+  HOUSEHOLD_AUDIT_EVENT_ID,
+  HOUSEHOLD_AUDIT_EVENT_VERSION,
+  HOUSEHOLD_AUDIT_OUTCOMES,
+  HOUSEHOLD_EVENT_TYPES,
+  HouseholdAuditEvent,
+  HouseholdAuditOutcome,
+  HouseholdAuthnFailedEvent,
+  HouseholdAuthnSucceededEvent,
+  HouseholdAuthzDecidedEvent,
+  HouseholdBindingFailureEvent,
+  HouseholdDegradedRefusedEvent,
+  HouseholdEventType,
+  HouseholdStateReadEvent,
+} from './household-audit-events.js'
+export type {
+  AgentRunProvenanceT,
+  AuditBoundaryT,
+  BindingMismatchKindT,
+  HouseholdAuditEventT,
+  HouseholdAuditOutcomeT,
+  HouseholdEventTypeT,
+} from './household-audit-events.js'

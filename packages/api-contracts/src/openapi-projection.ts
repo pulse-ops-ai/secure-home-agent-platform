@@ -1,0 +1,350 @@
+/**
+ * Framework-neutral OpenAPI 3.1.0 JSON Schema projection derived directly from
+ * the authored Zod operation contracts (Issue #28, ADR-0012 §7/§9).
+ *
+ * Proves single-source schema projection without NestJS, Swagger decorators,
+ * or Ajv.
+ */
+import { z } from 'zod'
+import { ProblemDetails } from '@secure-home/contracts'
+import type { OperationCatalog } from './catalog.js'
+import { extractPathParams, type AnyOperationContract } from './operation.js'
+
+export interface OpenApiDocumentInfo {
+  readonly title: string
+  readonly version: string
+  readonly description?: string
+}
+
+export interface OpenApiParameterObject {
+  readonly name: string
+  readonly in: 'path' | 'query'
+  readonly required: boolean
+  readonly description?: string
+  readonly schema: Record<string, unknown>
+}
+
+export interface OpenApiOperationObject {
+  readonly operationId: string
+  readonly summary: string
+  readonly description: string
+  readonly parameters?: readonly OpenApiParameterObject[]
+  readonly requestBody?: {
+    readonly required: true
+    readonly content: {
+      readonly 'application/json': {
+        readonly schema: Record<string, unknown>
+      }
+    }
+  }
+  readonly responses: Readonly<
+    Record<
+      string,
+      {
+        readonly description: string
+        readonly content: {
+          readonly 'application/json': {
+            readonly schema: Record<string, unknown>
+          }
+        }
+      }
+    >
+  >
+  readonly 'x-capability': string
+  readonly 'x-sensitivity': string
+  readonly 'x-side-effect': string
+  readonly 'x-confirmation': string
+  readonly 'x-idempotency': string
+  readonly 'x-audit': Readonly<Record<string, unknown>>
+  readonly 'x-degraded-mode': Readonly<Record<string, unknown>>
+  readonly 'x-mcp': Readonly<Record<string, unknown>>
+}
+
+export interface ProjectedOpenApiDocument {
+  readonly openapi: '3.1.0'
+  readonly jsonSchemaDialect: 'https://json-schema.org/draft/2020-12/schema'
+  readonly info: OpenApiDocumentInfo
+  readonly paths: Readonly<Record<string, Readonly<Record<string, OpenApiOperationObject>>>>
+  readonly components: {
+    readonly schemas: Readonly<Record<string, Record<string, unknown>>>
+  }
+}
+
+export class OpenApiProjectionError extends Error {
+  public readonly violations: readonly string[]
+
+  public constructor(violations: readonly string[]) {
+    super(`OpenAPI projection validation failed: ${violations.join('; ')}`)
+    this.name = 'OpenApiProjectionError'
+    this.violations = violations
+  }
+}
+
+const toDraft2020Schema = (schema: z.ZodType): Record<string, unknown> =>
+  z.toJSONSchema(schema, {
+    target: 'draft-2020-12',
+    unrepresentable: 'throw',
+    io: 'output',
+    reused: 'ref',
+  }) as Record<string, unknown>
+
+const rewriteRefs = (node: unknown, defNameMap: ReadonlyMap<string, string>): unknown => {
+  if (Array.isArray(node)) {
+    return node.map((item) => rewriteRefs(item, defNameMap))
+  }
+  if (node === null || typeof node !== 'object') return node
+
+  const record = node as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(record)) {
+    if (key === '$schema' || key === '$defs') continue
+    if (key === '$ref' && typeof value === 'string' && value.startsWith('#/$defs/')) {
+      const localName = value.slice('#/$defs/'.length)
+      const mapped = defNameMap.get(localName) ?? localName
+      out[key] = `#/components/schemas/${mapped}`
+      continue
+    }
+    out[key] = rewriteRefs(value, defNameMap)
+  }
+  return out
+}
+
+const hoistSchema = (
+  zodSchema: z.ZodType,
+  fallbackPrefix: string,
+  components: Map<string, Record<string, unknown>>,
+): Record<string, unknown> => {
+  const projected = toDraft2020Schema(zodSchema)
+  const localDefs = (projected['$defs'] ?? {}) as Record<string, Record<string, unknown>>
+
+  const defNameMap = new Map<string, string>()
+  for (const localName of Object.keys(localDefs).sort()) {
+    const targetName = localName.startsWith('__schema')
+      ? `${fallbackPrefix}_${localName}`
+      : localName
+    defNameMap.set(localName, targetName)
+  }
+
+  for (const localName of Object.keys(localDefs).sort()) {
+    const rawDef = localDefs[localName]
+    if (!rawDef) continue
+    const targetName = defNameMap.get(localName) ?? localName
+    const rewritten = rewriteRefs(rawDef, defNameMap) as Record<string, unknown>
+    if (!components.has(targetName)) {
+      components.set(targetName, rewritten)
+    }
+  }
+
+  const rootBody = rewriteRefs(projected, defNameMap) as Record<string, unknown>
+  const meta = zodSchema.meta()
+  const declaredId = typeof meta?.id === 'string' && meta.id.length > 0 ? meta.id : undefined
+  if (declaredId !== undefined) {
+    if (!components.has(declaredId)) {
+      components.set(declaredId, rootBody)
+    }
+    return { $ref: `#/components/schemas/${declaredId}` }
+  }
+  return rootBody
+}
+
+const projectParameters = (
+  op: AnyOperationContract,
+  components: Map<string, Record<string, unknown>>,
+): OpenApiParameterObject[] => {
+  const parameters: OpenApiParameterObject[] = []
+  const prefix = op.operationId.replace(/[^a-zA-Z0-9]/g, '_')
+
+  if (op.params !== undefined) {
+    for (const paramName of op.pathParamNames) {
+      const fieldSchema = op.params.shape[paramName] as z.ZodType | undefined
+      if (!fieldSchema) continue
+      const schemaRef = hoistSchema(fieldSchema, `${prefix}_param_${paramName}`, components)
+      const meta = fieldSchema.meta()
+      const description = typeof meta?.description === 'string' ? meta.description : undefined
+      parameters.push({
+        name: paramName,
+        in: 'path',
+        required: true,
+        ...(description !== undefined ? { description } : {}),
+        schema: schemaRef,
+      })
+    }
+  }
+
+  if (op.query !== undefined) {
+    const querySchema = hoistSchema(op.query, `${prefix}_query`, components)
+    parameters.push({
+      name: 'query',
+      in: 'query',
+      required: false,
+      description: 'Validated query AST parameters.',
+      schema: querySchema,
+    })
+  }
+
+  return parameters
+}
+
+/**
+ * Deterministically projects an OpenAPI 3.1.0 document from the governed
+ * operation catalog using the single authored Zod source.
+ */
+export const projectOpenApiDocument = (
+  catalog: OperationCatalog,
+  info: OpenApiDocumentInfo,
+): ProjectedOpenApiDocument => {
+  const components = new Map<string, Record<string, unknown>>()
+  const problemRef = hoistSchema(ProblemDetails, 'ProblemDetails', components)
+
+  const paths: Record<string, Record<string, OpenApiOperationObject>> = {}
+  const sortedOps = [...catalog.operations].sort((a, b) =>
+    a.path === b.path ? a.method.localeCompare(b.method) : a.path.localeCompare(b.path),
+  )
+
+  for (const op of sortedOps) {
+    const prefix = op.operationId.replace(/[^a-zA-Z0-9]/g, '_')
+    const parameters = projectParameters(op, components)
+    const responseSchema = hoistSchema(op.response, `${prefix}_response`, components)
+
+    const methodKey = op.method.toLowerCase()
+    const pathEntry = paths[op.path] ?? {}
+    paths[op.path] = pathEntry
+
+    const requestBody =
+      op.body !== undefined && op.method !== 'GET' && op.method !== 'HEAD'
+        ? {
+            required: true as const,
+            content: {
+              'application/json': {
+                schema: hoistSchema(op.body, `${prefix}_body`, components),
+              },
+            },
+          }
+        : undefined
+
+    pathEntry[methodKey] = {
+      operationId: op.operationId,
+      summary: op.summary,
+      description: op.description,
+      ...(parameters.length > 0 ? { parameters } : {}),
+      ...(requestBody !== undefined ? { requestBody } : {}),
+      responses: {
+        [String(op.responseStatus)]: {
+          description: op.summary,
+          content: {
+            'application/json': {
+              schema: responseSchema,
+            },
+          },
+        },
+        default: {
+          description: 'RFC 9457 ProblemDetails error response.',
+          content: {
+            'application/json': {
+              schema: problemRef,
+            },
+          },
+        },
+      },
+      'x-capability': op.capability,
+      'x-sensitivity': op.sensitivity,
+      'x-side-effect': op.sideEffect,
+      'x-confirmation': op.confirmation,
+      'x-idempotency': op.idempotency,
+      'x-audit': op.audit as unknown as Readonly<Record<string, unknown>>,
+      'x-degraded-mode': op.degradedMode as unknown as Readonly<Record<string, unknown>>,
+      'x-mcp': op.mcp as unknown as Readonly<Record<string, unknown>>,
+    }
+  }
+
+  const sortedSchemas: Record<string, Record<string, unknown>> = {}
+  for (const key of [...components.keys()].sort()) {
+    const value = components.get(key)
+    if (value !== undefined) sortedSchemas[key] = value
+  }
+
+  return {
+    openapi: '3.1.0',
+    jsonSchemaDialect: 'https://json-schema.org/draft/2020-12/schema',
+    info,
+    paths,
+    components: {
+      schemas: sortedSchemas,
+    },
+  }
+}
+
+const validateSchemaExamples = (label: string, schema: z.ZodType, violations: string[]): void => {
+  const meta = schema.meta()
+  const examples = meta?.['examples']
+  if (!Array.isArray(examples)) return
+  for (let idx = 0; idx < examples.length; idx += 1) {
+    const res = schema.safeParse(examples[idx])
+    if (!res.success) {
+      violations.push(`${label} example[${idx}] fails its own Zod schema: ${res.error.message}`)
+    }
+  }
+}
+
+/**
+ * Validates OpenAPI 3.1.0 normalization invariants (ADR-0012 §9):
+ *   - unique operationIds matching the catalog;
+ *   - zero requestBody on GET/HEAD;
+ *   - path parameter presence and required:true;
+ *   - all schema examples validate against their authored Zod schemas.
+ */
+export const validateProjectedOpenApiDocument = (
+  document: ProjectedOpenApiDocument,
+  catalog: OperationCatalog,
+): readonly string[] => {
+  const violations: string[] = []
+  const seenOperationIds = new Set<string>()
+
+  for (const [path, methods] of Object.entries(document.paths)) {
+    const placeholders = new Set(extractPathParams(path))
+    for (const [method, op] of Object.entries(methods)) {
+      if (seenOperationIds.has(op.operationId)) {
+        violations.push(`duplicate operationId "${op.operationId}" in projected OpenAPI document`)
+      }
+      seenOperationIds.add(op.operationId)
+
+      if ((method === 'get' || method === 'head') && op.requestBody !== undefined) {
+        violations.push(`${method.toUpperCase()} ${path} illegally carries a requestBody`)
+      }
+
+      const pathParams = (op.parameters ?? []).filter((p) => p.in === 'path')
+      const pathParamNames = new Set(pathParams.map((p) => p.name))
+      for (const p of pathParams) {
+        if (!p.required) {
+          violations.push(`${op.operationId}: path parameter "${p.name}" is not required:true`)
+        }
+        if (!placeholders.has(p.name)) {
+          violations.push(`${op.operationId}: path parameter "${p.name}" missing from "${path}"`)
+        }
+      }
+      for (const placeholder of placeholders) {
+        if (!pathParamNames.has(placeholder)) {
+          violations.push(
+            `${op.operationId}: route placeholder "{${placeholder}}" missing from parameters`,
+          )
+        }
+      }
+    }
+  }
+
+  for (const op of catalog.operations) {
+    if (!seenOperationIds.has(op.operationId)) {
+      violations.push(`catalog operation "${op.operationId}" missing from projected OpenAPI`)
+    }
+    if (op.params !== undefined)
+      validateSchemaExamples(`${op.operationId}.params`, op.params, violations)
+    if (op.query !== undefined)
+      validateSchemaExamples(`${op.operationId}.query`, op.query, violations)
+    if (op.body !== undefined) validateSchemaExamples(`${op.operationId}.body`, op.body, violations)
+    validateSchemaExamples(`${op.operationId}.response`, op.response, violations)
+  }
+
+  validateSchemaExamples('ProblemDetails', ProblemDetails, violations)
+
+  return violations
+}
