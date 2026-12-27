@@ -100,9 +100,12 @@ WebSocket client inside [`src/home-assistant/`](src/home-assistant/README.md):
 
 ## What does not belong here
 
-- **Home Assistant clients or credentials.** Only the action-mediation module,
-  and only once [U10](../../docs/architecture/unresolved-decisions.md#u10) is
-  decided.
+- **Live Home Assistant connections, credentials, or actuation clients.** Only
+  the governed action-mediation module once
+  [U10](../../docs/architecture/unresolved-decisions.md#u10) is decided. The
+  isolated `src/home-assistant/` module added for issue #29 is strictly offline
+  and read-only, reads no environment variables, and is not wired into default
+  bootstrap.
 - **Persistence.** No toolkit is selected
   ([U11](../../docs/architecture/unresolved-decisions.md#u11)) — no schema, no
   migration, no repository.

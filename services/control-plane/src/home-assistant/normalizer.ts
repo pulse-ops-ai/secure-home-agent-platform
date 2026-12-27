@@ -49,6 +49,13 @@ export interface NormalizeGarageDoorStateInput {
   readonly maxAgeSeconds: number
   readonly now: Date
   readonly lastKnownObservedAt?: string
+  /**
+   * Number of configured companion sensors for this garage door that have not
+   * yet reported any cached state. When > 0 alongside other readings, missing
+   * sensors are treated as unobserved (`unknown`) so multi-sensor safety never
+   * silently drops a missing sensor and claims an unambiguous `closed` state.
+   */
+  readonly missingSensorCount?: number
 }
 
 type SingleReadingClassification =
@@ -115,7 +122,11 @@ export function computeStateFreshnessStatus(
   maxAgeSeconds: number,
 ): StateFreshnessStatusT {
   const observedMs = Date.parse(observedAt)
-  const ageMs = now.getTime() - observedMs
+  const nowMs = now.getTime()
+  if (!Number.isFinite(observedMs) || !Number.isFinite(nowMs)) {
+    return 'stale'
+  }
+  const ageMs = nowMs - observedMs
   return ageMs > maxAgeSeconds * 1000 ? 'stale' : 'fresh'
 }
 
@@ -327,6 +338,8 @@ export function normalizeGarageDoorState(
     })
   }
 
+  const missingCount = Math.max(0, Math.floor(input.missingSensorCount ?? 0))
+
   if (input.readings.length === 0) {
     return GarageDoorStateOutcome.parse({
       outcome: 'unknown',
@@ -340,7 +353,14 @@ export function normalizeGarageDoorState(
     })
   }
 
-  const classifications = input.readings.map(classifySingleReading)
+  const classifications: SingleReadingClassification[] = input.readings.map(classifySingleReading)
+  for (let i = 0; i < missingCount; i += 1) {
+    classifications.push({
+      kind: 'unknown',
+      reasonCode: 'never_observed',
+      detail: 'A configured garage door sensor has not reported any state.',
+    })
+  }
 
   if (classifications.length === 1) {
     const single = classifications[0]

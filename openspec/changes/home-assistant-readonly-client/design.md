@@ -107,7 +107,7 @@ services/control-plane/src/home-assistant/
 
 - **Decision:** Allowlist `config/entity_registry/list_for_display` (and forbid
   admin-only `config/entity_registry/list`), parsing Home Assistant Core's
-  compact `{ entity_categories, entities: [{ ei, di, ai, en, pl, ec, ha, lb }] }`
+  compact `{ entity_categories, entities: [{ ei, di, ai, en, pl, ec, hb, lb }] }`
   wire shape into normalized `HaEntityRegistryDisplayEntry` records.
 - **Rationale:** Enables a dedicated minimally-privileged non-admin Home
   Assistant user under future U10 decisions.

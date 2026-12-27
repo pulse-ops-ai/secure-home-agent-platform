@@ -10,6 +10,7 @@
 export {
   HomeAssistantAuthenticationError,
   HomeAssistantClientError,
+  MAX_BUFFERED_STATE_EVENTS,
   ReadOnlyHomeAssistantClient,
   type HaConnectionHealthSnapshot,
   type HaRegistrySnapshot,

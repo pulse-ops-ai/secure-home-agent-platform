@@ -131,6 +131,40 @@ function waitForStateEvent(
   })
 }
 
+function createReleaseGate(): {
+  readonly set: (fn: () => void) => void
+  readonly reset: () => void
+  readonly isReady: () => boolean
+  readonly release: () => void
+  readonly waitUntilReady: () => Promise<void>
+} {
+  let current: (() => void) | undefined
+  return {
+    set(fn: () => void): void {
+      current = fn
+    },
+    reset(): void {
+      current = undefined
+    },
+    isReady(): boolean {
+      return current !== undefined
+    },
+    release(): void {
+      const fn = current
+      current = undefined
+      fn?.()
+    },
+    async waitUntilReady(): Promise<void> {
+      for (let i = 0; i < 60 && current === undefined; i += 1) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 15))
+      }
+      if (current === undefined) {
+        throw new Error('Timed out waiting for synthetic server gate')
+      }
+    },
+  }
+}
+
 const activeServers: FakeHomeAssistantServer[] = []
 const activeClients: ReadOnlyHomeAssistantClient[] = []
 
@@ -467,6 +501,7 @@ describe('ReadOnlyHomeAssistantClient end-to-end synthetic RFC 6455 WebSocket li
             ai: 'area-garage',
             en: 'Main Garage Door',
             pl: 'esphome',
+            ha: true, // has_entity_name in HA Core — must NOT mark hidden
             lb: ['garage', 'entry'],
           },
           {
@@ -476,7 +511,7 @@ describe('ReadOnlyHomeAssistantClient end-to-end synthetic RFC 6455 WebSocket li
             en: 'Garage WiFi RSSI',
             pl: 'esphome',
             ec: 1,
-            ha: true,
+            hb: true, // hidden flag in HA Core list_for_display
           },
         ],
       },
@@ -832,6 +867,410 @@ describe('ReadOnlyHomeAssistantClient end-to-end synthetic RFC 6455 WebSocket li
     if (thrown instanceof HomeAssistantClientError) {
       expect(thrown.code).toBe('COMMAND_REJECTED')
       expect(thrown.haErrorCode).toBe('unauthorized')
+    }
+  })
+
+  it('discards untrusted server strings echoing credentials across auth_invalid, command errors, ignored events, and invalid frames (B1)', async () => {
+    const sentinel = buildSyntheticSentinel('server-echo')
+    const capture = createLogCapture()
+    const logger = createLogger({
+      service: 'control-plane-test',
+      level: 'debug',
+      destination: capture.destination,
+    })
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      authInvalidMessage: `Rejected secret ${sentinel} from host`,
+      commandErrors: {
+        'config/device_registry/list': {
+          code: `bad code ${sentinel}`,
+          message: `Server leaked ${sentinel} in error detail`,
+        },
+      },
+      initialStates: [makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:00.000+00:00')],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    // 1. auth_invalid echoing sentinel must never surface sentinel in error or logs.
+    const badClient = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(buildSyntheticSentinel('wrong-echo')),
+      },
+      logger,
+    })
+    activeClients.push(badClient)
+
+    let authErr: unknown
+    try {
+      await badClient.connect()
+    } catch (error) {
+      authErr = error
+    }
+    expect(authErr).toBeInstanceOf(HomeAssistantAuthenticationError)
+    expect(String(authErr)).not.toContain(sentinel)
+    await badClient.close()
+
+    // 2. Authenticated session: command error, ignored_event with sentinel event_type,
+    // and malformed inbound frame containing sentinel as JSON key.
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+      logger,
+    })
+    activeClients.push(client)
+    await client.connect()
+
+    let cmdErr: unknown
+    try {
+      await client.getDeviceRegistry()
+    } catch (error) {
+      cmdErr = error
+    }
+    expect(cmdErr).toBeInstanceOf(HomeAssistantClientError)
+    if (cmdErr instanceof HomeAssistantClientError) {
+      expect(cmdErr.code).toBe('COMMAND_REJECTED')
+      expect(cmdErr.haErrorCode).toBe('unknown_error')
+    }
+
+    // Send ignored_event carrying sentinel as event_type and malformed frame with sentinel key.
+    server.sendRawFrameToAll({
+      id: 1,
+      type: 'event',
+      event: { event_type: sentinel, data: {} },
+    })
+    server.sendRawFrameToAll({
+      id: 'not-a-number',
+      type: 'result',
+      success: true,
+      [sentinel]: 'echoed',
+    })
+    server.sendRawFrameToAll({
+      id: 1,
+      type: 'event',
+      event: {
+        event_type: 'state_changed',
+        time_fired: 'invalid-ts',
+        data: { entity_id: 'cover.garage_main', [sentinel]: 'bad', new_state: null },
+      },
+    })
+
+    // Ping round-trip ensures all preceding inbound frames have been processed.
+    await client.ping()
+    await client.close()
+    await logger.close()
+
+    const combined = [capture.rawText(), String(authErr), String(cmdErr)].join('\n')
+    expect(combined).not.toContain(sentinel)
+  })
+
+  it('ignores pre-auth and pre-subscription state_changed frames without mutating cache or firing listeners (B3)', async () => {
+    const sentinel = buildSyntheticSentinel('pre-sub')
+    let releaseAuth: (() => void) | undefined
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [],
+      onAuth: ({ reply }) => {
+        // Inject a spoofed state_changed event and an ignored_event BEFORE auth_ok / subscribe_events.
+        server.sendRawFrameToAll({
+          id: 1,
+          type: 'event',
+          event: {
+            event_type: 'state_changed',
+            time_fired: '2026-08-06T12:00:00.000+00:00',
+            data: {
+              entity_id: 'cover.garage_main',
+              new_state: makeHaState(
+                'cover.garage_main',
+                'closed',
+                '2026-08-06T12:00:00.000+00:00',
+              ),
+            },
+          },
+        })
+        server.sendRawFrameToAll({
+          id: 1,
+          type: 'event',
+          event: { event_type: 'call_service', data: {} },
+        })
+        releaseAuth = reply
+      },
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+    })
+    activeClients.push(client)
+
+    const observedEvents: HaStateChangeNotification[] = []
+    client.onStateChanged((ev) => {
+      observedEvents.push(ev)
+    })
+
+    const connectPromise = client.connect()
+    // Wait briefly for onAuth hook to fire and pre-auth frames to be delivered.
+    await new Promise<void>((resolve) => setTimeout(resolve, 40))
+    expect(client.getCachedState('cover.garage_main')).toBeUndefined()
+    expect(observedEvents).toHaveLength(0)
+
+    releaseAuth?.()
+    await connectPromise
+
+    expect(client.getCachedState('cover.garage_main')).toBeUndefined()
+    expect(observedEvents).toHaveLength(0)
+  })
+
+  it('handles concurrent connect(), connect() during reconnect, and close() during authenticating/sync/reconnecting cleanly (B2)', async () => {
+    const sentinel = buildSyntheticSentinel('concurrency')
+    const authGate = createReleaseGate()
+    const getStatesGate = createReleaseGate()
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:00.000+00:00')],
+      onAuth: ({ reply }) => {
+        authGate.set(reply)
+      },
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    // 1. Concurrent connect() calls share a single connection attempt.
+    const client1 = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+        reconnectBaseDelayMs: 30,
+        reconnectMaxDelayMs: 60,
+      },
+    })
+    activeClients.push(client1)
+
+    const c1a = client1.connect()
+    const c1b = client1.connect()
+    await authGate.waitUntilReady()
+    expect(server.getTotalConnectionCount()).toBe(1)
+    authGate.release()
+    await Promise.all([c1a, c1b])
+    expect(client1.getHealth().state).toBe('connected')
+
+    // 2. connect() invoked while an automatic reconnect is in flight joins that single attempt.
+    authGate.reset()
+    const reconnectingP = waitForConnectionState(client1, 'reconnecting')
+    server.dropAllConnections(1012, 'drop_for_race')
+    await reconnectingP
+    await authGate.waitUntilReady()
+    const countBeforeExplicitConnect = server.getTotalConnectionCount()
+    const joinedConnect = client1.connect()
+    expect(server.getTotalConnectionCount()).toBe(countBeforeExplicitConnect)
+    authGate.release()
+    await joinedConnect
+    expect(client1.getHealth().state).toBe('connected')
+    await client1.close()
+
+    // 3. close() during authenticating rejects connect() and ignores late auth_ok.
+    authGate.reset()
+    const client2 = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+    })
+    activeClients.push(client2)
+
+    const c2 = client2.connect()
+    await authGate.waitUntilReady()
+    const close2 = client2.close()
+    await expect(c2).rejects.toMatchObject({ code: 'CLIENT_CLOSED' })
+    authGate.release()
+    await close2
+    expect(client2.getHealth().state).toBe('closed')
+
+    // 4. close() during initial get_states sync does not mutate cache or fire listeners.
+    server.setOnAuth(undefined)
+    server.setOnGetStates(({ reply }) => {
+      getStatesGate.set(reply)
+    })
+    const client3 = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+    })
+    activeClients.push(client3)
+
+    const lateEvents: HaStateChangeNotification[] = []
+    client3.onStateChanged((ev) => {
+      lateEvents.push(ev)
+    })
+
+    const c3 = client3.connect()
+    await getStatesGate.waitUntilReady()
+    const close3 = client3.close()
+    getStatesGate.release()
+    await expect(c3).rejects.toMatchObject({ code: 'CLIENT_CLOSED' })
+    await close3
+    expect(client3.getHealth().state).toBe('closed')
+    expect(client3.getAllCachedStates()).toHaveLength(0)
+    expect(lateEvents).toHaveLength(0)
+
+    // 5. close() during scheduled reconnecting backoff cancels timer with zero subsequent connections.
+    server.setOnGetStates(undefined)
+    const client4 = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+        reconnectBaseDelayMs: 60,
+        reconnectMaxDelayMs: 120,
+      },
+    })
+    activeClients.push(client4)
+
+    await client4.connect()
+    const reconnecting4 = waitForConnectionState(client4, 'reconnecting')
+    server.dropAllConnections(1012, 'drop_before_close')
+    await reconnecting4
+
+    const connectionsBeforeClose4 = server.getTotalConnectionCount()
+    await client4.close()
+    await new Promise<void>((resolve) => setTimeout(resolve, 110))
+    expect(client4.getHealth().state).toBe('closed')
+    expect(server.getTotalConnectionCount()).toBe(connectionsBeforeClose4)
+  })
+
+  it('prevents stale buffered deletions from wiping newer snapshot entities and enforces bounded sync buffer cap (B4, M6)', async () => {
+    const sentinel = buildSyntheticSentinel('sync-buffer')
+    const getStatesGate = createReleaseGate()
+    let activeSubId: number | undefined
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [
+        makeHaState('cover.garage_main', 'open', '2026-08-06T12:00:10.000+00:00'),
+        makeHaState('cover.garage_side', 'closed', '2026-08-06T12:00:10.000+00:00'),
+      ],
+      onGetStates: ({ subscriptionId, reply }) => {
+        activeSubId = subscriptionId
+        getStatesGate.set(reply)
+      },
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    // 1. Stale deletion (12:00:05) must NOT delete newer cover.garage_main (12:00:10),
+    // while newer deletion (12:00:15) MUST delete older cover.garage_side (12:00:10).
+    // Also verify a spoofed pong carrying get_states's command id does NOT resolve get_states (M6).
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+      maxBufferedStateEvents: 3,
+    })
+    activeClients.push(client)
+
+    const connectP = client.connect()
+    await getStatesGate.waitUntilReady()
+    expect(activeSubId).toBeDefined()
+
+    // Spoofed pong for non-ping command id (get_states is command id 2) must be ignored.
+    server.sendRawFrameToAll({ id: 2, type: 'pong' })
+
+    // Coalesce multiple updates for cover.garage_main + stale deletion (12:00:05).
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:04.000+00:00'),
+      '2026-08-06T12:00:04.000+00:00',
+    )
+    server.pushStateChange('cover.garage_main', null, '2026-08-06T12:00:05.000+00:00')
+    // Newer deletion (12:00:15) for cover.garage_side must apply after snapshot.
+    server.pushStateChange('cover.garage_side', null, '2026-08-06T12:00:15.000+00:00')
+
+    // Restore server snapshot states before replying so get_states returns both at 12:00:10.
+    server.setStates([
+      makeHaState('cover.garage_main', 'open', '2026-08-06T12:00:10.000+00:00'),
+      makeHaState('cover.garage_side', 'closed', '2026-08-06T12:00:10.000+00:00'),
+    ])
+    await new Promise<void>((resolve) => setTimeout(resolve, 20))
+    getStatesGate.release()
+    await connectP
+
+    expect(client.getCachedState('cover.garage_main')?.state.state).toBe('open')
+    expect(client.getCachedState('cover.garage_side')).toBeUndefined()
+    await client.close()
+
+    // 2. Exceeding maxBufferedStateEvents with distinct entities aborts sync cleanly with PROTOCOL_ERROR.
+    getStatesGate.reset()
+    const cappedClient = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+      maxBufferedStateEvents: 2,
+    })
+    activeClients.push(cappedClient)
+
+    const cappedConnect = cappedClient.connect()
+    await getStatesGate.waitUntilReady()
+
+    server.pushStateChange(
+      'sensor.buf_1',
+      makeHaState('sensor.buf_1', '1', '2026-08-06T12:00:11.000+00:00'),
+      '2026-08-06T12:00:11.000+00:00',
+    )
+    server.pushStateChange(
+      'sensor.buf_2',
+      makeHaState('sensor.buf_2', '2', '2026-08-06T12:00:12.000+00:00'),
+      '2026-08-06T12:00:12.000+00:00',
+    )
+    server.pushStateChange(
+      'sensor.buf_3',
+      makeHaState('sensor.buf_3', '3', '2026-08-06T12:00:13.000+00:00'),
+      '2026-08-06T12:00:13.000+00:00',
+    )
+
+    await expect(cappedConnect).rejects.toMatchObject({ code: 'PROTOCOL_ERROR' })
+    expect(cappedClient.getAllCachedStates()).toHaveLength(0)
+  })
+
+  it('fails closed as ambiguous when one of multiple configured garage-door sensors is missing from cache (M4)', async () => {
+    const sentinel = buildSyntheticSentinel('missing-sensor')
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:00.000+00:00')],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+      now: () => new Date('2026-08-06T12:00:10.000Z'),
+    })
+    activeClients.push(client)
+
+    await client.connect()
+
+    const outcome = client.readGarageDoorState(GARAGE_RESOURCE, [
+      'cover.garage_main',
+      'binary_sensor.garage_main_reed_missing',
+    ])
+    expect(outcome.outcome).toBe('ambiguous')
+    if (outcome.outcome === 'ambiguous') {
+      expect(outcome.reason_code).toBe('conflicting_sensors')
+      expect(outcome.candidate_states).toEqual(['closed', 'unknown'])
     }
   })
 })

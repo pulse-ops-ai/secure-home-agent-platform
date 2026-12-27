@@ -122,9 +122,12 @@ function assertOnlyKeys(
 ): void {
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) {
+      const safeKey = sanitizeAttemptedLabel(key)
       throw new ReadOnlyProtocolViolationError(
         'UNEXPECTED_PROPERTIES',
-        `outbound command "${attemptedType}" contains disallowed property "${key.slice(0, 40)}"`,
+        safeKey !== undefined
+          ? `outbound command "${attemptedType}" contains disallowed property "${safeKey}"`
+          : `outbound command "${attemptedType}" contains a disallowed property`,
         attemptedType,
       )
     }
@@ -386,7 +389,7 @@ export type HaInboundFrame =
   | HaResultSuccessFrame
   | HaResultFailureFrame
   | HaStateChangedEventFrame
-  | { readonly type: 'ignored_event'; readonly id: number; readonly eventType: string }
+  | { readonly type: 'ignored_event'; readonly id: number }
 
 export class HaProtocolParseError extends Error {
   public constructor(detail: string) {
@@ -442,7 +445,6 @@ export function parseHaInboundFrame(rawJson: string): HaInboundFrame {
           return {
             type: 'ignored_event',
             id,
-            eventType: String((eventObj as Record<string, unknown>)['event_type']),
           }
         }
       }
@@ -488,12 +490,9 @@ function parseSchemaOrThrow<TSchema extends z.ZodType>(
 ): z.infer<TSchema> {
   const result = schema.safeParse(raw)
   if (!result.success) {
-    const firstIssue = result.error.issues[0]
-    const issueSummary =
-      firstIssue !== undefined
-        ? `${firstIssue.path.join('.') || label}: ${firstIssue.message}`
-        : label
-    throw new HaProtocolParseError(`${label} validation failed (${issueSummary})`)
+    // Emit only the fixed schema label — never echo arbitrary server-supplied
+    // property keys or raw payload values into error messages or logs.
+    throw new HaProtocolParseError(`${label} schema validation failed`)
   }
   return result.data
 }
@@ -542,6 +541,7 @@ const CompactEntityDisplayRecordSchema = z.object({
   pl: z.string().nullable().optional(),
   ec: z.number().int().nonnegative().nullable().optional(),
   ha: z.boolean().optional(),
+  hb: z.boolean().optional(),
   lb: z.array(z.string()).optional(),
 })
 
@@ -595,7 +595,7 @@ export function parseHaEntityRegistryDisplayResult(
           ...(item.en !== undefined && item.en !== null ? { name: item.en } : {}),
           ...(item.pl !== undefined && item.pl !== null ? { platform: item.pl } : {}),
           ...(categoryName !== undefined ? { entityCategory: categoryName } : {}),
-          hidden: item.ha === true,
+          hidden: item.hb === true,
           labels: Object.freeze([...(item.lb ?? [])]),
         })
       }

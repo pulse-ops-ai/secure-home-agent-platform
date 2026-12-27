@@ -121,6 +121,13 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
         60,
       ),
     ).toBe('stale')
+    // Invalid timestamps must fail closed as stale rather than returning fresh (M5).
+    expect(
+      computeStateFreshnessStatus('not-a-date', new Date('2026-08-06T12:00:05.000Z'), 60),
+    ).toBe('stale')
+    expect(computeStateFreshnessStatus('2026-08-06T12:00:00.000Z', new Date('invalid'), 60)).toBe(
+      'stale',
+    )
 
     const staleOutcome = normalizeGarageDoorState({
       resource: GARAGE_RESOURCE,
@@ -321,6 +328,21 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
     expect(closedVsUnavailable.outcome).toBe('ambiguous')
     if (closedVsUnavailable.outcome === 'ambiguous') {
       expect(closedVsUnavailable.candidate_states).toEqual(['closed', 'unavailable'])
+    }
+
+    // Never trust "closed" if a configured companion sensor has not reported any state (M4).
+    const closedWithMissingCompanion = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [makeReading({ entity_id: 'cover.garage_main', state: 'closed' })],
+      missingSensorCount: 1,
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      now: nowFresh,
+    })
+    expect(closedWithMissingCompanion.outcome).toBe('ambiguous')
+    if (closedWithMissingCompanion.outcome === 'ambiguous') {
+      expect(closedWithMissingCompanion.reason_code).toBe('conflicting_sensors')
+      expect(closedWithMissingCompanion.candidate_states).toEqual(['closed', 'unknown'])
     }
   })
 

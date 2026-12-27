@@ -12,6 +12,8 @@ const OPCODE_CLOSE = 0x8
 const OPCODE_PING = 0x9
 const OPCODE_PONG = 0xa
 
+const MAX_CLIENT_FRAME_BYTES = 1_048_576
+
 export interface SyntheticEntityDisplayItem {
   readonly ei: string
   readonly di?: string
@@ -20,6 +22,7 @@ export interface SyntheticEntityDisplayItem {
   readonly pl?: string
   readonly ec?: number
   readonly ha?: boolean
+  readonly hb?: boolean
   readonly lb?: readonly string[]
 }
 
@@ -67,6 +70,17 @@ export interface FakeHomeAssistantServerOptions {
   readonly deviceRegistry?: readonly SyntheticDeviceRegistryItem[]
   readonly areaRegistry?: readonly SyntheticAreaRegistryItem[]
   readonly dropPings?: boolean
+  readonly authInvalidMessage?: string
+  readonly onGetStates?: (context: {
+    readonly connectionId: number
+    readonly subscriptionId: number | undefined
+    readonly reply: () => void
+  }) => void
+  readonly onAuth?: (context: {
+    readonly connectionId: number
+    readonly matched: boolean
+    readonly reply: () => void
+  }) => void
   readonly commandErrors?: Readonly<
     Record<string, { readonly code: string; readonly message: string }>
   >
@@ -146,6 +160,9 @@ export class FakeHomeAssistantServer {
   #deviceRegistry: readonly SyntheticDeviceRegistryItem[]
   #areaRegistry: readonly SyntheticAreaRegistryItem[]
   #dropPings: boolean
+  #authInvalidMessage: string
+  #onGetStates: FakeHomeAssistantServerOptions['onGetStates']
+  #onAuth: FakeHomeAssistantServerOptions['onAuth']
 
   #server: Server | undefined
   #url: string | undefined
@@ -162,6 +179,9 @@ export class FakeHomeAssistantServer {
     this.#deviceRegistry = [...(options.deviceRegistry ?? [])]
     this.#areaRegistry = [...(options.areaRegistry ?? [])]
     this.#dropPings = options.dropPings === true
+    this.#authInvalidMessage = options.authInvalidMessage ?? 'Invalid access token or password'
+    this.#onGetStates = options.onGetStates
+    this.#onAuth = options.onAuth
     this.#commandErrors = new Map(Object.entries(options.commandErrors ?? {}))
 
     for (const state of options.initialStates ?? []) {
@@ -245,6 +265,29 @@ export class FakeHomeAssistantServer {
 
   public setDropPings(drop: boolean): void {
     this.#dropPings = drop
+  }
+
+  public setAuthInvalidMessage(message: string): void {
+    this.#authInvalidMessage = message
+  }
+
+  public setOnGetStates(handler: FakeHomeAssistantServerOptions['onGetStates']): void {
+    this.#onGetStates = handler
+  }
+
+  public setOnAuth(handler: FakeHomeAssistantServerOptions['onAuth']): void {
+    this.#onAuth = handler
+  }
+
+  public sendRawFrameToAll(payload: unknown): void {
+    const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload)
+    const textBytes = Buffer.from(serialized, 'utf8')
+    const frame = encodeServerFrame(OPCODE_TEXT, textBytes)
+    for (const conn of this.#connections) {
+      if (!conn.closed && !conn.socket.destroyed) {
+        conn.socket.write(frame)
+      }
+    }
   }
 
   public setCommandError(
@@ -414,8 +457,22 @@ export class FakeHomeAssistantServer {
         offset = 4
       } else if (len7 === 127) {
         if (conn.receiveBuffer.length < 10) return
-        payloadLength = Number(conn.receiveBuffer.readBigUInt64BE(2))
+        const bigLen = conn.receiveBuffer.readBigUInt64BE(2)
+        if (bigLen > BigInt(MAX_CLIENT_FRAME_BYTES)) {
+          this.#destroyConnection(conn)
+          return
+        }
+        payloadLength = Number(bigLen)
         offset = 10
+      }
+
+      if (
+        !Number.isSafeInteger(payloadLength) ||
+        payloadLength < 0 ||
+        payloadLength > MAX_CLIENT_FRAME_BYTES
+      ) {
+        this.#destroyConnection(conn)
+        return
       }
 
       const maskLength = masked ? 4 : 0
@@ -524,18 +581,31 @@ export class FakeHomeAssistantServer {
         }),
       )
 
-      if (matched) {
-        conn.authenticated = true
-        this.#sendJson(conn, {
-          type: 'auth_ok',
-          ha_version: this.#haVersion,
+      const sendAuthReply = (): void => {
+        if (conn.closed) return
+        if (matched) {
+          conn.authenticated = true
+          this.#sendJson(conn, {
+            type: 'auth_ok',
+            ha_version: this.#haVersion,
+          })
+        } else {
+          this.#sendJson(conn, {
+            type: 'auth_invalid',
+            message: this.#authInvalidMessage,
+          })
+          this.#destroyConnection(conn)
+        }
+      }
+
+      if (this.#onAuth !== undefined) {
+        this.#onAuth({
+          connectionId: conn.id,
+          matched,
+          reply: sendAuthReply,
         })
       } else {
-        this.#sendJson(conn, {
-          type: 'auth_invalid',
-          message: 'Invalid access token or password',
-        })
-        this.#destroyConnection(conn)
+        sendAuthReply()
       }
       return
     }
@@ -572,14 +642,27 @@ export class FakeHomeAssistantServer {
           this.#sendJson(conn, { id: msgId, type: 'pong' })
         }
         break
-      case 'get_states':
-        this.#sendJson(conn, {
-          id: msgId,
-          type: 'result',
-          success: true,
-          result: Array.from(this.#states.values()),
-        })
+      case 'get_states': {
+        const replyGetStates = (): void => {
+          if (conn.closed) return
+          this.#sendJson(conn, {
+            id: msgId,
+            type: 'result',
+            success: true,
+            result: Array.from(this.#states.values()),
+          })
+        }
+        if (this.#onGetStates !== undefined) {
+          this.#onGetStates({
+            connectionId: conn.id,
+            subscriptionId: conn.stateChangedSubscriptionId,
+            reply: replyGetStates,
+          })
+        } else {
+          replyGetStates()
+        }
         break
+      }
       case 'subscribe_events':
         if (eventType !== 'state_changed') {
           this.#sendJson(conn, {
