@@ -367,12 +367,16 @@ const KNOWN_SECRET_PREFIX_RE = new RegExp(
 )
 
 function splitKeyToSnakeCase(key: string): string {
-  return key
+  const raw = key
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1_$2')
     .replace(/[^A-Za-z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '')
     .toLowerCase()
+  let start = 0
+  let end = raw.length
+  while (start < end && raw.charCodeAt(start) === 95) start += 1
+  while (end > start && raw.charCodeAt(end - 1) === 95) end -= 1
+  return raw.slice(start, end)
 }
 
 function isCredentialFieldName(key: string): boolean {

@@ -335,6 +335,23 @@ describe('household topology schema and validation (issue #30)', () => {
       const elapsedMs = performance.now() - startMs
       expect(elapsedMs).toBeLessThan(250)
       expect(redosErr.issues.length).toBeGreaterThan(0)
+
+      // Linear-time O(n) key-splitting guard (R1): 50k uppercase & underscore keys fail fast
+      const uppercaseKey = 'A'.repeat(50_000)
+      const underscoreKey = `x${'_'.repeat(50_000)}y`
+      const keyStartMs = performance.now()
+      const keyErr = captureValidationError(() =>
+        parseHouseholdTopology({
+          ...cloneSingleGarageInput(),
+          ...Object.fromEntries([
+            [uppercaseKey, 'v1'],
+            [underscoreKey, 'v2'],
+          ]),
+        }),
+      )
+      const keyElapsedMs = performance.now() - keyStartMs
+      expect(keyElapsedMs).toBeLessThan(250)
+      expect(keyErr.issues.length).toBeGreaterThan(0)
     })
 
     it.each([
