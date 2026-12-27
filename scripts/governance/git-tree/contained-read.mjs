@@ -32,6 +32,14 @@ export function realRoot(root) {
   }
 }
 
+/** Per-snapshot containment cache: avoids re-stating the same verified ancestor
+ * directories thousands of times within one synchronous filesystem walk. Never
+ * retained across separate snapshot observations.
+ */
+export function createContainmentCache(root) {
+  return { base: realRoot(root), verifiedDirs: new Set() }
+}
+
 const inside = (root, candidate) => {
   if (candidate === root) return true
   const rel = relative(root, candidate)
@@ -47,8 +55,8 @@ const inside = (root, candidate) => {
  * inside the root is still refused — the rule is "no symlinks on the path",
  * not "the target happens to land somewhere acceptable".
  */
-export function containedPath(root, requested) {
-  const base = realRoot(root)
+export function containedPath(root, requested, cache) {
+  const base = cache ? cache.base : realRoot(root)
   const absolute = isAbsolute(requested) ? resolve(requested) : resolve(base, requested)
 
   if (!inside(base, absolute)) {
@@ -63,6 +71,8 @@ export function containedPath(root, requested) {
       throw new ContainmentError(`path contains a non-canonical segment: ${requested}`)
     }
     walked = resolve(walked, segment)
+    const isLast = index === segments.length - 1
+    if (!isLast && cache?.verifiedDirs.has(walked)) continue
     let stats
     try {
       stats = lstatSync(walked)
@@ -73,14 +83,17 @@ export function containedPath(root, requested) {
     }
     if (stats.isSymbolicLink()) {
       throw new ContainmentError(
-        index === segments.length - 1
+        isLast
           ? `path is a symlink: ${requested}`
           : `path traverses a symlinked directory: ${requested}`,
       )
     }
-    // Belt and braces: even without a symlink, the resolved prefix must stay in.
-    if (!inside(base, realpathSync(walked))) {
-      throw new ContainmentError(`path resolves outside the repository: ${requested}`)
+    if (!isLast || stats.isDirectory() || !cache) {
+      // Belt and braces: even without a symlink, the resolved prefix must stay in.
+      if (!inside(base, realpathSync(walked))) {
+        throw new ContainmentError(`path resolves outside the repository: ${requested}`)
+      }
+      if (stats.isDirectory()) cache?.verifiedDirs.add(walked)
     }
   }
 
@@ -88,8 +101,8 @@ export function containedPath(root, requested) {
 }
 
 /** Exact bytes of a contained regular file, or `undefined` when absent. */
-export function readContainedBytes(root, requested) {
-  const { absolute, missing } = containedPath(root, requested)
+export function readContainedBytes(root, requested, cache) {
+  const { absolute, missing } = containedPath(root, requested, cache)
   if (missing) return undefined
   const stats = lstatSync(absolute)
   if (!stats.isFile()) return undefined
@@ -109,8 +122,8 @@ export function readContainedBytes(root, requested) {
  * containment violation throws, because an escape is never an absence.
  */
 export function checkoutTree(root, rootPath) {
-  const base = realRoot(root)
-  const { absolute, missing } = containedPath(root, rootPath)
+  const cache = createContainmentCache(root)
+  const { absolute, missing } = containedPath(root, rootPath, cache)
   if (missing) return undefined
 
   const entries = new Map()
@@ -121,7 +134,7 @@ export function checkoutTree(root, rootPath) {
       const relativePath = prefix === '' ? entry.name : `${prefix}/${entry.name}`
       // Re-checked per entry, so a symlink introduced anywhere under the root is
       // refused rather than followed.
-      containedPath(root, `${rootPath}/${relativePath}`)
+      containedPath(root, `${rootPath}/${relativePath}`, cache)
       const child = resolve(directory, entry.name)
       if (entry.isDirectory()) {
         walk(child, relativePath)
@@ -144,7 +157,6 @@ export function checkoutTree(root, rootPath) {
 
   const stats = lstatSync(absolute)
   if (!stats.isDirectory()) return undefined
-  void base
   walk(absolute, '')
   return entries
 }

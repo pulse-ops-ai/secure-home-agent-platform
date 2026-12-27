@@ -278,8 +278,62 @@ export function auditDecisionEvidence(snapshot, context) {
     problems.push({ id: '$.selection', reason: error.message })
     selections = new Map()
   }
-  for (const [path, entry] of [...snapshot.entries].sort(([a], [b]) => cmp(a, b))) {
-    if (!/^docs\/decisions\/ADR-\d{4}-.+\.md$/u.test(path)) continue
+  const adrPaths = [...snapshot.entries.keys()]
+    .filter((path) => /^docs\/decisions\/ADR-\d{4}-.+\.md$/u.test(path))
+    .sort(cmp)
+  if (typeof context.prefetchCommits === 'function' && selections.size > 0) {
+    try {
+      const revs = [...selections.values()].map((item) => item.revision)
+      context.prefetchCommits(revs)
+      if (typeof context.readSnapshot?.markCommitResolved === 'function') {
+        for (const rev of revs) {
+          try {
+            const commit = context.readCommit(rev)
+            context.readSnapshot.markCommitResolved(rev)
+            for (const parent of commit.parents) context.readSnapshot.markCommitResolved(parent)
+          } catch {
+            // Handled per decision below.
+          }
+        }
+      }
+    } catch {
+      // Fall back to per-decision readCommit error reporting below.
+    }
+  }
+  if (typeof context.readSnapshot?.prefetchOids === 'function' && selections.size > 0) {
+    const oids = []
+    for (const path of adrPaths) {
+      const id = /ADR-\d{4}/u.exec(path)[0]
+      const sel = selections.get(id)
+      if (!sel) continue
+      const sourceEntry = snapshot.entries.get(path)
+      if (sourceEntry?.oid) oids.push(sourceEntry.oid)
+      try {
+        const commit = context.readCommit(sel.revision)
+        const transition = context.readSnapshot(sel.revision)
+        for (const p of [path, DECISION_INDEX]) {
+          const entry = transition.entries.get(p)
+          if (entry?.oid) oids.push(entry.oid)
+        }
+        if (commit.parents.length === 1) {
+          const predecessor = context.readSnapshot(commit.parents[0])
+          const entry = predecessor.entries.get(path)
+          if (entry?.oid) oids.push(entry.oid)
+        }
+      } catch {
+        // Individual decision loop below handles and reports exact errors.
+      }
+    }
+    const indexEntry = snapshot.entries.get(DECISION_INDEX)
+    if (indexEntry?.oid) oids.push(indexEntry.oid)
+    try {
+      context.readSnapshot.prefetchOids(oids)
+    } catch {
+      // Individual decision reads below surface exact errors.
+    }
+  }
+  for (const path of adrPaths) {
+    const entry = snapshot.entries.get(path)
     const id = /ADR-\d{4}/u.exec(path)[0]
     try {
       const status = decisionStatus(entry.bytes)
@@ -303,6 +357,8 @@ export function auditDecisionEvidence(snapshot, context) {
   }
 }
 
+const auditCache = new WeakMap()
+
 /** Re-observe independently: rehashing a submitted row cannot change selection,
  * source coverage, metadata, date/actor agreement, or decided-byte identity. */
 export function validateDecisionEvidence(seed, manifest, context, problems) {
@@ -321,7 +377,20 @@ export function validateDecisionEvidence(seed, manifest, context, problems) {
       if (contentDigest(regular(source, path)) !== contentDigest(regular(selectionSnapshot, path)))
         throw new Error('ADV-G110: common source must retain the consumed bridge evidence')
     }
-    const audit = auditDecisionEvidence(source, { ...context, selectionSnapshot })
+    let audit
+    const cacheKey = `${source.commit}\0${selectionSnapshot.commit}`
+    const readerCache =
+      typeof context.readSnapshot === 'function' ? auditCache.get(context.readSnapshot) : undefined
+    if (readerCache?.has(cacheKey)) {
+      audit = readerCache.get(cacheKey)
+    } else {
+      audit = auditDecisionEvidence(source, { ...context, selectionSnapshot })
+      if (typeof context.readSnapshot === 'function') {
+        const map = readerCache ?? new Map()
+        map.set(cacheKey, audit)
+        auditCache.set(context.readSnapshot, map)
+      }
+    }
     for (const problem of audit.problems) refuse(problem.id + ': ' + problem.reason)
     const expected = audit.observations
     if (!same(manifest.decisionEvidence, expected))

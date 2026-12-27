@@ -34,14 +34,15 @@ const EXPECTED_MISS =
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
-function run(repoRoot, args, { buffer = false } = {}) {
+function run(repoRoot, args, { buffer = false, input } = {}) {
   try {
     const stdout = execFileSync('git', args, {
       cwd: repoRoot,
       env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' },
       encoding: buffer ? undefined : 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      input,
+      maxBuffer: 128 * 1024 * 1024,
+      stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     })
     return { status: PRESENT, stdout }
   } catch (error) {
@@ -56,6 +57,106 @@ function run(repoRoot, args, { buffer = false } = {}) {
   }
 }
 
+/** Shared immutable object/tree cache for one repository evaluation. */
+export function createGitTreeCache() {
+  return {
+    resolved: new Map(),
+    commitExists: new Map(),
+    blobShas: new Map(),
+    trees: new Map(),
+    fullTrees: new Map(),
+    pathExists: new Map(),
+    reachableByHead: new Map(),
+  }
+}
+
+function loadFullTree(repoRoot, oid, fullTrees) {
+  if (fullTrees.has(oid)) return fullTrees.get(oid)
+  const listed = run(repoRoot, ['ls-tree', '-r', '-z', '--full-tree', oid])
+  if (listed.status !== PRESENT) {
+    const answer = { status: listed.status }
+    fullTrees.set(oid, answer)
+    return answer
+  }
+  const files = new Map()
+  const dirs = new Set()
+  for (const record of listed.stdout.split('\0')) {
+    if (record === '') continue
+    const tab = record.indexOf('\t')
+    const [mode, type, objectId] = record.slice(0, tab).split(' ')
+    const path = record.slice(tab + 1)
+    files.set(path, { mode, type, objectId })
+    let slash = path.indexOf('/')
+    while (slash !== -1) {
+      dirs.add(path.slice(0, slash))
+      slash = path.indexOf('/', slash + 1)
+    }
+  }
+  const answer = { status: PRESENT, files, dirs }
+  fullTrees.set(oid, answer)
+  return answer
+}
+
+function loadReachableSet(repoRoot, head, reachableByHead) {
+  if (reachableByHead.has(head)) return reachableByHead.get(head)
+  const listed = run(repoRoot, ['rev-list', head])
+  if (listed.status !== PRESENT) {
+    reachableByHead.set(head, null)
+    return null
+  }
+  const set = new Set()
+  for (const line of listed.stdout.split('\n')) {
+    if (line.length === 40) set.add(line)
+  }
+  reachableByHead.set(head, set)
+  return set
+}
+
+function isSimpleRepoPath(repoPath) {
+  if (
+    typeof repoPath !== 'string' ||
+    repoPath === '' ||
+    repoPath.startsWith('/') ||
+    repoPath.endsWith('/')
+  )
+    return false
+  for (const segment of repoPath.split('/')) {
+    if (segment === '' || segment === '.' || segment === '..') return false
+  }
+  return true
+}
+
+function hashBlobsBatch(repoRoot, oids, blobShas) {
+  const missing = [...new Set(oids)].filter((oid) => !blobShas.has(oid))
+  if (missing.length === 0) return true
+  const batch = run(repoRoot, ['cat-file', '--batch'], {
+    buffer: true,
+    input: missing.join('\n') + '\n',
+  })
+  if (batch.status !== PRESENT) return false
+  const buf = batch.stdout
+  let offset = 0
+  for (const oid of missing) {
+    const end = buf.indexOf(10, offset)
+    if (end < 0) return false
+    const [actual, type, sizeText] = buf.subarray(offset, end).toString('utf8').split(' ')
+    const size = Number(sizeText)
+    if (
+      actual !== oid ||
+      type !== 'blob' ||
+      !Number.isSafeInteger(size) ||
+      size < 0 ||
+      end + size + 1 >= buf.length ||
+      buf[end + size + 1] !== 10
+    ) {
+      return false
+    }
+    blobShas.set(oid, sha256(buf.subarray(end + 1, end + size + 1)))
+    offset = end + size + 2
+  }
+  return offset === buf.length
+}
+
 /**
  * Observations over one repository.
  *
@@ -64,15 +165,38 @@ function run(repoRoot, args, { buffer = false } = {}) {
  * never a branch NAME the model reasons about — the model asks "is this
  * reachable", and the adapter answers.
  */
-export function createGitTreeObserver(repoRoot, { head = 'HEAD' } = {}) {
+export function createGitTreeObserver(repoRoot, { head = 'HEAD', sharedCache } = {}) {
+  const cache = sharedCache ?? createGitTreeCache()
+
   /** Does this revision resolve at all? Asked before concluding any absence. */
-  const revisionResolves = (oid) => run(repoRoot, ['rev-parse', '--verify', `${oid}^{commit}`])
+  const revisionResolves = (oid) => {
+    if (cache.resolved.has(oid)) return cache.resolved.get(oid)
+    if (typeof oid === 'string' && /^[0-9a-f]{40}$/.test(oid)) {
+      const reachable = loadReachableSet(repoRoot, head, cache.reachableByHead)
+      if (reachable?.has(oid)) {
+        const answer = { status: PRESENT, stdout: oid + '\n' }
+        cache.resolved.set(oid, answer)
+        return answer
+      }
+    }
+    const answer = run(repoRoot, ['rev-parse', '--verify', `${oid}^{commit}`])
+    cache.resolved.set(oid, answer)
+    return answer
+  }
 
   const observer = {
     /** Does this object exist in the local object store at all? */
     commitExists(oid) {
       if (typeof oid !== 'string' || !/^[0-9a-f]{40}$/.test(oid)) return ABSENT
-      return run(repoRoot, ['cat-file', '-e', `${oid}^{commit}`]).status
+      if (cache.commitExists.has(oid)) return cache.commitExists.get(oid)
+      const reachable = loadReachableSet(repoRoot, head, cache.reachableByHead)
+      if (reachable?.has(oid)) {
+        cache.commitExists.set(oid, PRESENT)
+        return PRESENT
+      }
+      const status = run(repoRoot, ['cat-file', '-e', `${oid}^{commit}`]).status
+      cache.commitExists.set(oid, status)
+      return status
     },
 
     /**
@@ -87,6 +211,8 @@ export function createGitTreeObserver(repoRoot, { head = 'HEAD' } = {}) {
     isReachable(oid) {
       const exists = observer.commitExists(oid)
       if (exists !== PRESENT) return exists
+      const reachable = loadReachableSet(repoRoot, head, cache.reachableByHead)
+      if (reachable?.has(oid)) return PRESENT
       const result = run(repoRoot, ['merge-base', '--is-ancestor', oid, head])
       // `--is-ancestor` reports "no" with exit 1 and no stderr, which is an
       // ANSWER; only a real failure carries Git's own error text.
@@ -98,21 +224,30 @@ export function createGitTreeObserver(repoRoot, { head = 'HEAD' } = {}) {
 
     /** Does a path exist at a revision, as a directory or a file? */
     pathExistsAt(oid, repoPath) {
+      const key = `${oid}\0${repoPath}`
+      if (cache.pathExists.has(key)) return cache.pathExists.get(key)
       const resolves = revisionResolves(oid)
       // Absence of a PATH may only be concluded from a revision that resolves.
       if (resolves.status !== PRESENT) {
-        return resolves.status === ABSENT ? OBSERVATION_ERROR : resolves.status
+        const answer = resolves.status === ABSENT ? OBSERVATION_ERROR : resolves.status
+        cache.pathExists.set(key, answer)
+        return answer
       }
-      // `ls-tree` answers for directories; a BLOB path makes it fail with "not
-      // a tree object", which is neither presence nor absence. Both probes are
-      // therefore inconclusive on their own, and only a failure of BOTH — with
-      // the revision already known to resolve — is an unanswered question.
-      const listed = run(repoRoot, ['ls-tree', '-z', `${oid}:${repoPath}`])
-      if (listed.status === PRESENT) return PRESENT
-      const blob = run(repoRoot, ['cat-file', '-e', `${oid}:${repoPath}`])
-      if (blob.status === PRESENT) return PRESENT
-      if (blob.status === ABSENT || listed.status === ABSENT) return ABSENT
-      return OBSERVATION_ERROR
+      if (isSimpleRepoPath(repoPath)) {
+        const full = loadFullTree(repoRoot, resolves.stdout.trim(), cache.fullTrees)
+        if (full.status === PRESENT) {
+          const answer = full.files.has(repoPath) || full.dirs.has(repoPath) ? PRESENT : ABSENT
+          cache.pathExists.set(key, answer)
+          return answer
+        }
+      }
+      const typed = run(repoRoot, ['cat-file', '-t', `${oid}:${repoPath}`])
+      let answer
+      if (typed.status === PRESENT) answer = PRESENT
+      else if (typed.status === ABSENT) answer = ABSENT
+      else answer = OBSERVATION_ERROR
+      cache.pathExists.set(key, answer)
+      return answer
     },
 
     /**
@@ -124,29 +259,71 @@ export function createGitTreeObserver(repoRoot, { head = 'HEAD' } = {}) {
      * refuse rather than treat it as an empty tree.
      */
     treeAt(oid, rootPath) {
+      const key = `${oid}\0${rootPath}`
+      if (cache.trees.has(key)) return cache.trees.get(key)
       const resolves = revisionResolves(oid)
       if (resolves.status !== PRESENT) {
-        return { status: resolves.status === ABSENT ? OBSERVATION_ERROR : resolves.status }
+        const answer = { status: resolves.status === ABSENT ? OBSERVATION_ERROR : resolves.status }
+        cache.trees.set(key, answer)
+        return answer
       }
-      const listed = run(repoRoot, ['ls-tree', '-r', '-z', '--full-tree', `${oid}:${rootPath}`])
-      if (listed.status !== PRESENT) return { status: listed.status }
+
+      const records = []
+      const blobOids = []
+      let usedFullTree = false
+      if (isSimpleRepoPath(rootPath)) {
+        const full = loadFullTree(repoRoot, resolves.stdout.trim(), cache.fullTrees)
+        if (full.status === PRESENT && !full.files.has(rootPath)) {
+          usedFullTree = true
+          if (!full.dirs.has(rootPath)) {
+            const answer = { status: ABSENT }
+            cache.trees.set(key, answer)
+            return answer
+          }
+          const prefix = rootPath + '/'
+          for (const [path, meta] of full.files) {
+            if (!path.startsWith(prefix)) continue
+            const relative = path.slice(prefix.length)
+            records.push({ relative, mode: meta.mode, type: meta.type, objectId: meta.objectId })
+            if (meta.type === 'blob') blobOids.push(meta.objectId)
+          }
+        }
+      }
+      if (!usedFullTree) {
+        const listed = run(repoRoot, ['ls-tree', '-r', '-z', '--full-tree', `${oid}:${rootPath}`])
+        if (listed.status !== PRESENT) {
+          const answer = { status: listed.status }
+          cache.trees.set(key, answer)
+          return answer
+        }
+        for (const record of listed.stdout.split('\0')) {
+          if (record === '') continue
+          const [meta, relative] = record.split('\t')
+          const [mode, type, objectId] = meta.split(/\s+/)
+          records.push({ relative, mode, type, objectId })
+          if (type === 'blob') blobOids.push(objectId)
+        }
+      }
+
+      if (!hashBlobsBatch(repoRoot, blobOids, cache.blobShas)) {
+        const answer = { status: OBSERVATION_ERROR }
+        cache.trees.set(key, answer)
+        return answer
+      }
 
       const entries = new Map()
-      for (const record of listed.stdout.split('\0')) {
-        if (record === '') continue
-        const [meta, relative] = record.split('\t')
-        const [mode, type, objectId] = meta.split(/\s+/)
+      for (const { relative, mode, type, objectId } of records) {
         if (type !== 'blob') {
           // A gitlink or anything else is reported WITH its real mode so the
           // model can refuse it; it is never silently dropped.
           entries.set(relative, { mode, sha256: undefined })
           continue
         }
-        const blob = run(repoRoot, ['cat-file', 'blob', objectId], { buffer: true })
-        if (blob.status !== PRESENT) return { status: OBSERVATION_ERROR }
-        entries.set(relative, { mode, sha256: sha256(blob.stdout) })
+        entries.set(relative, { mode, sha256: cache.blobShas.get(objectId) })
       }
-      return { status: PRESENT, entries }
+      const answer = { status: PRESENT, entries }
+      cache.trees.set(key, answer)
+      return answer
     },
 
     /** The same observations against the working revision. */

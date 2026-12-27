@@ -25,7 +25,7 @@ import {
   PRESENT,
   createHistoryReader,
 } from './governance/history/index.mjs'
-import { createGitTreeObserver } from './governance/git-tree/index.mjs'
+import { createGitTreeCache, createGitTreeObserver } from './governance/git-tree/index.mjs'
 import {
   cacheTreeObservations,
   createGenesisReader,
@@ -78,7 +78,7 @@ function parseArguments(argv) {
  * only the genesis rule may act on. An OBSERVATION_ERROR is never folded into
  * absence: the caller receives `undefined` presence and refuses.
  */
-function readRevision(reader, root, revision, statePath) {
+function readRevision(reader, root, revision, statePath, shared) {
   const resolved = reader.resolveCommit(revision)
   if (resolved.status !== PRESENT) {
     return { resolved: false, reason: resolved.reason ?? 'revision does not resolve to a commit' }
@@ -122,7 +122,9 @@ function readRevision(reader, root, revision, statePath) {
   // repository state. `observe` is the exception on purpose: Git objects are
   // global, so reachability and object presence are the same question at any
   // revision.
-  const observer = cacheTreeObservations(createGitTreeObserver(root, { head: resolved.oid }))
+  const observer = cacheTreeObservations(
+    createGitTreeObserver(root, { head: resolved.oid, sharedCache: shared.treeCache }),
+  )
   const source = reader.readBytesAt(resolved.oid, sourceManifestPath(statePath))
   if (source.status !== PRESENT && source.status !== ABSENT) {
     return {
@@ -140,8 +142,8 @@ function readRevision(reader, root, revision, statePath) {
       stateBytes: read.bytes,
       evaluatedRevision: resolved.oid,
       sourceManifestBytes: source.status === PRESENT ? source.bytes : undefined,
-      readSnapshot: createGenesisReader(root),
-      ...createCommitReader(root),
+      readSnapshot: shared.readSnapshot,
+      ...shared.commitReader,
       readBytes: (repoPath) => {
         const bytes = reader.readBytesAt(resolved.oid, repoPath)
         if (bytes.status === PRESENT) return bytes.bytes
@@ -189,8 +191,14 @@ export function checkGovernanceHistory({
     }
   }
 
-  const baseRevision = readRevision(reader, resolvedRoot, base, statePath)
-  const targetRevision = readRevision(reader, resolvedRoot, target, statePath)
+  const treeCache = createGitTreeCache()
+  const shared = {
+    readSnapshot: createGenesisReader(resolvedRoot, treeCache),
+    commitReader: createCommitReader(resolvedRoot),
+    treeCache,
+  }
+  const baseRevision = readRevision(reader, resolvedRoot, base, statePath, shared)
+  const targetRevision = readRevision(reader, resolvedRoot, target, statePath, shared)
 
   for (const [label, revision] of [
     ['base', baseRevision],
@@ -237,7 +245,7 @@ export function checkGovernanceHistory({
     baseCommit: baseRevision.commit,
     targetCommit: targetRevision.commit,
     ancestry,
-    observeCommit: createCommitReader(root).readCommit,
+    observeCommit: shared.commitReader.readCommit,
   })
 
   return {

@@ -72,6 +72,24 @@ function run(repoRoot, args, { buffer = false } = {}) {
  */
 export function createHistoryReader(repoRoot) {
   const trees = createGitTreeObserver(repoRoot)
+  const resolvedCommits = new Map()
+  const objectTypes = new Map()
+  const bytesCache = new Map()
+  let knownCommits
+
+  const loadKnownCommits = () => {
+    if (knownCommits !== undefined) return knownCommits
+    const listed = run(repoRoot, ['rev-list', 'HEAD'])
+    if (listed.status !== PRESENT) {
+      knownCommits = null
+      return null
+    }
+    knownCommits = new Set()
+    for (const line of listed.stdout.split('\n')) {
+      if (COMMIT_OID.test(line)) knownCommits.add(line)
+    }
+    return knownCommits
+  }
 
   const reader = {
     /**
@@ -85,18 +103,44 @@ export function createHistoryReader(repoRoot) {
       if (typeof revision !== 'string' || revision === '') {
         return { status: ABSENT, reason: 'no revision supplied' }
       }
+      if (resolvedCommits.has(revision)) return resolvedCommits.get(revision)
+      if (COMMIT_OID.test(revision)) {
+        const known = loadKnownCommits()
+        if (known?.has(revision)) {
+          const resolved = { status: PRESENT, oid: revision }
+          resolvedCommits.set(revision, resolved)
+          return resolved
+        }
+      }
       const result = run(repoRoot, [
         'rev-parse',
         '--verify',
         '--end-of-options',
         `${revision}^{commit}`,
       ])
-      if (result.status !== PRESENT) return result
+      if (result.status !== PRESENT) {
+        resolvedCommits.set(revision, result)
+        return result
+      }
       const oid = result.stdout.trim()
       if (!COMMIT_OID.test(oid)) {
-        return { status: OBSERVATION_ERROR, reason: 'git returned an unrecognized object id' }
+        const invalid = {
+          status: OBSERVATION_ERROR,
+          reason: 'git returned an unrecognized object id',
+        }
+        resolvedCommits.set(revision, invalid)
+        return invalid
       }
-      return { status: PRESENT, oid }
+      const resolved = { status: PRESENT, oid }
+      resolvedCommits.set(revision, resolved)
+      resolvedCommits.set(oid, resolved)
+      return resolved
+    },
+
+    markCommitResolved(oid) {
+      if (typeof oid === 'string' && COMMIT_OID.test(oid) && !resolvedCommits.has(oid)) {
+        resolvedCommits.set(oid, { status: PRESENT, oid })
+      }
     },
 
     /** What object type does this name resolve to? Reported, never judged. */
@@ -104,9 +148,15 @@ export function createHistoryReader(repoRoot) {
       if (typeof revision !== 'string' || revision === '') {
         return { status: ABSENT, reason: 'no revision supplied' }
       }
+      if (objectTypes.has(revision)) return objectTypes.get(revision)
       const result = run(repoRoot, ['cat-file', '-t', '--end-of-options', revision])
-      if (result.status !== PRESENT) return result
-      return { status: PRESENT, type: result.stdout.trim() }
+      if (result.status !== PRESENT) {
+        objectTypes.set(revision, result)
+        return result
+      }
+      const typed = { status: PRESENT, type: result.stdout.trim() }
+      objectTypes.set(revision, typed)
+      return typed
     },
 
     /** The exact bytes of a path at a revision. */
@@ -116,11 +166,17 @@ export function createHistoryReader(repoRoot) {
       if (resolved.status !== PRESENT) {
         return { status: resolved.status === ABSENT ? OBSERVATION_ERROR : resolved.status }
       }
+      const key = `${resolved.oid}\0${repoPath}`
+      if (bytesCache.has(key)) return bytesCache.get(key)
       const blob = run(repoRoot, ['cat-file', 'blob', `${resolved.oid}:${repoPath}`], {
         buffer: true,
       })
-      if (blob.status !== PRESENT) return { status: blob.status, reason: blob.reason }
-      return { status: PRESENT, bytes: new Uint8Array(blob.stdout) }
+      const answer =
+        blob.status !== PRESENT
+          ? { status: blob.status, reason: blob.reason }
+          : { status: PRESENT, bytes: new Uint8Array(blob.stdout) }
+      bytesCache.set(key, answer)
+      return answer
     },
 
     /** Does a path exist at a revision? Delegated to the tree observer. */

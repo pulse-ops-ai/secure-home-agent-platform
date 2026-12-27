@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
 import {
+  cacheTreeObservations,
   createGenesisReader,
   createCommitReader,
   readCheckoutSnapshot,
@@ -412,13 +413,19 @@ export function extractCandidate({
       'ADV-G110: this authorized extraction requires exact post-bridge source S; archive-stage M remains separate',
     )
   if (DURABLE_PREPARATION !== ARCHIVE_STAGE) throw new Error('archive-stage identity disagreement')
-  const acceptanceAudit = auditHistoricalAcceptances({ root, sourceRevision })
+  const readSnapshot = createGenesisReader(root)
+  const commitReader = createCommitReader(root)
+  const acceptanceAudit = auditHistoricalAcceptances({
+    root,
+    sourceRevision,
+    readSnapshot,
+    commitReader,
+  })
   if (!acceptanceAudit.ok)
     throw new Error(
       'historical acceptance audit blocks candidate generation: ' +
         canonicalSerialize(acceptanceAudit.problems),
     )
-  const readSnapshot = createGenesisReader(root)
   const reader = createHistoryReader(root)
   const snapshot = readSnapshot(sourceRevision)
   const sourceFor = (path, extractionRule, revision = sourceRevision) => {
@@ -649,7 +656,11 @@ export function extractCandidate({
   validateGenesisSources(
     state,
     manifest,
-    { readSnapshot, ...createCommitReader(root), observe: createGitTreeObserver(root) },
+    {
+      readSnapshot,
+      ...commitReader,
+      observe: cacheTreeObservations(createGitTreeObserver(root)),
+    },
     problems,
   )
   validateConsumerInventory(inventory, inventorySnapshot, problems, snapshot)

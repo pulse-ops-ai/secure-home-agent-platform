@@ -10,14 +10,15 @@ export function auditHistoricalAcceptances({
   root,
   sourceRevision,
   selectionRevision = sourceRevision,
+  readSnapshot = createGenesisReader(root),
+  commitReader = createCommitReader(root),
 }) {
   if (!/^[0-9a-f]{40}$/u.test(sourceRevision))
     throw new Error('explicit full source commit required')
-  const readSnapshot = createGenesisReader(root)
   return auditDecisionEvidence(readSnapshot(sourceRevision), {
     readSnapshot,
     selectionSnapshot: readSnapshot(selectionRevision),
-    ...createCommitReader(root),
+    ...commitReader,
   })
 }
 
