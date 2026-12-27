@@ -231,8 +231,14 @@ jobs:
   # validation of target selection.
   # ==========================================================================
   classifier:
-    name: affected-target calculation
+    name: affected-target calculation (shard ${{ matrix.shard }}/7)
     runs-on: ubuntu-24.04
+    strategy:
+      # Every shard always runs to completion so a failure in one shard never
+      # hides failures in another.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -288,10 +294,31 @@ jobs:
       # secret scanner, source import direction — so running a curated list
       # means a new governance test is enforced only when someone remembers to
       # add it here. `tests/test_source_imports.py` was in exactly that state.
+      # Deterministic sharding in tests/ci_sharding.py executes the exact disjoint
+      # union of all collected tests across the matrix without dropping any.
       - name: Governance test suite
         run: |
           uv sync --all-packages --locked
-          uv run pytest -q
+          PYTHONPATH=tests uv run pytest -q -p ci_sharding --shard-id=${{ matrix.shard }} --num-shards=7
+
+  # Completeness gate over the unconditional classifier matrix. `needs` alone is
+  # not enough: a skipped or cancelled leg must fail the aggregate status check.
+  classifier-complete:
+    name: affected-target calculation
+    runs-on: ubuntu-24.04
+    needs: classifier
+    if: always()
+    steps:
+      - name: Require every governance test shard to have succeeded
+        env:
+          RESULT: ${{ needs.classifier.result }}
+        run: |
+          set -euo pipefail
+          if [ "$RESULT" != "success" ]; then
+            echo "::error::governance test suite shards incomplete or failed (matrix result: $RESULT)."
+            exit 1
+          fi
+          echo "all 7 governance test suite shards succeeded"
 
   # ==========================================================================
   # Target selection — computes which path-aware gates must run.

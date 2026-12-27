@@ -14,6 +14,7 @@ nothing at all.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -92,9 +93,17 @@ def _mutate(path: Path, write: bytes | str) -> None:
     assert path.read_bytes() != before, f"the mutation did not change {path}"
 
 
+@pytest.fixture(scope="module")
+def _clone_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build the clean tracked-file git repository once per module."""
+    return _clone(tmp_path_factory.mktemp("retirement-template"))
+
+
 @pytest.fixture
-def clone(tmp_path: Path) -> Path:
-    return _clone(tmp_path)
+def clone(tmp_path: Path, _clone_template: Path) -> Path:
+    root = tmp_path / "clone"
+    shutil.copytree(_clone_template, root)
+    return root
 
 
 @pytest.mark.parametrize("phase", ["static", "imports"])
