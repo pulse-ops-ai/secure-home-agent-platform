@@ -17,6 +17,12 @@ const SENSITIVE_KEY_FRAGMENTS: readonly string[] = [
   'apikey',
 ]
 
+const URL_USERINFO_PATTERN = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi
+const URL_OR_PATH_QUERY_PATTERN = /((?:[a-z][a-z0-9+.-]*:\/\/[^\s?#]+|\/[^\s?#]*))\?[^\s#'"`)\]]+/g
+const AUTH_SCHEME_PATTERN = /\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]+/gi
+const SENSITIVE_KV_PATTERN =
+  /\b([A-Za-z0-9_.-]*(?:authorization|bearer|cookie|credential|jwt|passphrase|passwd|password|private[_-]?key|secret|session|signing[_-]?key|token|api[_-]?key)[A-Za-z0-9_.-]*)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;'"`)\]]+)/gi
+
 function normalizeKey(key: string): string {
   return key.toLowerCase().replace(/[-_\s]/g, '')
 }
@@ -24,6 +30,20 @@ function normalizeKey(key: string): string {
 export function isSensitiveKey(key: string): boolean {
   const normalized = normalizeKey(key)
   return SENSITIVE_KEY_FRAGMENTS.some((fragment) => normalized.includes(fragment))
+}
+
+/**
+ * Scrubs URL userinfo credentials, URL/path query strings, auth-scheme tokens,
+ * and sensitive key-value assignments from free-form text (such as `Error.message`
+ * or exception-derived HTTP error details) so synthetic or real secrets cannot
+ * leak into logs or public error responses.
+ */
+export function redactSensitiveText(text: string): string {
+  return text
+    .replace(URL_USERINFO_PATTERN, `$1${REDACTED_VALUE}@`)
+    .replace(URL_OR_PATH_QUERY_PATTERN, '$1')
+    .replace(AUTH_SCHEME_PATTERN, `$1 ${REDACTED_VALUE}`)
+    .replace(SENSITIVE_KV_PATTERN, `$1$2${REDACTED_VALUE}`)
 }
 
 function defineSafeProperty(target: Record<string, unknown>, key: string, value: unknown): void {
@@ -38,9 +58,16 @@ function defineSafeProperty(target: Record<string, unknown>, key: string, value:
 function redactError(error: Error, seen: WeakSet<object>): Record<string, unknown> {
   const serialized: Record<string, unknown> = {}
   defineSafeProperty(serialized, 'name', error.name)
-  defineSafeProperty(serialized, 'message', error.message)
+  defineSafeProperty(serialized, 'message', redactSensitiveText(error.message))
   if (error.cause !== undefined) {
     defineSafeProperty(serialized, 'cause', redactUnknown(error.cause, seen))
+  }
+  if (error instanceof AggregateError && Array.isArray(error.errors)) {
+    defineSafeProperty(
+      serialized,
+      'errors',
+      error.errors.map((entry) => redactUnknown(entry, seen)),
+    )
   }
   return serialized
 }

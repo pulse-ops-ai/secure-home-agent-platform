@@ -5,7 +5,11 @@ import {
   HttpException,
   HttpStatus,
 } from '@nestjs/common'
-import { type RequestContextStore, type StructuredLogger } from '@secure-home/logging'
+import {
+  redactSensitiveText,
+  type RequestContextStore,
+  type StructuredLogger,
+} from '@secure-home/logging'
 
 import { sanitizeCorrelationHeader, stripQueryString } from './request-context.hook.js'
 
@@ -42,22 +46,38 @@ const STATUS_TITLES: Readonly<Record<number, { readonly title: string; readonly 
   503: { title: 'Service Unavailable', code: 'SERVICE_UNAVAILABLE' },
 }
 
-function resolveDetail(exception: HttpException): string {
-  const response = exception.getResponse()
-  if (typeof response === 'string' && response.length > 0) {
-    return response
+const SAFE_SERVER_DETAILS: Readonly<Record<number, string>> = {
+  501: 'This endpoint is not implemented.',
+  503: 'The service is currently unavailable.',
+}
+
+function resolvePublicDetail(exception: unknown, status: number, isHttp: boolean): string {
+  // Never expose raw exception-derived messages for 5xx responses — whether
+  // thrown as an unhandled Error or an internal 5xx HttpException.
+  if (!isHttp || status >= 500) {
+    return SAFE_SERVER_DETAILS[status] ?? 'An unexpected internal error occurred.'
   }
-  if (typeof response === 'object' && response !== null) {
+
+  const httpException = exception as HttpException
+  const response = httpException.getResponse()
+  let rawDetail: string
+  if (typeof response === 'string' && response.length > 0) {
+    rawDetail = response
+  } else if (typeof response === 'object' && response !== null) {
     const record = response as Record<string, unknown>
     const msg = record['message']
     if (typeof msg === 'string' && msg.length > 0) {
-      return msg
+      rawDetail = msg
+    } else if (Array.isArray(msg) && msg.length > 0) {
+      rawDetail = msg.map((entry) => String(entry)).join('; ')
+    } else {
+      rawDetail = httpException.message
     }
-    if (Array.isArray(msg)) {
-      return msg.map((entry) => String(entry)).join('; ')
-    }
+  } else {
+    rawDetail = httpException.message
   }
-  return exception.message
+
+  return redactSensitiveText(rawDetail)
 }
 
 function resolveCorrelationId(
@@ -75,7 +95,8 @@ function resolveCorrelationId(
  * RFC 9457 Problem Details exception filter (ADR-0012 §14).
  *
  * Ensures consistent `application/problem+json` responses without leaking
- * stack traces, query-string secrets, or internal host details on errors.
+ * stack traces, query-string secrets, exception-derived 5xx details, or
+ * internal host details in responses or structured logs.
  */
 @Catch()
 export class ProblemDetailsFilter implements ExceptionFilter {
@@ -99,7 +120,7 @@ export class ProblemDetailsFilter implements ExceptionFilter {
       code: `HTTP_${String(status)}`,
     }
 
-    const detail = isHttp ? resolveDetail(exception) : 'An unexpected internal error occurred.'
+    const detail = resolvePublicDetail(exception, status, isHttp)
     const correlationId = resolveCorrelationId(this.contextStore, request)
     const instance = stripQueryString(request.url ?? '/')
 
@@ -108,7 +129,7 @@ export class ProblemDetailsFilter implements ExceptionFilter {
         method: request.method ?? 'UNKNOWN',
         url: instance,
         statusCode: status,
-        error: exception instanceof Error ? exception : String(exception),
+        error: exception instanceof Error ? exception : redactSensitiveText(String(exception)),
       })
     }
 

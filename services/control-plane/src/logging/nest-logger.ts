@@ -1,12 +1,12 @@
 import { type LoggerService } from '@nestjs/common'
-import { redactMetadata, type StructuredLogger } from '@secure-home/logging'
+import { redactMetadata, redactSensitiveText, type StructuredLogger } from '@secure-home/logging'
 
 function formatMessage(message: unknown): string {
   if (typeof message === 'string') {
-    return message
+    return redactSensitiveText(message)
   }
   if (message instanceof Error) {
-    return message.message
+    return redactSensitiveText(message.message)
   }
   if (typeof message === 'object' && message !== null && !Array.isArray(message)) {
     try {
@@ -16,9 +16,9 @@ function formatMessage(message: unknown): string {
     }
   }
   try {
-    return JSON.stringify(message)
+    return redactSensitiveText(JSON.stringify(message))
   } catch {
-    return String(message)
+    return redactSensitiveText(String(message))
   }
 }
 

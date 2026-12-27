@@ -18,4 +18,4 @@ export {
   type LogLevel,
   type StructuredLogger,
 } from './logger.js'
-export { isSensitiveKey, REDACTED_VALUE, redactMetadata } from './redaction.js'
+export { isSensitiveKey, REDACTED_VALUE, redactMetadata, redactSensitiveText } from './redaction.js'

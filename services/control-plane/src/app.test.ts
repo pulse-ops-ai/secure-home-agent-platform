@@ -7,9 +7,15 @@ import { type ArgumentsHost, HttpException, HttpStatus } from '@nestjs/common'
 import { createLogger, createRequestContextStore, REDACTED_VALUE } from '@secure-home/logging'
 import { describe, expect, it, vi } from 'vitest'
 
+import { ControlPlaneModule } from './app.module.js'
 import { type AuditPort } from './audit/index.js'
 import { type AuthorizationPort, isPermit } from './authorization/index.js'
-import { attachSignalHandlers, type RunningControlPlane, startControlPlane } from './bootstrap.js'
+import {
+  attachSignalHandlers,
+  createControlPlaneApp,
+  type RunningControlPlane,
+  startControlPlane,
+} from './bootstrap.js'
 import { type HouseholdStateBoundaryPort } from './household-state/index.js'
 import { ProblemDetailsFilter } from './http/index.js'
 import { type IdentityBoundaryPort } from './identity/index.js'
@@ -105,7 +111,8 @@ describe('Control-plane NestJS/Fastify application', () => {
         audit: 'ephemeral_bootstrap_memory',
       })
 
-      // Unknown route returns RFC 9457 Problem Details with stripped instance and correlationId
+      // Unknown route returns RFC 9457 Problem Details with stripped instance,
+      // sanitized detail (never echoing raw query strings), and correlationId
       const notFoundRes = await fetch(
         `${running.url}/v1/unknown-route?api_key=${encodeURIComponent(qsSecret404)}`,
         {
@@ -114,10 +121,14 @@ describe('Control-plane NestJS/Fastify application', () => {
       )
       expect(notFoundRes.status).toBe(404)
       expect(notFoundRes.headers.get('content-type')).toContain('application/problem+json')
-      const problemBody = (await notFoundRes.json()) as Record<string, unknown>
+      const problemText = await notFoundRes.text()
+      expect(problemText).not.toContain(qsSecret404)
+      expect(problemText).not.toContain('api_key=')
+      const problemBody = JSON.parse(problemText) as Record<string, unknown>
       expect(problemBody['status']).toBe(404)
       expect(problemBody['code']).toBe('NOT_FOUND')
       expect(problemBody['instance']).toBe('/v1/unknown-route')
+      expect(problemBody['detail']).toBe('Cannot GET /v1/unknown-route')
       expect(problemBody['correlationId']).toBe('test-corr-404')
 
       // Transition to draining causes /ready to fail closed with 503
@@ -320,7 +331,51 @@ describe('Control-plane NestJS/Fastify application', () => {
     }
   })
 
-  it('ProblemDetailsFilter hides internal 500 details, logs 5xx HttpExceptions, strips query strings, and handles array correlation headers', async () => {
+  it('handles NestJS initialization failure with abortOnError:false without calling process.exit, logs redacted error, and closes logger', async () => {
+    const logCapture = createLogCapture()
+    const sentinel = 'SYNTH-BOOTSTRAP-SECRET-8801'
+    const sentinelQuery = new URLSearchParams([['token', sentinel]]).toString()
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {
+      throw new Error('process.exit must not be called by NestFactory.create')
+    }) as never)
+    const registerSpy = vi.spyOn(ControlPlaneModule, 'register').mockImplementation(() => ({
+      module: ControlPlaneModule,
+      providers: [
+        {
+          provide: 'FAILING_INIT_PROBE',
+          useFactory: () => {
+            throw new Error(`Init failed against /internal?${sentinelQuery}`, {
+              cause: new Error(`Nested Bearer ${sentinel}`),
+            })
+          },
+        },
+      ],
+    }))
+
+    try {
+      await expect(
+        createControlPlaneApp({
+          env: {
+            CONTROL_PLANE_HOST: '127.0.0.1',
+            CONTROL_PLANE_PORT: '0',
+            CONTROL_PLANE_ENV: 'test',
+          },
+          logDestination: logCapture.stream,
+        }),
+      ).rejects.toThrow('Init failed')
+
+      expect(exitSpy).not.toHaveBeenCalled()
+      expect(logCapture.raw()).not.toContain(sentinel)
+      const records = logCapture.records()
+      expect(records.some((r) => r['message'] === 'control_plane.bootstrap.failed')).toBe(true)
+      expect(logCapture.stream.writableEnded).toBe(false)
+    } finally {
+      registerSpy.mockRestore()
+      exitSpy.mockRestore()
+    }
+  })
+
+  it('ProblemDetailsFilter hides internal 5xx details, sanitizes 4xx details and nested causes, strips query strings, and handles array correlation headers', async () => {
     const logCapture = createLogCapture()
     const contextStore = createRequestContextStore()
     const logger = createLogger({
@@ -365,32 +420,66 @@ describe('Control-plane NestJS/Fastify application', () => {
       return { status: sentStatus, payload: sentPayload }
     }
 
-    const unhandledQuery = new URLSearchParams([['token', 'must-not-appear']]).toString()
-    const unhandled = invokeFilter(new Error('secret database connection string'), {
-      method: 'GET',
-      url: `/v1/state?${unhandledQuery}`,
-      headers: { 'x-correlation-id': ['corr-array-1', 'corr-array-2'] },
-    })
+    const sentinel500 = 'SYNTH-500-MSG-7001'
+    const sentinel500Cause = 'SYNTH-500-CAUSE-7002'
+    const sentinel503 = 'SYNTH-503-HTTP-7003'
+    const sentinel400 = 'SYNTH-400-QS-7004'
+
+    const unhandledQuery = new URLSearchParams([['token', sentinel500]]).toString()
+    const unhandled = invokeFilter(
+      new Error(`Database https://svc:${sentinel500}@db.local/state?${unhandledQuery}`, {
+        cause: new Error(`Nested upstream Bearer ${sentinel500Cause}`),
+      }),
+      {
+        method: 'GET',
+        url: `/v1/state?${unhandledQuery}`,
+        headers: { 'x-correlation-id': ['corr-array-1', 'corr-array-2'] },
+      },
+    )
     expect(unhandled.status).toBe(500)
     expect(unhandled.payload['detail']).toBe('An unexpected internal error occurred.')
     expect(unhandled.payload['instance']).toBe('/v1/state')
     expect(unhandled.payload['correlationId']).toBe('corr-array-1')
+    expect(JSON.stringify(unhandled.payload)).not.toContain(sentinel500)
+    expect(JSON.stringify(unhandled.payload)).not.toContain(sentinel500Cause)
 
-    const serverHttpQuery = new URLSearchParams([['secret', 'hidden-503']]).toString()
+    const serverHttpQuery = new URLSearchParams([['secret', sentinel503]]).toString()
     const serverHttp = invokeFilter(
-      new HttpException('downstream unavailable', HttpStatus.SERVICE_UNAVAILABLE),
+      new HttpException(
+        `Downstream https://op:${sentinel503}@pdp.local/check?${serverHttpQuery}`,
+        HttpStatus.SERVICE_UNAVAILABLE,
+      ),
       {
         method: 'GET',
         url: `/v1/ready?${serverHttpQuery}`,
       },
     )
     expect(serverHttp.status).toBe(503)
+    expect(serverHttp.payload['detail']).toBe('The service is currently unavailable.')
     expect(serverHttp.payload['instance']).toBe('/v1/ready')
+    expect(JSON.stringify(serverHttp.payload)).not.toContain(sentinel503)
+
+    const badReqQuery = new URLSearchParams([['api_key', sentinel400]]).toString()
+    const badReq = invokeFilter(
+      new HttpException(
+        `Invalid route /v1/items?${badReqQuery} with Bearer ${sentinel400}`,
+        HttpStatus.BAD_REQUEST,
+      ),
+      {
+        method: 'GET',
+        url: `/v1/items?${badReqQuery}`,
+      },
+    )
+    expect(badReq.status).toBe(400)
+    expect(badReq.payload['instance']).toBe('/v1/items')
+    expect(badReq.payload['detail']).toBe(`Invalid route /v1/items with Bearer ${REDACTED_VALUE}`)
+    expect(JSON.stringify(badReq.payload)).not.toContain(sentinel400)
 
     await logger.close()
     const raw = logCapture.raw()
-    expect(raw).not.toContain('must-not-appear')
-    expect(raw).not.toContain('hidden-503')
+    for (const sentinel of [sentinel500, sentinel500Cause, sentinel503, sentinel400]) {
+      expect(raw).not.toContain(sentinel)
+    }
 
     const records = logCapture.records()
     expect(records.some((r) => r['message'] === 'http.request.unhandled_error')).toBe(true)
@@ -568,6 +657,62 @@ describe('Control-plane NestJS/Fastify application', () => {
       if (child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL')
       }
+    }
+  })
+
+  it('exits non-zero with structured stderr error when built entrypoint encounters a startup bind failure', async () => {
+    const mainJs = resolve(packageRoot, 'dist/main.js')
+    expect(existsSync(mainJs), 'dist/main.js must be built before running entrypoint tests').toBe(
+      true,
+    )
+
+    const blocker = await startControlPlane({
+      env: { CONTROL_PLANE_HOST: '127.0.0.1', CONTROL_PLANE_PORT: '0', CONTROL_PLANE_ENV: 'test' },
+      silentLogs: true,
+    })
+
+    const child = spawn(process.execPath, [mainJs], {
+      env: {
+        ...process.env,
+        CONTROL_PLANE_HOST: '127.0.0.1',
+        CONTROL_PLANE_PORT: String(blocker.port),
+        CONTROL_PLANE_ENV: 'test',
+        CONTROL_PLANE_LOG_LEVEL: 'info',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    let stderr = ''
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8')
+    })
+
+    try {
+      const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL')
+          rejectExit(new Error('Timed out waiting for startup-failure exit'))
+        }, 10_000)
+        child.once('exit', (code) => {
+          clearTimeout(timer)
+          resolveExit(code)
+        })
+      })
+
+      expect(exitCode).toBe(1)
+      const errLines = stderr
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+      expect(errLines.some((entry) => entry['message'] === 'control_plane.start.aborted')).toBe(
+        true,
+      )
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL')
+      }
+      await blocker.close('test-cleanup')
     }
   })
 })

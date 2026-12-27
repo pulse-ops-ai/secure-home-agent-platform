@@ -7,6 +7,7 @@ import {
   isSensitiveKey,
   REDACTED_VALUE,
   redactMetadata,
+  redactSensitiveText,
 } from './index.js'
 
 function createCaptureStream(): {
@@ -344,5 +345,60 @@ describe('@secure-home/logging', () => {
         ['secretKey', REDACTED_VALUE],
       ],
     })
+  })
+
+  it('redacts sensitive sentinels in Error.message, deeply nested Error.cause chains, and AggregateError entries', async () => {
+    const capture = createCaptureStream()
+    const logger = createLogger({
+      service: 'control-plane',
+      level: 'error',
+      destination: capture.stream,
+    })
+
+    const sentinelUrl = 'SYNTH-ERR-URL-9001'
+    const sentinelQuery = 'SYNTH-ERR-QS-9002'
+    const sentinelBearer = 'SYNTH-ERR-BEARER-9003'
+    const sentinelKv = 'SYNTH-ERR-KV-9004'
+    const sentinelAgg = 'SYNTH-ERR-AGG-9005'
+
+    const urlQuery = new URLSearchParams([['api_key', sentinelQuery]]).toString()
+    const deepCause = new Error(
+      `Upstream https://svc:${sentinelUrl}@db.local/home?${urlQuery} rejected`,
+    )
+    const midCause = new Error(`Auth failed with Bearer ${sentinelBearer}`, { cause: deepCause })
+    const kvFragment = ['secret', sentinelKv].join('=')
+    const topError = new Error(`Request /v1/state?${urlQuery} failed (${kvFragment})`, {
+      cause: midCause,
+    })
+    const aggError = new AggregateError(
+      [new Error(`Aggregate leaf Bearer ${sentinelAgg}`)],
+      `Wrapper /v1/agg?${urlQuery}`,
+    )
+
+    logger.error('error.redaction.check', { error: topError, aggregate: aggError })
+    await logger.close()
+
+    const raw = capture.raw()
+    for (const sentinel of [sentinelUrl, sentinelQuery, sentinelBearer, sentinelKv, sentinelAgg]) {
+      expect(raw).not.toContain(sentinel)
+    }
+
+    const entry = capture.lines()[0]
+    const errObj = entry?.['error'] as Record<string, unknown>
+    expect(errObj['message']).toBe(`Request /v1/state failed (secret=${REDACTED_VALUE})`)
+    const midObj = errObj['cause'] as Record<string, unknown>
+    expect(midObj['message']).toBe(`Auth failed with Bearer ${REDACTED_VALUE}`)
+    const deepObj = midObj['cause'] as Record<string, unknown>
+    expect(deepObj['message']).toBe(`Upstream https://${REDACTED_VALUE}@db.local/home rejected`)
+
+    const aggObj = entry?.['aggregate'] as Record<string, unknown>
+    expect(aggObj['message']).toBe('Wrapper /v1/agg')
+    expect(aggObj['errors']).toEqual([
+      { name: 'Error', message: `Aggregate leaf Bearer ${REDACTED_VALUE}` },
+    ])
+
+    expect(redactSensitiveText('Ordinary message port 3000 in use')).toBe(
+      'Ordinary message port 3000 in use',
+    )
   })
 })

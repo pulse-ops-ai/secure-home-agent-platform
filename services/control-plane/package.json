@@ -18,7 +18,8 @@
   ],
   "scripts": {
     "lint": "pnpm run deps && secure-home-lint src",
-    "typecheck": "pnpm run deps && tsc --noEmit",
+    "pretypecheck": "pnpm run deps",
+    "typecheck": "tsc --noEmit",
     "test": "pnpm run deps && pnpm run build && vitest run --passWithNoTests",
     "build": "tsc -p tsconfig.build.json",
     "deps": "pnpm --filter @secure-home/logging run build",

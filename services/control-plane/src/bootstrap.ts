@@ -76,12 +76,15 @@ export async function createControlPlaneApp(
 
   let app: NestFastifyApplication
   try {
+    // abortOnError: false ensures NestJS rejects this promise on initialization
+    // failure rather than calling process.exit(1) directly, so we can log the
+    // failure, flush/close Winston cleanly, and let the caller exit controlled.
     app = await NestFactory.create<NestFastifyApplication>(
       ControlPlaneModule.register({ config, logger, contextStore }),
       adapter,
       {
         logger: nestLogger,
-        abortOnError: true,
+        abortOnError: false,
       },
     )
   } catch (error) {
