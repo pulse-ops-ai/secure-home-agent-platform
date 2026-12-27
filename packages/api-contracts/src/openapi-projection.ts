@@ -8,7 +8,7 @@
 import { z } from 'zod'
 import { ProblemDetails } from '@secure-home/contracts'
 import type { OperationCatalog } from './catalog.js'
-import { extractPathParams, type AnyOperationContract } from './operation.js'
+import { extractPathParams, HTTP_METHODS, type AnyOperationContract } from './operation.js'
 
 export interface OpenApiDocumentInfo {
   readonly title: string
@@ -80,6 +80,50 @@ export class OpenApiProjectionError extends Error {
   }
 }
 
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const ALLOWED_LOWER_HTTP_METHODS = new Set<string>(HTTP_METHODS.map((m) => m.toLowerCase()))
+const VALID_OPENAPI_PATH = /^\/[^\s]*$/u
+
+const assertSafeDictionaryKey = (key: string, label: string): void => {
+  if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+    throw new OpenApiProjectionError([`${label} "${key}" is a forbidden prototype key`])
+  }
+}
+
+const defineSafeProperty = <T>(
+  target: Record<string, T>,
+  key: string,
+  value: T,
+  label: string,
+): void => {
+  assertSafeDictionaryKey(key, label)
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  })
+}
+
+const validateProjectedOperationKey = (
+  op: AnyOperationContract,
+): { path: string; method: string } => {
+  const violations: string[] = []
+  if (typeof op.path !== 'string' || !VALID_OPENAPI_PATH.test(op.path)) {
+    violations.push(`operation "${op.operationId}": invalid OpenAPI path "${String(op.path)}"`)
+  } else if (FORBIDDEN_OBJECT_KEYS.has(op.path)) {
+    violations.push(`operation "${op.operationId}": forbidden path key "${op.path}"`)
+  }
+  const methodKey = typeof op.method === 'string' ? op.method.toLowerCase() : ''
+  if (!ALLOWED_LOWER_HTTP_METHODS.has(methodKey)) {
+    violations.push(`operation "${op.operationId}": unsupported HTTP method "${String(op.method)}"`)
+  }
+  if (violations.length > 0) {
+    throw new OpenApiProjectionError(violations)
+  }
+  return { path: op.path, method: methodKey }
+}
+
 const toDraft2020Schema = (schema: z.ZodType): Record<string, unknown> =>
   z.toJSONSchema(schema, {
     target: 'draft-2020-12',
@@ -101,10 +145,10 @@ const rewriteRefs = (node: unknown, defNameMap: ReadonlyMap<string, string>): un
     if (key === '$ref' && typeof value === 'string' && value.startsWith('#/$defs/')) {
       const localName = value.slice('#/$defs/'.length)
       const mapped = defNameMap.get(localName) ?? localName
-      out[key] = `#/components/schemas/${mapped}`
+      defineSafeProperty(out, key, `#/components/schemas/${mapped}`, 'schema key')
       continue
     }
-    out[key] = rewriteRefs(value, defNameMap)
+    defineSafeProperty(out, key, rewriteRefs(value, defNameMap), 'schema key')
   }
   return out
 }
@@ -122,10 +166,12 @@ const hoistSchema = (
     const targetName = localName.startsWith('__schema')
       ? `${fallbackPrefix}_${localName}`
       : localName
+    assertSafeDictionaryKey(targetName, 'component schema name')
     defNameMap.set(localName, targetName)
   }
 
   for (const localName of Object.keys(localDefs).sort()) {
+    if (!Object.hasOwn(localDefs, localName)) continue
     const rawDef = localDefs[localName]
     if (!rawDef) continue
     const targetName = defNameMap.get(localName) ?? localName
@@ -139,6 +185,7 @@ const hoistSchema = (
   const meta = zodSchema.meta()
   const declaredId = typeof meta?.id === 'string' && meta.id.length > 0 ? meta.id : undefined
   if (declaredId !== undefined) {
+    assertSafeDictionaryKey(declaredId, 'component schema id')
     if (!components.has(declaredId)) {
       components.set(declaredId, rootBody)
     }
@@ -156,6 +203,7 @@ const projectParameters = (
 
   if (op.params !== undefined) {
     for (const paramName of op.pathParamNames) {
+      if (!Object.hasOwn(op.params.shape, paramName)) continue
       const fieldSchema = op.params.shape[paramName] as z.ZodType | undefined
       if (!fieldSchema) continue
       const schemaRef = hoistSchema(fieldSchema, `${prefix}_param_${paramName}`, components)
@@ -188,6 +236,10 @@ const projectParameters = (
 /**
  * Deterministically projects an OpenAPI 3.1.0 document from the governed
  * operation catalog using the single authored Zod source.
+ *
+ * Uses `Map`-backed intermediate accumulation and validated `Object.defineProperty`
+ * materialization so untrusted operation paths, methods, or schema identifiers
+ * can never pollute `Object.prototype`.
  */
 export const projectOpenApiDocument = (
   catalog: OperationCatalog,
@@ -196,19 +248,22 @@ export const projectOpenApiDocument = (
   const components = new Map<string, Record<string, unknown>>()
   const problemRef = hoistSchema(ProblemDetails, 'ProblemDetails', components)
 
-  const paths: Record<string, Record<string, OpenApiOperationObject>> = {}
+  const pathMaps = new Map<string, Map<string, OpenApiOperationObject>>()
   const sortedOps = [...catalog.operations].sort((a, b) =>
     a.path === b.path ? a.method.localeCompare(b.method) : a.path.localeCompare(b.path),
   )
 
   for (const op of sortedOps) {
+    const { path: safePath, method: methodKey } = validateProjectedOperationKey(op)
     const prefix = op.operationId.replace(/[^a-zA-Z0-9]/g, '_')
     const parameters = projectParameters(op, components)
     const responseSchema = hoistSchema(op.response, `${prefix}_response`, components)
 
-    const methodKey = op.method.toLowerCase()
-    const pathEntry = paths[op.path] ?? {}
-    paths[op.path] = pathEntry
+    let methodMap = pathMaps.get(safePath)
+    if (methodMap === undefined) {
+      methodMap = new Map<string, OpenApiOperationObject>()
+      pathMaps.set(safePath, methodMap)
+    }
 
     const requestBody =
       op.body !== undefined && op.method !== 'GET' && op.method !== 'HEAD'
@@ -222,30 +277,51 @@ export const projectOpenApiDocument = (
           }
         : undefined
 
-    pathEntry[methodKey] = {
+    const responses: Record<
+      string,
+      {
+        readonly description: string
+        readonly content: {
+          readonly 'application/json': {
+            readonly schema: Record<string, unknown>
+          }
+        }
+      }
+    > = {}
+    defineSafeProperty(
+      responses,
+      String(op.responseStatus),
+      {
+        description: op.summary,
+        content: {
+          'application/json': {
+            schema: responseSchema,
+          },
+        },
+      },
+      'response status',
+    )
+    defineSafeProperty(
+      responses,
+      'default',
+      {
+        description: 'RFC 9457 ProblemDetails error response.',
+        content: {
+          'application/json': {
+            schema: problemRef,
+          },
+        },
+      },
+      'response status',
+    )
+
+    methodMap.set(methodKey, {
       operationId: op.operationId,
       summary: op.summary,
       description: op.description,
       ...(parameters.length > 0 ? { parameters } : {}),
       ...(requestBody !== undefined ? { requestBody } : {}),
-      responses: {
-        [String(op.responseStatus)]: {
-          description: op.summary,
-          content: {
-            'application/json': {
-              schema: responseSchema,
-            },
-          },
-        },
-        default: {
-          description: 'RFC 9457 ProblemDetails error response.',
-          content: {
-            'application/json': {
-              schema: problemRef,
-            },
-          },
-        },
-      },
+      responses,
       'x-capability': op.capability,
       'x-sensitivity': op.sensitivity,
       'x-side-effect': op.sideEffect,
@@ -254,13 +330,24 @@ export const projectOpenApiDocument = (
       'x-audit': op.audit as unknown as Readonly<Record<string, unknown>>,
       'x-degraded-mode': op.degradedMode as unknown as Readonly<Record<string, unknown>>,
       'x-mcp': op.mcp as unknown as Readonly<Record<string, unknown>>,
+    })
+  }
+
+  const paths: Record<string, Record<string, OpenApiOperationObject>> = {}
+  for (const [pathKey, methodMap] of pathMaps.entries()) {
+    const pathObject: Record<string, OpenApiOperationObject> = {}
+    for (const [methodKey, operationObj] of methodMap.entries()) {
+      defineSafeProperty(pathObject, methodKey, operationObj, 'HTTP method')
     }
+    defineSafeProperty(paths, pathKey, pathObject, 'OpenAPI path')
   }
 
   const sortedSchemas: Record<string, Record<string, unknown>> = {}
   for (const key of [...components.keys()].sort()) {
     const value = components.get(key)
-    if (value !== undefined) sortedSchemas[key] = value
+    if (value !== undefined) {
+      defineSafeProperty(sortedSchemas, key, value, 'component schema')
+    }
   }
 
   return {

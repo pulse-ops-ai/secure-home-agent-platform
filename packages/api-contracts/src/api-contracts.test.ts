@@ -11,6 +11,7 @@ import {
   GarageDoorStateParams,
   GetGarageDoorState,
   HOUSEHOLD_OPERATION_CATALOG,
+  OpenApiProjectionError,
   OperationCatalogError,
   OperationContractError,
   defineOperation,
@@ -416,5 +417,68 @@ describe('deterministic single-source OpenAPI 3.1.0 projection (EX-HH-006, PROP-
     const badDoc = projectOpenApiDocument(badCatalog, info)
     const badViolations = validateProjectedOpenApiDocument(badDoc, badCatalog)
     expect(badViolations.some((v) => v.includes('fails its own Zod schema'))).toBe(true)
+  })
+
+  it('refuses prototype-polluting path, method, and schema keys without mutating Object.prototype (CodeQL #6)', () => {
+    const info = {
+      title: 'Prototype Guard Test',
+      version: '1.0.0',
+    }
+    const baseOp = HOUSEHOLD_OPERATION_CATALOG.operations[0]
+    expect(baseOp).toBeDefined()
+
+    for (const forbiddenPath of ['__proto__', 'constructor', 'prototype', 'no-leading-slash']) {
+      const craftedCatalog = {
+        operations: [
+          {
+            ...baseOp,
+            path: forbiddenPath,
+            method: 'GET',
+          },
+        ],
+        byId: new Map(),
+        mcpAllowlist: [],
+      } as unknown as typeof HOUSEHOLD_OPERATION_CATALOG
+
+      expect(() => projectOpenApiDocument(craftedCatalog, info)).toThrow(OpenApiProjectionError)
+      expect(Object.hasOwn(Object.prototype, 'get')).toBe(false)
+      expect(({} as Record<string, unknown>)['get']).toBeUndefined()
+    }
+
+    const badMethodCatalog = {
+      operations: [
+        {
+          ...baseOp,
+          path: '/v1/safe',
+          method: '__proto__',
+        },
+      ],
+      byId: new Map(),
+      mcpAllowlist: [],
+    } as unknown as typeof HOUSEHOLD_OPERATION_CATALOG
+    expect(() => projectOpenApiDocument(badMethodCatalog, info)).toThrow(OpenApiProjectionError)
+
+    const protoSchemaOp = defineOperation({
+      operationId: 'test.protoSchemaId',
+      method: 'GET',
+      path: '/v1/proto-schema',
+      summary: 'Fixture with forbidden schema id.',
+      response: z.strictObject({ ok: z.boolean() }).meta({ id: '__proto__' }),
+      capability: 'household.items.read',
+      sensitivity: 'non-sensitive',
+      sideEffect: 'read-only',
+      confirmation: 'none',
+      idempotency: 'inherent',
+      audit: {
+        onSuccess: 'household.state.read',
+        onDenied: 'household.authz.decided',
+      },
+      degradedMode: { class: 'CONTINUE', note: 'Fixture only.' },
+      mcp: { eligible: false, reason: 'Fixture only.' },
+    })
+    expect(() => projectOpenApiDocument(defineOperationCatalog([protoSchemaOp]), info)).toThrow(
+      OpenApiProjectionError,
+    )
+    expect(Object.hasOwn(Object.prototype, 'type')).toBe(false)
   })
 })
