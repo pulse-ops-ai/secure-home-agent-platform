@@ -131,6 +131,19 @@ describe('Control-plane NestJS/Fastify application', () => {
       expect(problemBody['detail']).toBe('Cannot GET /v1/unknown-route')
       expect(problemBody['correlationId']).toBe('test-corr-404')
 
+      // RFC 3986 paren query string on 404 must not bypass query stripping in response detail
+      const qsParenSentinel = 'SYNTH-LIVE-404-PAREN-99'
+      const parenNotFoundRes = await fetch(
+        `${running.url}/v1/missing?a=1)&code=${qsParenSentinel}`,
+        { headers: { 'x-correlation-id': 'test-corr-404-paren' } },
+      )
+      expect(parenNotFoundRes.status).toBe(404)
+      const parenText = await parenNotFoundRes.text()
+      expect(parenText).not.toContain(qsParenSentinel)
+      const parenBody = JSON.parse(parenText) as Record<string, unknown>
+      expect(parenBody['instance']).toBe('/v1/missing')
+      expect(parenBody['detail']).toBe('Cannot GET /v1/missing')
+
       // Transition to draining causes /ready to fail closed with 503
       running.healthService.setLifecycleState('draining')
       const drainingRes = await fetch(`${running.url}/ready`)
@@ -497,17 +510,30 @@ describe('Control-plane NestJS/Fastify application', () => {
 
     const objMessage = Object.fromEntries([
       ['apiKey', 'fixture-nest-secret'],
+      ['info', 'Bearer SYNTH-NEST-OBJ-VALUE'],
       ['status', 'starting'],
     ])
+    const arrMessage = [Object.fromEntries([['secret', 'SYNTH-NEST-ARR-SECRET']])]
+    const stackSentinel = 'SYNTH-NEST-STACK-SECRET'
+    const fakeStack = `Error: Upstream Bearer ${stackSentinel}\n    at handler (/app/src/x.ts:1:1)`
     nestLogger.log(objMessage, 'BootstrapContext')
+    nestLogger.log(arrMessage, 'ArrayContext')
     nestLogger.error('bootstrap failed', new Error('single-error-param'))
+    nestLogger.error(`Request failed Bearer ${stackSentinel}`, fakeStack, 'MyService')
     await logger.close()
 
-    expect(logCapture.raw()).not.toContain('fixture-nest-secret')
+    const raw = logCapture.raw()
+    expect(raw).not.toContain('fixture-nest-secret')
+    expect(raw).not.toContain('SYNTH-NEST-OBJ-VALUE')
+    expect(raw).not.toContain('SYNTH-NEST-ARR-SECRET')
+    expect(raw).not.toContain(stackSentinel)
     const records = logCapture.records()
     expect(records[0]?.['message']).toContain(REDACTED_VALUE)
     expect(records[0]?.['nestContext']).toBe('BootstrapContext')
-    expect(records[1]?.['error']).toEqual({ name: 'Error', message: 'single-error-param' })
+    expect(records[1]?.['message']).toContain(REDACTED_VALUE)
+    expect(records[2]?.['error']).toEqual({ name: 'Error', message: 'single-error-param' })
+    expect(records[3]?.['nestContext']).toBe('MyService')
+    expect(String(records[3]?.['detail'])).toContain(REDACTED_VALUE)
   })
 
   it('starts the built entrypoint, answers HTTP probes, and shuts down cleanly on SIGTERM', async () => {

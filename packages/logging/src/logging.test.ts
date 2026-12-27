@@ -401,4 +401,63 @@ describe('@secure-home/logging', () => {
       'Ordinary message port 3000 in use',
     )
   })
+
+  it('prevents ReDoS and redacts RFC 3986 paren queries, JSON-quoted secrets, auth schemes, @-userinfo, and string Error.cause', () => {
+    const startMs = Date.now()
+    redactSensitiveText(`${'token-'.repeat(2000)}!`)
+    redactSensitiveText(`${'secret.'.repeat(2000)}!`)
+    redactSensitiveText(`${'a'.repeat(10_000)}!`)
+    redactSensitiveText(`${'/'.repeat(10_000)}!`)
+    expect(Date.now() - startMs).toBeLessThan(250)
+
+    const sParen = 'SYNTH-PAREN-101'
+    const sJson = 'SYNTH-JSON-102'
+    const sEsc = 'SYNTH-ESC-103'
+    const sPct = 'SYNTH-PCT-104'
+    const sColon = 'SYNTH-COLON-105'
+    const sCustom = 'SYNTH-CUSTOM-106'
+    const sDigest = 'SYNTH-DIGEST-107'
+    const sAt = 'SYNTH-AT-108'
+    const sBare = 'SYNTH-BARE-109'
+    const sCause = 'SYNTH-STR-CAUSE-110'
+    const sAggStr = 'SYNTH-AGG-STR-111'
+
+    const parenResult = redactSensitiveText(`Cannot GET /v1/missing?a=1)&code=${sParen}`)
+    expect(parenResult).toBe('Cannot GET /v1/missing')
+    expect(parenResult).not.toContain(sParen)
+
+    const jsonText = JSON.stringify(
+      Object.fromEntries([
+        ['api_key', sJson],
+        ['password', `foo"${sEsc}`],
+        ['safe', 'ok'],
+      ]),
+    )
+    const redactedJson = redactSensitiveText(jsonText)
+    expect(redactedJson).not.toContain(sJson)
+    expect(redactedJson).not.toContain(sEsc)
+    expect(redactedJson).toContain('"safe":"ok"')
+
+    for (const sample of [
+      `Bearer tok%2B${sPct}`,
+      `Bearer tok:${sColon}`,
+      `Authorization: Token ${sCustom}`,
+      `Authorization: Digest username="u", nonce="${sDigest}", response="hash"`,
+      `https://user:p@${sAt}@db.local/home?x=1`,
+      `?x=1&code=${sBare}`,
+    ]) {
+      const cleaned = redactSensitiveText(sample)
+      for (const s of [sPct, sColon, sCustom, sDigest, sAt, sBare]) {
+        expect(cleaned).not.toContain(s)
+      }
+    }
+
+    const errWithStringCause = new Error('outer', { cause: `Bearer ${sCause}` })
+    const aggWithString = new AggregateError([`https://u:${sAggStr}@db.local/p?k=1`], 'agg')
+    const serialized = JSON.stringify(
+      redactMetadata({ err: errWithStringCause, agg: aggWithString }),
+    )
+    expect(serialized).not.toContain(sCause)
+    expect(serialized).not.toContain(sAggStr)
+  })
 })

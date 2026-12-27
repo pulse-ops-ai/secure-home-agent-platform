@@ -17,11 +17,19 @@ const SENSITIVE_KEY_FRAGMENTS: readonly string[] = [
   'apikey',
 ]
 
-const URL_USERINFO_PATTERN = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi
-const URL_OR_PATH_QUERY_PATTERN = /((?:[a-z][a-z0-9+.-]*:\/\/[^\s?#]+|\/[^\s?#]*))\?[^\s#'"`)\]]+/g
-const AUTH_SCHEME_PATTERN = /\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]+/gi
-const SENSITIVE_KV_PATTERN =
-  /\b([A-Za-z0-9_.-]*(?:authorization|bearer|cookie|credential|jwt|passphrase|passwd|password|private[_-]?key|secret|session|signing[_-]?key|token|api[_-]?key)[A-Za-z0-9_.-]*)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;'"`)\]]+)/gi
+// All patterns below are anchored with negative/boundary lookbehinds so every
+// pass executes in strictly linear O(n) time even on adversarial inputs.
+const URL_USERINFO_PATTERN = /(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^/\s?#]+)@/gi
+const URL_OR_PATH_QUERY_PATTERN =
+  /(?<=^|[\s([{"'`])((?:[a-z][a-z0-9+.-]*:\/\/[^\s?#]+|\/[^\s?#]*))\?([^\s#]+)/gi
+const BARE_QUERY_PATTERN = /(?<=^|[\s([{"'`])\?([A-Za-z0-9_.-]+=[^\s#]+)/g
+const TRAILING_DELIMITERS = /[)"'`\]}.,;]+$/
+const AUTH_HEADER_SCHEME_PATTERN =
+  /\b(authorization\s*[:=]\s*)(?:(Digest)\b[^\r\n]*|([A-Za-z0-9._-]+)\s+([^\s,;'"`)\]}]+))/gi
+const DIGEST_SCHEME_PATTERN = /\b(Digest)\s+(?=[A-Za-z0-9_-]+=)[^\r\n]*/gi
+const BEARER_BASIC_PATTERN = /\b(Bearer|Basic)\s+([^\s,;'"`)\]}]+)/gi
+const KV_CANDIDATE_PATTERN =
+  /(?<![A-Za-z0-9_.-])(["']?)([A-Za-z0-9_.-]+)\1(\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;'"`)\]}]+)/g
 
 function normalizeKey(key: string): string {
   return key.toLowerCase().replace(/[-_\s]/g, '')
@@ -32,18 +40,54 @@ export function isSensitiveKey(key: string): boolean {
   return SENSITIVE_KEY_FRAGMENTS.some((fragment) => normalized.includes(fragment))
 }
 
+function preserveTrailingDelimiters(fragment: string): string {
+  const match = TRAILING_DELIMITERS.exec(fragment)
+  return match !== null ? match[0] : ''
+}
+
 /**
- * Scrubs URL userinfo credentials, URL/path query strings, auth-scheme tokens,
- * and sensitive key-value assignments from free-form text (such as `Error.message`
- * or exception-derived HTTP error details) so synthetic or real secrets cannot
+ * Scrubs URL userinfo credentials, URL/path/bare query strings, auth-scheme
+ * credentials, and sensitive key-value assignments (unquoted or JSON-quoted)
+ * from free-form text in linear O(n) time so synthetic or real secrets cannot
  * leak into logs or public error responses.
  */
 export function redactSensitiveText(text: string): string {
   return text
     .replace(URL_USERINFO_PATTERN, `$1${REDACTED_VALUE}@`)
-    .replace(URL_OR_PATH_QUERY_PATTERN, '$1')
-    .replace(AUTH_SCHEME_PATTERN, `$1 ${REDACTED_VALUE}`)
-    .replace(SENSITIVE_KV_PATTERN, `$1$2${REDACTED_VALUE}`)
+    .replace(
+      URL_OR_PATH_QUERY_PATTERN,
+      (_match, base: string, query: string) => `${base}${preserveTrailingDelimiters(query)}`,
+    )
+    .replace(
+      BARE_QUERY_PATTERN,
+      (_match, query: string) => `?${REDACTED_VALUE}${preserveTrailingDelimiters(query)}`,
+    )
+    .replace(
+      AUTH_HEADER_SCHEME_PATTERN,
+      (_match, prefix: string, digestScheme: string | undefined, scheme: string | undefined) => {
+        if (digestScheme !== undefined) {
+          return `${prefix}${digestScheme} ${REDACTED_VALUE}`
+        }
+        return `${prefix}${scheme ?? ''} ${REDACTED_VALUE}`
+      },
+    )
+    .replace(DIGEST_SCHEME_PATTERN, `$1 ${REDACTED_VALUE}`)
+    .replace(BEARER_BASIC_PATTERN, `$1 ${REDACTED_VALUE}`)
+    .replace(
+      KV_CANDIDATE_PATTERN,
+      (match, quote: string, key: string, sep: string, rawValue: string) => {
+        if (!isSensitiveKey(key)) {
+          return match
+        }
+        if (rawValue.startsWith('"') && rawValue.endsWith('"')) {
+          return `${quote}${key}${quote}${sep}"${REDACTED_VALUE}"`
+        }
+        if (rawValue.startsWith("'") && rawValue.endsWith("'")) {
+          return `${quote}${key}${quote}${sep}'${REDACTED_VALUE}'`
+        }
+        return `${quote}${key}${quote}${sep}${REDACTED_VALUE}`
+      },
+    )
 }
 
 function defineSafeProperty(target: Record<string, unknown>, key: string, value: unknown): void {
@@ -55,18 +99,25 @@ function defineSafeProperty(target: Record<string, unknown>, key: string, value:
   })
 }
 
+function redactErrorEntry(value: unknown, seen: WeakSet<object>): unknown {
+  if (typeof value === 'string') {
+    return redactSensitiveText(value)
+  }
+  return redactUnknown(value, seen)
+}
+
 function redactError(error: Error, seen: WeakSet<object>): Record<string, unknown> {
   const serialized: Record<string, unknown> = {}
   defineSafeProperty(serialized, 'name', error.name)
   defineSafeProperty(serialized, 'message', redactSensitiveText(error.message))
   if (error.cause !== undefined) {
-    defineSafeProperty(serialized, 'cause', redactUnknown(error.cause, seen))
+    defineSafeProperty(serialized, 'cause', redactErrorEntry(error.cause, seen))
   }
   if (error instanceof AggregateError && Array.isArray(error.errors)) {
     defineSafeProperty(
       serialized,
       'errors',
-      error.errors.map((entry) => redactUnknown(entry, seen)),
+      error.errors.map((entry) => redactErrorEntry(entry, seen)),
     )
   }
   return serialized

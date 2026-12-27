@@ -5,6 +5,7 @@ import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fa
 import {
   createLogger,
   createRequestContextStore,
+  redactSensitiveText,
   type RequestContextStore,
   type StructuredLogger,
 } from '@secure-home/logging'
@@ -89,7 +90,7 @@ export async function createControlPlaneApp(
     )
   } catch (error) {
     logger.error('control_plane.bootstrap.failed', {
-      error: error instanceof Error ? error : String(error),
+      error: error instanceof Error ? error : redactSensitiveText(String(error)),
     })
     await logger.close()
     throw error
@@ -123,7 +124,7 @@ export async function startControlPlane(
     logger.error('control_plane.start.failed', {
       host: config.host,
       port: config.port,
-      error: error instanceof Error ? error : String(error),
+      error: error instanceof Error ? error : redactSensitiveText(String(error)),
     })
     await app.close().catch(() => undefined)
     await logger.close()
@@ -191,7 +192,10 @@ export async function startControlPlane(
         if (failed) {
           logger.error('control_plane.shutdown.failed', {
             reason,
-            error: shutdownError instanceof Error ? shutdownError : String(shutdownError),
+            error:
+              shutdownError instanceof Error
+                ? shutdownError
+                : redactSensitiveText(String(shutdownError)),
           })
         } else {
           logger.info('control_plane.shutdown.completed', { reason })

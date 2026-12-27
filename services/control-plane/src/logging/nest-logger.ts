@@ -8,9 +8,17 @@ function formatMessage(message: unknown): string {
   if (message instanceof Error) {
     return redactSensitiveText(message.message)
   }
-  if (typeof message === 'object' && message !== null && !Array.isArray(message)) {
+  if (Array.isArray(message)) {
     try {
-      return JSON.stringify(redactMetadata(message as Record<string, unknown>))
+      const redacted = redactMetadata({ items: message })
+      return redactSensitiveText(JSON.stringify(redacted['items']))
+    } catch {
+      return '[UnserializableArray]'
+    }
+  }
+  if (typeof message === 'object' && message !== null) {
+    try {
+      return redactSensitiveText(JSON.stringify(redactMetadata(message as Record<string, unknown>)))
     } catch {
       return '[UnserializableObject]'
     }
@@ -27,7 +35,7 @@ function extractNestContext(optionalParams: readonly unknown[]): Record<string, 
   if (optionalParams.length === 1) {
     const only = optionalParams[0]
     if (typeof only === 'string' && only.length > 0) {
-      meta['nestContext'] = only
+      meta['nestContext'] = redactSensitiveText(only)
     } else if (only instanceof Error) {
       meta['error'] = only
     }
@@ -36,12 +44,12 @@ function extractNestContext(optionalParams: readonly unknown[]): Record<string, 
 
   const last = optionalParams.at(-1)
   if (typeof last === 'string' && last.length > 0) {
-    meta['nestContext'] = last
+    meta['nestContext'] = redactSensitiveText(last)
   }
   if (optionalParams.length > 1) {
     const first = optionalParams[0]
     if (typeof first === 'string' && first !== last) {
-      meta['detail'] = first
+      meta['detail'] = redactSensitiveText(first)
     } else if (first instanceof Error) {
       meta['error'] = first
     }

@@ -1,4 +1,4 @@
-import { createLogger } from '@secure-home/logging'
+import { createLogger, redactSensitiveText } from '@secure-home/logging'
 
 import { attachSignalHandlers, startControlPlane } from './bootstrap.js'
 import { ConfigurationValidationError, parseControlPlaneConfig } from './config/index.js'
@@ -22,7 +22,7 @@ async function main(): Promise<void> {
     config = parseControlPlaneConfig(process.env)
   } catch (error) {
     await emitStderrError('control_plane.config.invalid', {
-      error: error instanceof Error ? error : String(error),
+      error: error instanceof Error ? error : redactSensitiveText(String(error)),
       ...(error instanceof ConfigurationValidationError ? { issues: error.issues } : {}),
     })
     process.exitCode = 1
@@ -46,7 +46,7 @@ async function main(): Promise<void> {
     })
   } catch (error) {
     await emitStderrError('control_plane.start.aborted', {
-      error: error instanceof Error ? error : String(error),
+      error: error instanceof Error ? error : redactSensitiveText(String(error)),
     })
     process.exitCode = 1
   }
