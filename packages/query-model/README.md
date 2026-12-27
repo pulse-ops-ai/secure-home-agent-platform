@@ -2,15 +2,18 @@
 
 Projection configuration and the validated query AST.
 
-> **Status: package boundary only.** No projection-config type, no AST — that is **issue #28**.
+> **Status: framework- and storage-neutral projection config and fail-closed Query AST validator implemented (#28).**
+> Zero SQL or ORM constructs (persistence toolkit selection remains open as U11
+> in `U1–U11`).
 
 ## What belongs here
 
-- The **projection configuration** type: fields, includes, filters and their
-  permitted operators, sorts, defaults, cursor tie-breaker, pagination and
-  include limits.
-- The **validated query AST** that models and MCP clients produce, and the
-  validator that rejects anything a module did not declare
+- `defineProjectionConfig` and `describeProjectionMetadata`: fields, includes,
+  filters and their permitted operators, sorts, defaults, mandatory unique
+  cursor tie-breaker, pagination and include cost/depth/item limits.
+- `validateQueryAst`, `parseQueryAst`, and `createQueryInputSchema`: the
+  validated query AST that models and MCP clients produce, failing closed on any
+  undeclared field, operator, sort, include, or exceeded bound
   ([ADR-0012 §12](../../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md)).
 
 ## What does not belong here

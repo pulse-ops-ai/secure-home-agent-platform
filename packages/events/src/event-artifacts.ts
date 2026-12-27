@@ -11,6 +11,11 @@ import {
 } from './early-termination-record.js'
 import { EVIDENCE_BUNDLE_V1_VERSION, EvidenceBundleV1 } from './evidence-v1.js'
 import { EVIDENCE_BUNDLE_ID, EVIDENCE_BUNDLE_VERSION, EvidenceBundle } from './evidence.js'
+import {
+  HOUSEHOLD_AUDIT_EVENT_ID,
+  HOUSEHOLD_AUDIT_EVENT_VERSION,
+  HouseholdAuditEvent,
+} from './household-audit-events.js'
 import { RUN_EVENT_ID, RUN_EVENT_VERSION, RunEvent } from './run-events.js'
 import { RUN_RECORD_ID, RUN_RECORD_VERSION, RunRecord } from './run-record.js'
 
@@ -38,6 +43,12 @@ export const EVENT_ARTIFACTS: readonly ContractArtifact[] = [
     id: EARLY_TERMINATION_RECORD_ID,
     version: EARLY_TERMINATION_RECORD_VERSION,
     schema: EarlyTerminationRecord,
+  },
+  // Household audit & outcome events (#28, `household-domain-contracts`).
+  {
+    id: HOUSEHOLD_AUDIT_EVENT_ID,
+    version: HOUSEHOLD_AUDIT_EVENT_VERSION,
+    schema: HouseholdAuditEvent,
   },
 ]
 

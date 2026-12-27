@@ -1,0 +1,287 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:secure-home:contract:authorization-decision-request:1.0.0",
+  "type": "object",
+  "properties": {
+    "contract_id": { "$ref": "#/$defs/__schema0" },
+    "contract_version": { "$ref": "#/$defs/__schema1" },
+    "principal": { "$ref": "#/$defs/HouseholdPrincipal" },
+    "action": { "$ref": "#/$defs/ActionCapability" },
+    "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
+    "correlation": { "$ref": "#/$defs/CorrelationContext" },
+    "context_digest": { "$ref": "#/$defs/__schema12" },
+    "requested_at": { "$ref": "#/$defs/__schema14" }
+  },
+  "required": [
+    "contract_id",
+    "contract_version",
+    "principal",
+    "action",
+    "resource",
+    "correlation",
+    "requested_at"
+  ],
+  "additionalProperties": false,
+  "title": "Authorization decision request",
+  "description": "Strict, payload-free relationship authorization request (ADR-0008 §2). Rejects request bodies, household payloads, and device commands.",
+  "examples": [
+    {
+      "contract_id": "authorization-decision-request",
+      "contract_version": "1.0.0",
+      "principal": {
+        "sub": "agent:garage-reader-run-1",
+        "principal_type": "agent",
+        "acting": { "kind": "delegated", "sub": "user:household-owner-1" }
+      },
+      "action": "household.garage.read",
+      "resource": {
+        "kind": "device",
+        "id": "door:garage-main",
+        "sensitivity": "household-sensitive",
+        "home_id": "home:primary",
+        "area_id": "area:garage",
+        "capability_class": "capability:garage_door"
+      },
+      "correlation": {
+        "request_id": "req-01j0000000000000000000001",
+        "correlation_id": "corr-01j0000000000000000000001",
+        "causation_id": "evt-01j0000000000000000000001"
+      },
+      "requested_at": "2026-08-06T12:00:00Z"
+    }
+  ],
+  "$defs": {
+    "__schema0": {
+      "type": "string",
+      "const": "authorization-decision-request",
+      "description": "Stable contract identifier.",
+      "examples": ["authorization-decision-request"]
+    },
+    "__schema1": {
+      "type": "string",
+      "const": "1.0.0",
+      "description": "Exact semantic version of this contract.",
+      "examples": ["1.0.0"]
+    },
+    "HouseholdPrincipal": {
+      "type": "object",
+      "properties": {
+        "sub": { "$ref": "#/$defs/__schema2" },
+        "principal_type": { "$ref": "#/$defs/PrincipalType" },
+        "acting": { "$ref": "#/$defs/ActingContext" }
+      },
+      "required": ["sub", "principal_type", "acting"],
+      "additionalProperties": false,
+      "title": "Household principal",
+      "description": "Authenticated caller identity with explicit principal type and discriminated acting attribution (ADR-0004). For agent principals, `delegated` names the human actor and `autonomous` declares no human actor; for direct interactive `user` or `service` callers acting on their own behalf with no separate delegator, use `{ kind: \"autonomous\" }` (or `delegated` only when acting on behalf of another subject).",
+      "examples": [
+        {
+          "sub": "agent:garage-reader-run-1",
+          "principal_type": "agent",
+          "acting": { "kind": "delegated", "sub": "user:household-owner-1" }
+        },
+        {
+          "sub": "agent:nightly-audit-run-1",
+          "principal_type": "agent",
+          "acting": { "kind": "autonomous" }
+        },
+        {
+          "sub": "user:household-owner-1",
+          "principal_type": "user",
+          "acting": { "kind": "autonomous" }
+        }
+      ]
+    },
+    "__schema2": {
+      "description": "Subject identifier of the authenticated calling principal.",
+      "examples": ["agent:garage-reader-run-1"],
+      "$ref": "#/$defs/PrincipalSub"
+    },
+    "PrincipalSub": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "title": "Principal subject identifier",
+      "description": "Provider-neutral unique subject identifier for an authenticated caller or delegating actor.",
+      "examples": ["user:household-owner-1", "agent:garage-reader-run-1"]
+    },
+    "PrincipalType": {
+      "type": "string",
+      "enum": ["user", "service", "agent"],
+      "title": "Principal type",
+      "description": "First-class caller principal classification (ADR-0004). Agents are never collapsed into users.",
+      "examples": ["user", "service", "agent"]
+    },
+    "ActingContext": {
+      "oneOf": [
+        { "$ref": "#/$defs/DelegatedActingContext" },
+        { "$ref": "#/$defs/AutonomousActingContext" }
+      ],
+      "title": "Acting context",
+      "description": "Discriminated union keeping delegated execution and autonomous execution strictly distinct (ADR-0004).",
+      "examples": [
+        { "kind": "delegated", "sub": "user:household-owner-1" },
+        { "kind": "autonomous" }
+      ]
+    },
+    "DelegatedActingContext": {
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "#/$defs/__schema3" },
+        "sub": { "$ref": "#/$defs/__schema4" }
+      },
+      "required": ["kind", "sub"],
+      "additionalProperties": false,
+      "title": "Delegated acting context",
+      "description": "Explicit delegation naming the actor on whose behalf the caller is acting.",
+      "examples": [{ "kind": "delegated", "sub": "user:household-owner-1" }]
+    },
+    "__schema3": {
+      "type": "string",
+      "const": "delegated",
+      "description": "Indicates the caller is acting on behalf of a specific delegating actor.",
+      "examples": ["delegated"]
+    },
+    "__schema4": {
+      "description": "Subject identifier of the delegating human or actor principal.",
+      "examples": ["user:household-owner-1"],
+      "$ref": "#/$defs/PrincipalSub"
+    },
+    "AutonomousActingContext": {
+      "type": "object",
+      "properties": { "kind": { "$ref": "#/$defs/__schema5" } },
+      "required": ["kind"],
+      "additionalProperties": false,
+      "title": "Autonomous acting context",
+      "description": "Explicit marker indicating no separate human actor delegated this execution; never an omitted or empty field.",
+      "examples": [{ "kind": "autonomous" }]
+    },
+    "__schema5": {
+      "type": "string",
+      "const": "autonomous",
+      "description": "Explicit declared absence of a separate delegating actor (ADR-0004).",
+      "examples": ["autonomous"]
+    },
+    "ActionCapability": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$",
+      "title": "Action capability identifier",
+      "description": "Stable dotted capability or action identifier evaluated by platform authorization.",
+      "examples": ["household.garage.read"]
+    },
+    "HouseholdResourceRef": {
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "#/$defs/HouseholdResourceKind" },
+        "id": { "$ref": "#/$defs/PlatformResourceId" },
+        "sensitivity": { "$ref": "#/$defs/ResourceSensitivity" },
+        "home_id": { "$ref": "#/$defs/__schema6" },
+        "area_id": { "$ref": "#/$defs/__schema7" },
+        "capability_class": { "$ref": "#/$defs/__schema8" }
+      },
+      "required": ["kind", "id", "sensitivity"],
+      "additionalProperties": false,
+      "title": "Household resource reference",
+      "description": "Canonical provider-neutral reference to a household resource with explicit sensitivity classification.",
+      "examples": [
+        {
+          "kind": "device",
+          "id": "door:garage-main",
+          "sensitivity": "household-sensitive",
+          "home_id": "home:primary",
+          "area_id": "area:garage",
+          "capability_class": "capability:garage_door"
+        }
+      ]
+    },
+    "HouseholdResourceKind": {
+      "type": "string",
+      "enum": ["home", "area", "device", "entity", "capability_class"],
+      "title": "Household resource kind",
+      "description": "Canonical household resource classification used in authorization, state reads, and audit (ADR-0008).",
+      "examples": ["device", "area", "home"]
+    },
+    "PlatformResourceId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._:-]{0,127}$",
+      "title": "Platform resource identifier",
+      "description": "Stable, provider-neutral platform resource identifier. Never requires or exposes a downstream device-substrate entity ID.",
+      "examples": ["door:garage-main", "area:garage", "home:primary"]
+    },
+    "ResourceSensitivity": {
+      "type": "string",
+      "enum": ["non-sensitive", "household-sensitive", "high-risk"],
+      "title": "Resource sensitivity",
+      "description": "Declared sensitivity tier of a household resource or operation; sensitivity is declared explicitly, never inferred.",
+      "examples": ["non-sensitive", "household-sensitive", "high-risk"]
+    },
+    "__schema6": {
+      "description": "Optional enclosing home identifier for relationship inheritance.",
+      "examples": ["home:primary"],
+      "$ref": "#/$defs/PlatformResourceId"
+    },
+    "__schema7": {
+      "description": "Optional enclosing area identifier for relationship inheritance.",
+      "examples": ["area:garage"],
+      "$ref": "#/$defs/PlatformResourceId"
+    },
+    "__schema8": {
+      "description": "Optional capability class identifier associated with this resource.",
+      "examples": ["capability:garage_door"],
+      "$ref": "#/$defs/PlatformResourceId"
+    },
+    "CorrelationContext": {
+      "type": "object",
+      "properties": {
+        "request_id": { "$ref": "#/$defs/__schema9" },
+        "correlation_id": { "$ref": "#/$defs/__schema10" },
+        "causation_id": { "$ref": "#/$defs/__schema11" }
+      },
+      "required": ["request_id", "correlation_id"],
+      "additionalProperties": false,
+      "title": "Correlation context",
+      "description": "Request, correlation, and optional causation identifiers carried across platform enforcement boundaries.",
+      "examples": [
+        {
+          "request_id": "req-01j0000000000000000000001",
+          "correlation_id": "corr-01j0000000000000000000001",
+          "causation_id": "evt-01j0000000000000000000001"
+        }
+      ]
+    },
+    "__schema9": {
+      "description": "Unique identifier for this single request.",
+      "examples": ["req-01j0000000000000000000001"],
+      "$ref": "#/$defs/CorrelationId"
+    },
+    "CorrelationId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "title": "Correlation identifier",
+      "description": "Opaque, safe identifier used to join requests, authorization decisions, and durable audit records across trust boundaries.",
+      "examples": ["corr-01j0000000000000000000001"]
+    },
+    "__schema10": {
+      "description": "Identifier spanning an end-to-end household interaction across boundaries.",
+      "$ref": "#/$defs/CorrelationId"
+    },
+    "__schema11": {
+      "description": "Identifier of the immediately preceding event or request that caused this one. Required on agent-initiated requests.",
+      "examples": ["evt-01j0000000000000000000001"],
+      "$ref": "#/$defs/CorrelationId"
+    },
+    "__schema12": {
+      "description": "Optional SHA-256 digest of non-payload evaluation context; raw request bodies never cross the PDP boundary.",
+      "examples": ["sha256:1111111111111111111111111111111111111111111111111111111111111111"],
+      "$ref": "#/$defs/__schema13"
+    },
+    "__schema13": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "__schema14": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when authorization was requested.",
+      "examples": ["2026-08-06T12:00:00Z"]
+    }
+  }
+}

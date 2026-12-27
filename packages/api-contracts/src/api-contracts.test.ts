@@ -1,0 +1,484 @@
+/**
+ * Unit, property, and hostile tests for `@secure-home/api-contracts`
+ * (`household-domain-contracts`, Issue #28: EX-HH-006, PROP-HH-001, PROP-HH-003,
+ * ADV-008, ADV-009).
+ */
+import { describe, expect, it } from 'vitest'
+import { z } from 'zod'
+import { ResourceResponse } from '@secure-home/contracts'
+import {
+  GarageDoorProjectionConfig,
+  GarageDoorStateParams,
+  GetGarageDoorState,
+  HOUSEHOLD_OPERATION_CATALOG,
+  OpenApiProjectionError,
+  OperationCatalogError,
+  OperationContractError,
+  defineOperation,
+  defineOperationCatalog,
+  projectOpenApiDocument,
+  validateOperationInput,
+  validateOperationResponse,
+  validateProjectedOpenApiDocument,
+} from './index.js'
+
+const VALID_RESOURCE = {
+  kind: 'device' as const,
+  id: 'door:garage-main',
+  sensitivity: 'household-sensitive' as const,
+  home_id: 'home:primary',
+  area_id: 'area:garage',
+  capability_class: 'capability:garage_door',
+}
+
+const VALID_META = {
+  operation_id: 'garage.getDoorState',
+  request_id: 'req-01j0000000000000000000001',
+  correlation_id: 'corr-01j0000000000000000000001',
+  generated_at: '2026-08-06T12:00:01Z',
+  schema_version: '1.0.0',
+  warnings: [],
+}
+
+describe('GetGarageDoorState operation contract and runtime validation (EX-HH-006)', () => {
+  it('validates params and all four state outcomes through the single Zod source', () => {
+    const validIn = validateOperationInput(GetGarageDoorState, {
+      params: { doorId: 'door:garage-main' },
+    })
+    expect(validIn.ok).toBe(true)
+    if (validIn.ok) {
+      expect(validIn.value.params.doorId).toBe('door:garage-main')
+    }
+
+    const badIn = validateOperationInput(
+      GetGarageDoorState,
+      {
+        params: { doorId: 'NOT VALID UPPERCASE' },
+      },
+      { requestId: 'req-01j0000000000000000000001' },
+    )
+    expect(badIn.ok).toBe(false)
+    if (!badIn.ok) {
+      expect(badIn.problem.code).toBe('validation.invalid_input')
+      expect(badIn.problem.status).toBe(400)
+      expect(badIn.problem.field_errors?.[0]?.path).toBe('params.doorId')
+    }
+
+    // Unexpected body on GET fails with RFC 9457 ProblemDetails.
+    const bodyOnGet = validateOperationInput(GetGarageDoorState, {
+      params: { doorId: 'door:garage-main' },
+      body: { illicit: true },
+    })
+    expect(bodyOnGet.ok).toBe(false)
+
+    const validResponses = [
+      {
+        kind: 'resource',
+        data: {
+          outcome: 'known',
+          resource: VALID_RESOURCE,
+          value: { position: 'closed' },
+          freshness: {
+            status: 'fresh',
+            observed_at: '2026-08-06T12:00:00Z',
+            received_at: '2026-08-06T12:00:01Z',
+            max_age_seconds: 60,
+          },
+        },
+        meta: VALID_META,
+      },
+      {
+        kind: 'resource',
+        data: {
+          outcome: 'known',
+          resource: VALID_RESOURCE,
+          value: { position: 'stopped_or_partial' },
+          freshness: {
+            status: 'stale',
+            observed_at: '2026-08-06T11:30:00Z',
+            received_at: '2026-08-06T11:30:01Z',
+          },
+        },
+        meta: {
+          ...VALID_META,
+          warnings: [
+            {
+              code: 'freshness.stale',
+              message: 'Observation exceeded freshness budget.',
+              resource_id: 'door:garage-main',
+            },
+          ],
+        },
+      },
+      {
+        kind: 'resource',
+        data: {
+          outcome: 'unknown',
+          resource: VALID_RESOURCE,
+          reason_code: 'never_observed',
+          detail: 'Door position never observed.',
+          evaluated_at: '2026-08-06T12:00:01Z',
+        },
+        meta: VALID_META,
+      },
+      {
+        kind: 'resource',
+        data: {
+          outcome: 'unavailable',
+          resource: VALID_RESOURCE,
+          unavailable_dependency: 'device-state-adapter',
+          reason_code: 'dependency_unreachable',
+          detail: 'Device state adapter unavailable.',
+          evaluated_at: '2026-08-06T12:00:01Z',
+        },
+        meta: VALID_META,
+      },
+      {
+        kind: 'resource',
+        data: {
+          outcome: 'ambiguous',
+          resource: VALID_RESOURCE,
+          reason_code: 'conflicting_sensors',
+          candidate_states: ['open', 'closed'],
+          detail: 'Conflicting sensor states.',
+          evaluated_at: '2026-08-06T12:00:01Z',
+        },
+        meta: VALID_META,
+      },
+    ]
+
+    for (const response of validResponses) {
+      expect(validateOperationResponse(GetGarageDoorState, response).ok).toBe(true)
+    }
+
+    // Invalid response (unknown inside known) fails closed.
+    expect(
+      validateOperationResponse(GetGarageDoorState, {
+        kind: 'resource',
+        data: {
+          outcome: 'known',
+          resource: VALID_RESOURCE,
+          value: { position: 'unknown' },
+          freshness: {
+            status: 'fresh',
+            observed_at: '2026-08-06T12:00:00Z',
+            received_at: '2026-08-06T12:00:01Z',
+          },
+        },
+        meta: VALID_META,
+      }).ok,
+    ).toBe(false)
+  })
+
+  it('keeps MCP exposure explicitly disabled on the initial read-only catalog', () => {
+    expect(GetGarageDoorState.mcp.eligible).toBe(false)
+    expect(HOUSEHOLD_OPERATION_CATALOG.mcpAllowlist).toEqual([])
+    expect(HOUSEHOLD_OPERATION_CATALOG.getCatalogOverview().mcpEligibleCount).toBe(0)
+    expect(GarageDoorProjectionConfig.resource).toBe('garage-door')
+  })
+})
+
+describe('defineOperation and defineOperationCatalog hostile guards (ADV-008, ADV-009)', () => {
+  const simpleResponse = ResourceResponse(z.strictObject({ ok: z.boolean() }), {
+    id: 'SimpleTestResponse',
+  })
+
+  const baseOp = {
+    operationId: 'test.readItem',
+    method: 'GET' as const,
+    path: '/v1/items/{itemId}',
+    summary: 'Read one test item.',
+    params: z.strictObject({ itemId: z.string().min(1) }),
+    response: simpleResponse,
+    capability: 'household.items.read',
+    sensitivity: 'non-sensitive' as const,
+    sideEffect: 'read-only' as const,
+    confirmation: 'none' as const,
+    idempotency: 'inherent' as const,
+    audit: {
+      onSuccess: 'household.state.read' as const,
+      onDenied: 'household.authz.decided' as const,
+    },
+    degradedMode: {
+      class: 'CONTINUE' as const,
+      note: 'Local non-sensitive read.',
+    },
+    mcp: {
+      eligible: false as const,
+      reason: 'Fixture operation only.',
+    },
+  }
+
+  it('rejects GET and HEAD operations declaring a body (ADV-008)', () => {
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        body: z.strictObject({ a: z.string() }),
+      }),
+    ).toThrow(OperationContractError)
+
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        method: 'HEAD',
+        body: z.strictObject({ a: z.string() }),
+      }),
+    ).toThrow(OperationContractError)
+  })
+
+  it('rejects optional path params, mismatched route placeholders, and colon syntax (ADV-008)', () => {
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        params: z.strictObject({ itemId: z.string().optional() }),
+      }),
+    ).toThrow(OperationContractError)
+
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        params: z.strictObject({ itemId: z.string().default('x') }),
+      }),
+    ).toThrow(OperationContractError)
+
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        params: z.strictObject({ wrongName: z.string().min(1) }),
+      }),
+    ).toThrow(OperationContractError)
+
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        path: '/v1/items/:itemId',
+      }),
+    ).toThrow(OperationContractError)
+  })
+
+  it('rejects EMERGENCY on API operations and unrepresentable Zod features (ADV-008)', () => {
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        degradedMode: {
+          class: 'EMERGENCY',
+          note: 'Forbidden on API',
+        },
+      }),
+    ).toThrow(OperationContractError)
+
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        response: z.strictObject({ at: z.date() }),
+      }),
+    ).toThrow(OperationContractError)
+
+    // B2: unrepresentable Zod schema inside params throws OperationContractError (never raw Error).
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        params: z.strictObject({ itemId: z.date() }),
+      }),
+    ).toThrow(OperationContractError)
+
+    // B2: non-strict params schema fails whether path has placeholders or zero placeholders.
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        params: z.object({ itemId: z.string().min(1) }),
+      }),
+    ).toThrow(OperationContractError)
+
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        path: '/v1/items',
+        params: z.object({}),
+      }),
+    ).toThrow(OperationContractError)
+  })
+
+  it('rejects duplicate operationId and colliding route templates in catalog (ADV-009)', () => {
+    const opA = defineOperation({
+      ...baseOp,
+      operationId: 'test.opA',
+      path: '/v1/items/{itemId}',
+      params: z.strictObject({ itemId: z.string().min(1) }),
+    })
+    const opDupId = defineOperation({
+      ...baseOp,
+      operationId: 'test.opA',
+      path: '/v1/other/{itemId}',
+      params: z.strictObject({ itemId: z.string().min(1) }),
+    })
+    const opCollideRoute = defineOperation({
+      ...baseOp,
+      operationId: 'test.opB',
+      path: '/v1/items/{differentParamName}',
+      params: z.strictObject({ differentParamName: z.string().min(1) }),
+    })
+
+    expect(() => defineOperationCatalog([opA, opDupId])).toThrow(OperationCatalogError)
+    expect(() => defineOperationCatalog([opA, opCollideRoute])).toThrow(OperationCatalogError)
+  })
+
+  it('surfaces only explicitly mcp.eligible operations in mcpAllowlist', () => {
+    const eligibleOp = defineOperation({
+      ...baseOp,
+      operationId: 'test.mcpAllowed',
+      path: '/v1/allowed/{itemId}',
+      mcp: {
+        eligible: true,
+        useWhen: 'Caller explicitly asks to inspect an item.',
+        doNotUseWhen: 'Caller wants to mutate state.',
+      },
+    })
+    const ineligibleOp = defineOperation({
+      ...baseOp,
+      operationId: 'test.mcpDenied',
+      path: '/v1/denied/{itemId}',
+    })
+    const catalog = defineOperationCatalog([eligibleOp, ineligibleOp])
+    expect(catalog.mcpAllowlist.map((op) => op.operationId)).toEqual(['test.mcpAllowed'])
+  })
+})
+
+describe('deterministic single-source OpenAPI 3.1.0 projection (EX-HH-006, PROP-HH-001, PROP-HH-003)', () => {
+  it('projects HOUSEHOLD_OPERATION_CATALOG deterministically with zero NestJS or Ajv', () => {
+    const info = {
+      title: 'Secure Home Household API',
+      version: '1.0.0',
+      description: 'Framework-neutral OpenAPI 3.1.0 projection from single-source Zod contracts.',
+    }
+    const first = projectOpenApiDocument(HOUSEHOLD_OPERATION_CATALOG, info)
+    const second = projectOpenApiDocument(HOUSEHOLD_OPERATION_CATALOG, info)
+
+    expect(JSON.stringify(first)).toBe(JSON.stringify(second))
+    expect(first.openapi).toBe('3.1.0')
+    expect(validateProjectedOpenApiDocument(first, HOUSEHOLD_OPERATION_CATALOG)).toEqual([])
+
+    const getOp = first.paths['/v1/garage/doors/{doorId}/state']?.['get']
+    expect(getOp).toBeDefined()
+    expect(getOp?.operationId).toBe('garage.getDoorState')
+    expect(getOp?.requestBody).toBeUndefined()
+    expect(getOp?.parameters).toEqual([
+      expect.objectContaining({ name: 'doorId', in: 'path', required: true }),
+    ])
+    expect(getOp?.['x-capability']).toBe('household.garage.read')
+    expect(getOp?.['x-sensitivity']).toBe('household-sensitive')
+    expect(getOp?.['x-mcp']).toEqual(GetGarageDoorState.mcp)
+
+    // Single-source proof: core schemas projected straight into components.schemas.
+    expect(first.components.schemas['GarageDoorStateOutcome']).toBeDefined()
+    expect(first.components.schemas['HouseholdResourceRef']).toBeDefined()
+    expect(first.components.schemas['StateFreshness']).toBeDefined()
+    expect(first.components.schemas['ProblemDetails']).toBeDefined()
+    expect(GarageDoorStateParams.parse({ doorId: 'door:garage-main' }).doorId).toBe(
+      'door:garage-main',
+    )
+
+    // Minor 3: confirm GetGarageDoorState.response carries top-level examples and invalid examples fail validation.
+    const responseExamples = GetGarageDoorState.response.meta()?.['examples']
+    expect(Array.isArray(responseExamples) && responseExamples.length > 0).toBe(true)
+
+    const badExampleOp = defineOperation({
+      operationId: 'test.badExample',
+      method: 'GET',
+      path: '/v1/bad-example',
+      summary: 'Fixture with an invalid schema example.',
+      response: z
+        .strictObject({
+          count: z.int().positive(),
+        })
+        .meta({
+          id: 'BadExampleResponse',
+          examples: [{ count: -1 }],
+        }),
+      capability: 'household.items.read',
+      sensitivity: 'non-sensitive',
+      sideEffect: 'read-only',
+      confirmation: 'none',
+      idempotency: 'inherent',
+      audit: {
+        onSuccess: 'household.state.read',
+        onDenied: 'household.authz.decided',
+      },
+      degradedMode: {
+        class: 'CONTINUE',
+        note: 'Fixture only.',
+      },
+      mcp: {
+        eligible: false,
+        reason: 'Fixture only.',
+      },
+    })
+    const badCatalog = defineOperationCatalog([badExampleOp])
+    const badDoc = projectOpenApiDocument(badCatalog, info)
+    const badViolations = validateProjectedOpenApiDocument(badDoc, badCatalog)
+    expect(badViolations.some((v) => v.includes('fails its own Zod schema'))).toBe(true)
+  })
+
+  it('refuses prototype-polluting path, method, and schema keys without mutating Object.prototype (CodeQL #6)', () => {
+    const info = {
+      title: 'Prototype Guard Test',
+      version: '1.0.0',
+    }
+    const baseOp = HOUSEHOLD_OPERATION_CATALOG.operations[0]
+    expect(baseOp).toBeDefined()
+
+    for (const forbiddenPath of ['__proto__', 'constructor', 'prototype', 'no-leading-slash']) {
+      const craftedCatalog = {
+        operations: [
+          {
+            ...baseOp,
+            path: forbiddenPath,
+            method: 'GET',
+          },
+        ],
+        byId: new Map(),
+        mcpAllowlist: [],
+      } as unknown as typeof HOUSEHOLD_OPERATION_CATALOG
+
+      expect(() => projectOpenApiDocument(craftedCatalog, info)).toThrow(OpenApiProjectionError)
+      expect(Object.hasOwn(Object.prototype, 'get')).toBe(false)
+      expect(({} as Record<string, unknown>)['get']).toBeUndefined()
+    }
+
+    const badMethodCatalog = {
+      operations: [
+        {
+          ...baseOp,
+          path: '/v1/safe',
+          method: '__proto__',
+        },
+      ],
+      byId: new Map(),
+      mcpAllowlist: [],
+    } as unknown as typeof HOUSEHOLD_OPERATION_CATALOG
+    expect(() => projectOpenApiDocument(badMethodCatalog, info)).toThrow(OpenApiProjectionError)
+
+    const protoSchemaOp = defineOperation({
+      operationId: 'test.protoSchemaId',
+      method: 'GET',
+      path: '/v1/proto-schema',
+      summary: 'Fixture with forbidden schema id.',
+      response: z.strictObject({ ok: z.boolean() }).meta({ id: '__proto__' }),
+      capability: 'household.items.read',
+      sensitivity: 'non-sensitive',
+      sideEffect: 'read-only',
+      confirmation: 'none',
+      idempotency: 'inherent',
+      audit: {
+        onSuccess: 'household.state.read',
+        onDenied: 'household.authz.decided',
+      },
+      degradedMode: { class: 'CONTINUE', note: 'Fixture only.' },
+      mcp: { eligible: false, reason: 'Fixture only.' },
+    })
+    expect(() => projectOpenApiDocument(defineOperationCatalog([protoSchemaOp]), info)).toThrow(
+      OpenApiProjectionError,
+    )
+    expect(Object.hasOwn(Object.prototype, 'type')).toBe(false)
+  })
+})

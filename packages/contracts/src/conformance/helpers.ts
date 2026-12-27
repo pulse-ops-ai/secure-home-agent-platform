@@ -48,7 +48,23 @@ export const FORBIDDEN_STRUCTURAL_NAMES = [
   'kata',
   'runc',
   'gvisor',
+  'homeassistant',
+  'hass',
+  'keycloak',
+  'openfga',
+  'nestjs',
+  'fastify',
+  'nextjs',
+  'express',
+  'prisma',
+  'drizzle',
+  'typeorm',
+  'kysely',
+  'ajv',
+  'zod',
 ]
+
+export const FORBIDDEN_STRUCTURAL_PHRASES = ['home_assistant', 'home-assistant']
 
 export const structuralStrings = (node: unknown, out: string[]): void => {
   if (Array.isArray(node)) {

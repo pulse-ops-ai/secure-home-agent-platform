@@ -2,15 +2,23 @@
 
 Operation contracts and the operation catalog.
 
-> **Status: package boundary only.** No operation contracts, no catalog — that is **issue #28**.
+> **Status: framework-neutral operation contract builder, catalog validator, `GetGarageDoorState` read-only contract, and OpenAPI 3.1.0 schema projection implemented (#28).**
+> Remains runtime-inert: zero NestJS/Fastify/Ajv dependencies, and MCP exposure
+> is explicitly disabled (`eligible: false`) on the initial catalog.
 
 ## What belongs here
 
-- The **operation contract** shape: `operationId`, method and path, input and
-  output schemas, capability, sensitivity, side-effect class, confirmation
-  posture, idempotency, audit event names, degraded-mode semantics.
-- The **operation catalog** and its MCP allowlist
+- `defineOperation`, `validateOperationInput`, `validateOperationResponse`, and
+  `defineOperationCatalog`: `operationId`, method and path, Zod input/output
+  schemas, capability, sensitivity, side-effect class, confirmation posture,
+  idempotency, audit event names, degraded-mode semantics, and explicit MCP
+  eligibility metadata
   ([ADR-0012 §10](../../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md)).
+- The first read-only household operation contract (`GetGarageDoorState` and
+  `GarageDoorProjectionConfig`), ready for downstream #35 control-plane wiring.
+- Framework-neutral single-source OpenAPI 3.1.0 projection
+  (`projectOpenApiDocument`, `validateProjectedOpenApiDocument`) derived
+  directly from Zod schemas.
 
 ## What does not belong here
 

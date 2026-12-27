@@ -2,14 +2,21 @@
 
 Problem details and the shared error taxonomy.
 
-> **Status: package boundary only.** No error types — the taxonomy is defined with the contracts in **issue #28**.
+> **Status: household read-only error taxonomy and degraded-mode helpers implemented (#28).**
+> `BOUNDED` resolves to `FAIL_CLOSED` until U1 is closed by an ADR (see `U1–U11`
+> in [`../../docs/architecture/unresolved-decisions.md`](../../docs/architecture/unresolved-decisions.md)).
 
 ## What belongs here
 
-- **RFC 9457** problem details: a stable `type` URI, a machine-readable `code`,
-  and field-level detail.
-- The shared **error taxonomy** every service and worker reports through, so a
-  caller can distinguish a denial from a binding failure from a timeout.
+- **RFC 9457** problem details builders backed by `@secure-home/contracts`: a
+  stable `urn:secure-home:problem:...` `type` URI, a non-overlapping
+  machine-readable `code`, and field-level detail.
+- The shared **error taxonomy** every service and worker reports through,
+  keeping `unknown`, `unavailable`, `ambiguous`, `stale`, `denied`,
+  `binding_failure`, and `dependency_unavailable` strictly distinct.
+- **Degraded-mode posture resolution** (`resolveEffectiveDegradedPosture`,
+  `classifyDegradedOperation`) and typed response warning helpers
+  (`freshness.stale`, `state.unavailable`, etc.).
 
 ## What does not belong here
 

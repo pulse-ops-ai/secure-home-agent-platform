@@ -1,0 +1,1018 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:secure-home:contract:response-envelope:1.0.0",
+  "type": "object",
+  "properties": {
+    "contract_id": { "$ref": "#/$defs/__schema0" },
+    "contract_version": { "$ref": "#/$defs/__schema1" },
+    "envelope": { "$ref": "#/$defs/__schema2" }
+  },
+  "required": ["contract_id", "contract_version", "envelope"],
+  "additionalProperties": false,
+  "title": "Core response envelope contract",
+  "description": "Versioned canonical response envelope union covering single resources, cursor-paginated collections, and asynchronous operation acceptance.",
+  "examples": [
+    {
+      "contract_id": "response-envelope",
+      "contract_version": "1.0.0",
+      "envelope": {
+        "kind": "resource",
+        "data": {
+          "outcome": "known",
+          "resource": {
+            "kind": "device",
+            "id": "door:garage-main",
+            "sensitivity": "household-sensitive",
+            "home_id": "home:primary",
+            "area_id": "area:garage",
+            "capability_class": "capability:garage_door"
+          },
+          "value": { "position": "closed" },
+          "freshness": {
+            "status": "fresh",
+            "observed_at": "2026-08-06T12:00:00Z",
+            "received_at": "2026-08-06T12:00:01Z",
+            "max_age_seconds": 60
+          }
+        },
+        "meta": {
+          "operation_id": "garage.getDoorState",
+          "request_id": "req-01j0000000000000000000001",
+          "correlation_id": "corr-01j0000000000000000000001",
+          "generated_at": "2026-08-06T12:00:01Z",
+          "schema_version": "1.0.0",
+          "warnings": []
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "__schema0": {
+      "type": "string",
+      "const": "response-envelope",
+      "description": "Stable contract identifier.",
+      "examples": ["response-envelope"]
+    },
+    "__schema1": {
+      "type": "string",
+      "const": "1.0.0",
+      "description": "Exact semantic version of this contract.",
+      "examples": ["1.0.0"]
+    },
+    "__schema2": {
+      "oneOf": [
+        { "$ref": "#/$defs/GarageDoorStateResourceResponse" },
+        { "$ref": "#/$defs/GarageDoorStateCollectionResponse" },
+        { "$ref": "#/$defs/OperationAcceptedResponse" }
+      ]
+    },
+    "GarageDoorStateResourceResponse": {
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "#/$defs/__schema3" },
+        "data": { "$ref": "#/$defs/GarageDoorStateOutcome" },
+        "meta": { "$ref": "#/$defs/ResponseMeta" }
+      },
+      "required": ["kind", "data", "meta"],
+      "additionalProperties": false,
+      "title": "Garage door state resource response",
+      "description": "Single-resource response envelope carrying a GarageDoorStateOutcome.",
+      "examples": [
+        {
+          "kind": "resource",
+          "data": {
+            "outcome": "known",
+            "resource": {
+              "kind": "device",
+              "id": "door:garage-main",
+              "sensitivity": "household-sensitive",
+              "home_id": "home:primary",
+              "area_id": "area:garage",
+              "capability_class": "capability:garage_door"
+            },
+            "value": { "position": "closed" },
+            "freshness": {
+              "status": "fresh",
+              "observed_at": "2026-08-06T12:00:00Z",
+              "received_at": "2026-08-06T12:00:01Z",
+              "max_age_seconds": 60
+            }
+          },
+          "meta": {
+            "operation_id": "garage.getDoorState",
+            "request_id": "req-01j0000000000000000000001",
+            "correlation_id": "corr-01j0000000000000000000001",
+            "generated_at": "2026-08-06T12:00:01Z",
+            "schema_version": "1.0.0",
+            "warnings": []
+          }
+        }
+      ]
+    },
+    "__schema3": {
+      "type": "string",
+      "const": "resource",
+      "description": "Response envelope discriminator for a single resource.",
+      "examples": ["resource"]
+    },
+    "GarageDoorStateOutcome": {
+      "oneOf": [
+        { "$ref": "#/$defs/__schema4" },
+        { "$ref": "#/$defs/__schema13" },
+        { "$ref": "#/$defs/__schema19" },
+        { "$ref": "#/$defs/__schema26" }
+      ],
+      "title": "Garage door state outcome",
+      "description": "Deterministic, read-only state outcome of one garage door keeping known (fresh/stale), unknown, unavailable, and ambiguous strictly distinct.",
+      "x-sensitivity": "household-sensitive",
+      "x-agent-guidance": "Never report \"closed\" unless outcome is \"known\" and value.position is exactly \"closed\". If freshness.status is \"stale\", disclose staleness and observed_at. If outcome is \"unknown\", \"unavailable\", or \"ambiguous\", say so explicitly and never infer closure from last_known_observed_at.",
+      "examples": [
+        {
+          "outcome": "known",
+          "resource": {
+            "kind": "device",
+            "id": "door:garage-main",
+            "sensitivity": "household-sensitive",
+            "home_id": "home:primary",
+            "area_id": "area:garage",
+            "capability_class": "capability:garage_door"
+          },
+          "value": { "position": "closed" },
+          "freshness": {
+            "status": "fresh",
+            "observed_at": "2026-08-06T12:00:00Z",
+            "received_at": "2026-08-06T12:00:01Z",
+            "max_age_seconds": 60
+          }
+        },
+        {
+          "outcome": "unavailable",
+          "resource": {
+            "kind": "device",
+            "id": "door:garage-main",
+            "sensitivity": "household-sensitive",
+            "home_id": "home:primary",
+            "area_id": "area:garage",
+            "capability_class": "capability:garage_door"
+          },
+          "unavailable_dependency": "device-state-adapter",
+          "reason_code": "dependency_unreachable",
+          "detail": "Device state adapter did not respond within the read timeout.",
+          "evaluated_at": "2026-08-06T12:00:05Z"
+        }
+      ]
+    },
+    "__schema4": {
+      "type": "object",
+      "properties": {
+        "outcome": { "$ref": "#/$defs/__schema5" },
+        "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
+        "value": { "$ref": "#/$defs/GarageDoorKnownValue" },
+        "freshness": { "$ref": "#/$defs/StateFreshness" }
+      },
+      "required": ["outcome", "resource", "value", "freshness"],
+      "additionalProperties": false,
+      "title": "Known household state outcome",
+      "description": "Established state observation carrying the typed value and orthogonal freshness metadata (`fresh` or `stale`)."
+    },
+    "__schema5": {
+      "type": "string",
+      "const": "known",
+      "description": "Physical state is established and carries orthogonal freshness metadata.",
+      "examples": ["known"]
+    },
+    "HouseholdResourceRef": {
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "#/$defs/HouseholdResourceKind" },
+        "id": { "$ref": "#/$defs/PlatformResourceId" },
+        "sensitivity": { "$ref": "#/$defs/ResourceSensitivity" },
+        "home_id": { "$ref": "#/$defs/__schema6" },
+        "area_id": { "$ref": "#/$defs/__schema7" },
+        "capability_class": { "$ref": "#/$defs/__schema8" }
+      },
+      "required": ["kind", "id", "sensitivity"],
+      "additionalProperties": false,
+      "title": "Household resource reference",
+      "description": "Canonical provider-neutral reference to a household resource with explicit sensitivity classification.",
+      "examples": [
+        {
+          "kind": "device",
+          "id": "door:garage-main",
+          "sensitivity": "household-sensitive",
+          "home_id": "home:primary",
+          "area_id": "area:garage",
+          "capability_class": "capability:garage_door"
+        }
+      ]
+    },
+    "HouseholdResourceKind": {
+      "type": "string",
+      "enum": ["home", "area", "device", "entity", "capability_class"],
+      "title": "Household resource kind",
+      "description": "Canonical household resource classification used in authorization, state reads, and audit (ADR-0008).",
+      "examples": ["device", "area", "home"]
+    },
+    "PlatformResourceId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._:-]{0,127}$",
+      "title": "Platform resource identifier",
+      "description": "Stable, provider-neutral platform resource identifier. Never requires or exposes a downstream device-substrate entity ID.",
+      "examples": ["door:garage-main", "area:garage", "home:primary"]
+    },
+    "ResourceSensitivity": {
+      "type": "string",
+      "enum": ["non-sensitive", "household-sensitive", "high-risk"],
+      "title": "Resource sensitivity",
+      "description": "Declared sensitivity tier of a household resource or operation; sensitivity is declared explicitly, never inferred.",
+      "examples": ["non-sensitive", "household-sensitive", "high-risk"]
+    },
+    "__schema6": {
+      "description": "Optional enclosing home identifier for relationship inheritance.",
+      "examples": ["home:primary"],
+      "$ref": "#/$defs/PlatformResourceId"
+    },
+    "__schema7": {
+      "description": "Optional enclosing area identifier for relationship inheritance.",
+      "examples": ["area:garage"],
+      "$ref": "#/$defs/PlatformResourceId"
+    },
+    "__schema8": {
+      "description": "Optional capability class identifier associated with this resource.",
+      "examples": ["capability:garage_door"],
+      "$ref": "#/$defs/PlatformResourceId"
+    },
+    "GarageDoorKnownValue": {
+      "type": "object",
+      "properties": { "position": { "$ref": "#/$defs/GarageDoorKnownPosition" } },
+      "required": ["position"],
+      "additionalProperties": false,
+      "title": "Garage door known value",
+      "description": "Established physical position value for a garage door.",
+      "examples": [{ "position": "closed" }, { "position": "open" }]
+    },
+    "GarageDoorKnownPosition": {
+      "type": "string",
+      "enum": ["open", "closed", "opening", "closing", "stopped_or_partial"],
+      "title": "Garage door known physical position",
+      "description": "Established physical position of a garage door. Admits only observed physical positions — `unknown` and `unavailable` belong in their dedicated outcome branches.",
+      "x-agent-guidance": "Never report \"closed\" unless outcome is \"known\" and position is exactly \"closed\". Treat \"stopped_or_partial\" as not closed.",
+      "examples": ["closed", "open", "stopped_or_partial"]
+    },
+    "StateFreshness": {
+      "type": "object",
+      "properties": {
+        "status": { "$ref": "#/$defs/StateFreshnessStatus" },
+        "observed_at": { "$ref": "#/$defs/__schema9" },
+        "received_at": { "$ref": "#/$defs/__schema10" },
+        "max_age_seconds": { "$ref": "#/$defs/__schema11" }
+      },
+      "required": ["status", "observed_at", "received_at"],
+      "additionalProperties": false,
+      "title": "State freshness metadata",
+      "description": "Orthogonal timing and freshness metadata attached to a known household state observation.",
+      "examples": [
+        {
+          "status": "fresh",
+          "observed_at": "2026-08-06T12:00:00Z",
+          "received_at": "2026-08-06T12:00:01Z",
+          "max_age_seconds": 60
+        }
+      ]
+    },
+    "StateFreshnessStatus": {
+      "type": "string",
+      "enum": ["fresh", "stale"],
+      "title": "State freshness status",
+      "description": "Orthogonal freshness of a known observation. `stale` means a real value older than the freshness budget — never collapsed into `unknown` or `unavailable`.",
+      "examples": ["fresh", "stale"]
+    },
+    "__schema9": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when the state was physically observed.",
+      "examples": ["2026-08-06T12:00:00Z"]
+    },
+    "__schema10": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when the platform received or normalized the reading.",
+      "examples": ["2026-08-06T12:00:01Z"]
+    },
+    "__schema11": {
+      "description": "Optional freshness budget in seconds against which staleness was evaluated.",
+      "examples": [60],
+      "$ref": "#/$defs/__schema12"
+    },
+    "__schema12": { "type": "integer", "exclusiveMinimum": 0, "maximum": 9007199254740991 },
+    "__schema13": {
+      "type": "object",
+      "properties": {
+        "outcome": { "$ref": "#/$defs/__schema14" },
+        "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
+        "reason_code": { "$ref": "#/$defs/UnknownStateReason" },
+        "detail": { "$ref": "#/$defs/__schema15" },
+        "evaluated_at": { "$ref": "#/$defs/__schema16" },
+        "last_known_observed_at": { "$ref": "#/$defs/__schema17" }
+      },
+      "required": ["outcome", "resource", "reason_code", "detail", "evaluated_at"],
+      "additionalProperties": false,
+      "title": "Unknown household state outcome",
+      "description": "Honest answer when the platform cannot establish the physical state without guessing."
+    },
+    "__schema14": {
+      "type": "string",
+      "const": "unknown",
+      "description": "State could not be established; distinct from unavailable and stale.",
+      "examples": ["unknown"]
+    },
+    "UnknownStateReason": {
+      "type": "string",
+      "enum": [
+        "never_observed",
+        "unmapped_source_state",
+        "sensor_indeterminate",
+        "state_unestablished"
+      ],
+      "title": "Unknown state reason",
+      "description": "Machine-readable reason why a resource state could not be established.",
+      "examples": ["never_observed", "sensor_indeterminate"]
+    },
+    "__schema15": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Explanation of why the state could not be established.",
+      "examples": ["No position observation has been recorded since startup."]
+    },
+    "__schema16": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when the platform evaluated this outcome.",
+      "examples": ["2026-08-06T12:00:05Z"]
+    },
+    "__schema17": {
+      "description": "Optional UTC timestamp of a historical observation; never treated as current state.",
+      "examples": ["2026-08-06T10:00:00Z"],
+      "$ref": "#/$defs/__schema18"
+    },
+    "__schema18": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+    },
+    "__schema19": {
+      "type": "object",
+      "properties": {
+        "outcome": { "$ref": "#/$defs/__schema20" },
+        "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
+        "unavailable_dependency": { "$ref": "#/$defs/__schema21" },
+        "reason_code": { "$ref": "#/$defs/UnavailableStateReason" },
+        "detail": { "$ref": "#/$defs/__schema22" },
+        "evaluated_at": { "$ref": "#/$defs/__schema23" },
+        "last_known_observed_at": { "$ref": "#/$defs/__schema24" }
+      },
+      "required": [
+        "outcome",
+        "resource",
+        "unavailable_dependency",
+        "reason_code",
+        "detail",
+        "evaluated_at"
+      ],
+      "additionalProperties": false,
+      "title": "Unavailable household state outcome",
+      "description": "Explicit unavailability naming the failed dependency rather than collapsing into unknown or stale."
+    },
+    "__schema20": {
+      "type": "string",
+      "const": "unavailable",
+      "description": "State source or device was unreachable or unhealthy; names the unavailable dependency.",
+      "examples": ["unavailable"]
+    },
+    "__schema21": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Named dependency or substrate boundary that was unreachable or unhealthy (ADR-0009).",
+      "examples": ["device-state-adapter"]
+    },
+    "UnavailableStateReason": {
+      "type": "string",
+      "enum": ["dependency_unreachable", "device_offline", "source_timeout", "adapter_unavailable"],
+      "title": "Unavailable state reason",
+      "description": "Machine-readable reason why a state source or device was unavailable.",
+      "examples": ["dependency_unreachable", "device_offline"]
+    },
+    "__schema22": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Explanation of the unavailability without leaking internal secrets.",
+      "examples": ["Device state adapter timed out before returning a reading."]
+    },
+    "__schema23": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when unavailability was observed.",
+      "examples": ["2026-08-06T12:00:05Z"]
+    },
+    "__schema24": {
+      "description": "Optional UTC timestamp of the last prior observation before unavailability.",
+      "examples": ["2026-08-06T11:30:00Z"],
+      "$ref": "#/$defs/__schema25"
+    },
+    "__schema25": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+    },
+    "__schema26": {
+      "type": "object",
+      "properties": {
+        "outcome": { "$ref": "#/$defs/__schema27" },
+        "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
+        "reason_code": { "$ref": "#/$defs/AmbiguousStateReason" },
+        "candidate_states": { "$ref": "#/$defs/__schema28" },
+        "detail": { "$ref": "#/$defs/__schema29" },
+        "evaluated_at": { "$ref": "#/$defs/__schema30" }
+      },
+      "required": [
+        "outcome",
+        "resource",
+        "reason_code",
+        "candidate_states",
+        "detail",
+        "evaluated_at"
+      ],
+      "additionalProperties": false,
+      "title": "Ambiguous household state outcome",
+      "description": "Explicit representation of conflicting physical observations rather than picking an arbitrary winner."
+    },
+    "__schema27": {
+      "type": "string",
+      "const": "ambiguous",
+      "description": "Multiple sources or sensors reported conflicting states with no trustworthy winner.",
+      "examples": ["ambiguous"]
+    },
+    "AmbiguousStateReason": {
+      "type": "string",
+      "enum": ["conflicting_sensors", "conflicting_sources", "partial_transition_conflict"],
+      "title": "Ambiguous state reason",
+      "description": "Machine-readable reason why state sources disagreed without a trustworthy winner.",
+      "examples": ["conflicting_sensors", "conflicting_sources"]
+    },
+    "__schema28": {
+      "minItems": 2,
+      "type": "array",
+      "items": { "$ref": "#/$defs/GarageDoorPosition" },
+      "description": "At least two conflicting candidate observations reported by independent sources."
+    },
+    "GarageDoorPosition": {
+      "type": "string",
+      "enum": [
+        "open",
+        "closed",
+        "opening",
+        "closing",
+        "stopped_or_partial",
+        "unavailable",
+        "unknown"
+      ],
+      "title": "Garage door position vocabulary",
+      "description": "Full 7-state garage-door observation vocabulary covering physical positions plus non-established (`unknown`) and unreachable (`unavailable`) states.",
+      "x-agent-guidance": "Never treat \"unknown\", \"unavailable\", or \"stopped_or_partial\" as \"closed\".",
+      "examples": ["closed", "open", "stopped_or_partial", "unavailable", "unknown"]
+    },
+    "__schema29": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Explanation of the conflicting readings.",
+      "examples": ["Reed switch reports closed while tilt sensor reports open."]
+    },
+    "__schema30": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when the conflict was detected.",
+      "examples": ["2026-08-06T12:00:05Z"]
+    },
+    "ResponseMeta": {
+      "type": "object",
+      "properties": {
+        "operation_id": { "$ref": "#/$defs/__schema31" },
+        "request_id": { "$ref": "#/$defs/CorrelationId" },
+        "correlation_id": { "$ref": "#/$defs/CorrelationId" },
+        "causation_id": { "$ref": "#/$defs/__schema32" },
+        "generated_at": { "$ref": "#/$defs/__schema33" },
+        "schema_version": { "$ref": "#/$defs/__schema34" },
+        "query_model_version": { "$ref": "#/$defs/__schema36" },
+        "warnings": { "$ref": "#/$defs/__schema37" }
+      },
+      "required": [
+        "operation_id",
+        "request_id",
+        "correlation_id",
+        "generated_at",
+        "schema_version",
+        "warnings"
+      ],
+      "additionalProperties": false,
+      "title": "Response envelope metadata",
+      "description": "Correlation, versioning, and typed warning metadata carried on every response.",
+      "examples": [
+        {
+          "operation_id": "garage.getDoorState",
+          "request_id": "req-01j0000000000000000000001",
+          "correlation_id": "corr-01j0000000000000000000001",
+          "generated_at": "2026-08-06T12:00:01Z",
+          "schema_version": "1.0.0",
+          "warnings": []
+        }
+      ]
+    },
+    "__schema31": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable operation catalog identifier that produced this response.",
+      "examples": ["garage.getDoorState"]
+    },
+    "CorrelationId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "title": "Correlation identifier",
+      "description": "Opaque, safe identifier used to join requests, authorization decisions, and durable audit records across trust boundaries.",
+      "examples": ["corr-01j0000000000000000000001"]
+    },
+    "__schema32": {
+      "description": "Optional causation identifier propagated from the request context.",
+      "examples": ["evt-01j0000000000000000000001"],
+      "$ref": "#/$defs/CorrelationId"
+    },
+    "__schema33": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when the response envelope was produced.",
+      "examples": ["2026-08-06T12:00:01Z"]
+    },
+    "__schema34": {
+      "description": "Exact semantic version of the response contract schema.",
+      "examples": ["1.0.0"],
+      "$ref": "#/$defs/__schema35"
+    },
+    "__schema35": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$"
+    },
+    "__schema36": {
+      "description": "Exact semantic version of the query model when a collection query ran.",
+      "examples": ["1.0.0"],
+      "$ref": "#/$defs/__schema35"
+    },
+    "__schema37": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ResponseWarning" },
+      "description": "Typed warnings surfaced to the caller; empty array when no degradation or staleness occurred."
+    },
+    "ResponseWarning": {
+      "type": "object",
+      "properties": {
+        "code": { "$ref": "#/$defs/WarningCode" },
+        "message": { "$ref": "#/$defs/__schema38" },
+        "resource_id": { "$ref": "#/$defs/__schema39" },
+        "dependency": { "$ref": "#/$defs/__schema40" }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false,
+      "title": "Response warning item",
+      "description": "Typed warning carried in response envelope metadata to prohibit silent degradation.",
+      "examples": [
+        {
+          "code": "freshness.stale",
+          "message": "Observation is older than the configured freshness budget.",
+          "resource_id": "door:garage-main"
+        }
+      ]
+    },
+    "WarningCode": {
+      "type": "string",
+      "enum": [
+        "freshness.stale",
+        "state.unavailable",
+        "state.unknown",
+        "state.ambiguous",
+        "degraded.mode_active",
+        "audit.buffered"
+      ],
+      "title": "Response warning code",
+      "description": "Machine-readable warning code surfacing non-silent staleness, unavailability, or degraded state (ADR-0009, ADR-0012 §14).",
+      "examples": ["freshness.stale", "state.unavailable"]
+    },
+    "__schema38": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable warning message.",
+      "examples": ["Observation is older than the configured freshness budget."]
+    },
+    "__schema39": {
+      "description": "Optional platform resource identifier affected by this warning.",
+      "examples": ["door:garage-main"],
+      "$ref": "#/$defs/PlatformResourceId"
+    },
+    "__schema40": {
+      "description": "Optional named dependency associated with this warning.",
+      "examples": ["device-state-adapter"],
+      "$ref": "#/$defs/__schema41"
+    },
+    "__schema41": { "type": "string", "minLength": 1 },
+    "GarageDoorStateCollectionResponse": {
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "#/$defs/__schema42" },
+        "data": { "$ref": "#/$defs/__schema43" },
+        "page": { "$ref": "#/$defs/PageInfo" },
+        "query": { "$ref": "#/$defs/AppliedQueryEcho" },
+        "meta": { "$ref": "#/$defs/ResponseMeta" }
+      },
+      "required": ["kind", "data", "page", "query", "meta"],
+      "additionalProperties": false,
+      "title": "Garage door state collection response",
+      "description": "Cursor-paginated collection response envelope carrying GarageDoorStateOutcome items.",
+      "examples": [
+        {
+          "kind": "collection",
+          "data": [
+            {
+              "outcome": "known",
+              "resource": {
+                "kind": "device",
+                "id": "door:garage-main",
+                "sensitivity": "household-sensitive",
+                "home_id": "home:primary",
+                "area_id": "area:garage",
+                "capability_class": "capability:garage_door"
+              },
+              "value": { "position": "closed" },
+              "freshness": {
+                "status": "fresh",
+                "observed_at": "2026-08-06T12:00:00Z",
+                "received_at": "2026-08-06T12:00:01Z",
+                "max_age_seconds": 60
+              }
+            }
+          ],
+          "page": {
+            "has_next_page": false,
+            "has_previous_page": false,
+            "start_cursor": "Y3Vyc29yX3YxXzAwMDE",
+            "end_cursor": "Y3Vyc29yX3YxXzAwMDE",
+            "page_size": 20,
+            "count": { "mode": "none" }
+          },
+          "query": {
+            "filters": [],
+            "sort": [
+              { "field": "observed_at", "direction": "desc" },
+              { "field": "id", "direction": "asc" }
+            ],
+            "default_sort_applied": true,
+            "fields": ["id", "area_id", "outcome", "position", "freshness_status", "observed_at"],
+            "includes": []
+          },
+          "meta": {
+            "operation_id": "garage.getDoorState",
+            "request_id": "req-01j0000000000000000000001",
+            "correlation_id": "corr-01j0000000000000000000001",
+            "generated_at": "2026-08-06T12:00:01Z",
+            "schema_version": "1.0.0",
+            "warnings": [],
+            "query_model_version": "1.0.0"
+          }
+        }
+      ]
+    },
+    "__schema42": {
+      "type": "string",
+      "const": "collection",
+      "description": "Response envelope discriminator for a cursor-paginated collection.",
+      "examples": ["collection"]
+    },
+    "__schema43": { "type": "array", "items": { "$ref": "#/$defs/GarageDoorStateOutcome" } },
+    "PageInfo": {
+      "type": "object",
+      "properties": {
+        "has_next_page": { "$ref": "#/$defs/__schema44" },
+        "has_previous_page": { "$ref": "#/$defs/__schema45" },
+        "start_cursor": { "$ref": "#/$defs/__schema46" },
+        "end_cursor": { "$ref": "#/$defs/__schema47" },
+        "page_size": { "$ref": "#/$defs/__schema48" },
+        "count": { "$ref": "#/$defs/PageCount" }
+      },
+      "required": [
+        "has_next_page",
+        "has_previous_page",
+        "start_cursor",
+        "end_cursor",
+        "page_size",
+        "count"
+      ],
+      "additionalProperties": false,
+      "title": "Cursor pagination metadata",
+      "description": "Opaque cursor pagination descriptor with explicit count mode.",
+      "examples": [
+        {
+          "has_next_page": false,
+          "has_previous_page": false,
+          "start_cursor": "Y3Vyc29yX3YxXzAwMDE",
+          "end_cursor": "Y3Vyc29yX3YxXzAwMDE",
+          "page_size": 25,
+          "count": { "mode": "none" }
+        }
+      ]
+    },
+    "__schema44": {
+      "type": "boolean",
+      "description": "Whether a subsequent page exists under the active cursor query.",
+      "examples": [false]
+    },
+    "__schema45": {
+      "type": "boolean",
+      "description": "Whether a preceding page exists under the active cursor query.",
+      "examples": [false]
+    },
+    "__schema46": {
+      "anyOf": [{ "$ref": "#/$defs/OpaqueCursor" }, { "type": "null" }],
+      "description": "Opaque cursor for the first item in this page, or null when empty.",
+      "examples": ["Y3Vyc29yX3YxXzAwMDE"]
+    },
+    "OpaqueCursor": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{8,512}$",
+      "title": "Opaque pagination cursor",
+      "description": "Opaque cursor bound to normalized filters, sort, projection, and include context.",
+      "examples": ["Y3Vyc29yX3YxXzAwMDE"]
+    },
+    "__schema47": {
+      "anyOf": [{ "$ref": "#/$defs/OpaqueCursor" }, { "type": "null" }],
+      "description": "Opaque cursor for the last item in this page, or null when empty.",
+      "examples": ["Y3Vyc29yX3YxXzAwMDE"]
+    },
+    "__schema48": {
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991,
+      "description": "Maximum number of items requested for this page.",
+      "examples": [25]
+    },
+    "PageCount": {
+      "oneOf": [
+        { "$ref": "#/$defs/__schema49" },
+        { "$ref": "#/$defs/__schema51" },
+        { "$ref": "#/$defs/__schema54" }
+      ],
+      "title": "Collection page count",
+      "description": "Discriminated total-count descriptor distinguishing `none`, `exact`, and `estimated`.",
+      "examples": [{ "mode": "none" }, { "mode": "exact", "value": 2 }]
+    },
+    "__schema49": {
+      "type": "object",
+      "properties": { "mode": { "$ref": "#/$defs/__schema50" } },
+      "required": ["mode"],
+      "additionalProperties": false,
+      "title": "No count",
+      "description": "Total count omitted by default."
+    },
+    "__schema50": {
+      "type": "string",
+      "const": "none",
+      "description": "No total count was computed (default posture).",
+      "examples": ["none"]
+    },
+    "__schema51": {
+      "type": "object",
+      "properties": {
+        "mode": { "$ref": "#/$defs/__schema52" },
+        "value": { "$ref": "#/$defs/__schema53" }
+      },
+      "required": ["mode", "value"],
+      "additionalProperties": false,
+      "title": "Exact count",
+      "description": "Explicitly requested exact total count."
+    },
+    "__schema52": {
+      "type": "string",
+      "const": "exact",
+      "description": "Exact total count explicitly requested by caller.",
+      "examples": ["exact"]
+    },
+    "__schema53": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "Exact number of matching resources.",
+      "examples": [4]
+    },
+    "__schema54": {
+      "type": "object",
+      "properties": {
+        "mode": { "$ref": "#/$defs/__schema55" },
+        "value": { "$ref": "#/$defs/__schema56" }
+      },
+      "required": ["mode", "value"],
+      "additionalProperties": false,
+      "title": "Estimated count",
+      "description": "Explicitly requested estimated total count."
+    },
+    "__schema55": {
+      "type": "string",
+      "const": "estimated",
+      "description": "Estimated total count explicitly requested by caller.",
+      "examples": ["estimated"]
+    },
+    "__schema56": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "Estimated number of matching resources.",
+      "examples": [10]
+    },
+    "AppliedQueryEcho": {
+      "type": "object",
+      "properties": {
+        "filters": { "$ref": "#/$defs/__schema57" },
+        "sort": { "$ref": "#/$defs/__schema65" },
+        "default_sort_applied": { "$ref": "#/$defs/__schema68" },
+        "fields": { "$ref": "#/$defs/__schema69" },
+        "includes": { "$ref": "#/$defs/__schema71" }
+      },
+      "required": ["filters", "sort", "default_sort_applied", "fields", "includes"],
+      "additionalProperties": false,
+      "title": "Applied query echo",
+      "description": "Echo of the exact validated query AST executed for a collection response."
+    },
+    "__schema57": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/AppliedFilterEcho" },
+      "description": "Normalized filter clauses applied to the collection query."
+    },
+    "AppliedFilterEcho": {
+      "type": "object",
+      "properties": {
+        "field": { "$ref": "#/$defs/__schema58" },
+        "operator": { "$ref": "#/$defs/__schema59" },
+        "value": { "$ref": "#/$defs/__schema60" }
+      },
+      "required": ["field", "operator", "value"],
+      "additionalProperties": false,
+      "title": "Applied filter echo",
+      "description": "Echo of one validated filter clause actually executed."
+    },
+    "__schema58": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Declared resource field name the filter targeted.",
+      "examples": ["area_id"]
+    },
+    "__schema59": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Declared filter operator applied to the field.",
+      "examples": ["eq"]
+    },
+    "__schema60": {
+      "anyOf": [{ "$ref": "#/$defs/AppliedFilterScalar" }, { "$ref": "#/$defs/__schema64" }],
+      "description": "Normalized filter value applied to the query.",
+      "examples": ["area:garage"]
+    },
+    "AppliedFilterScalar": {
+      "anyOf": [
+        { "$ref": "#/$defs/__schema61" },
+        { "$ref": "#/$defs/__schema62" },
+        { "$ref": "#/$defs/__schema63" }
+      ],
+      "title": "Applied filter scalar value",
+      "description": "Scalar filter value echoed back in collection query metadata."
+    },
+    "__schema61": { "type": "string" },
+    "__schema62": { "type": "number" },
+    "__schema63": { "type": "boolean" },
+    "__schema64": {
+      "minItems": 1,
+      "type": "array",
+      "items": { "$ref": "#/$defs/AppliedFilterScalar" }
+    },
+    "__schema65": {
+      "minItems": 1,
+      "type": "array",
+      "items": { "$ref": "#/$defs/AppliedSortEcho" },
+      "description": "Applied sort clauses ending in the stable unique tie-breaker."
+    },
+    "AppliedSortEcho": {
+      "type": "object",
+      "properties": {
+        "field": { "$ref": "#/$defs/__schema66" },
+        "direction": { "$ref": "#/$defs/__schema67" }
+      },
+      "required": ["field", "direction"],
+      "additionalProperties": false,
+      "title": "Applied sort echo",
+      "description": "Echo of one validated sort clause actually executed."
+    },
+    "__schema66": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Declared sortable field name.",
+      "examples": ["id"]
+    },
+    "__schema67": {
+      "type": "string",
+      "enum": ["asc", "desc"],
+      "description": "Sort direction.",
+      "examples": ["asc"]
+    },
+    "__schema68": {
+      "type": "boolean",
+      "description": "Whether the module default sort was applied.",
+      "examples": [true]
+    },
+    "__schema69": {
+      "minItems": 1,
+      "type": "array",
+      "items": { "$ref": "#/$defs/__schema70" },
+      "description": "Declared projected fields returned for each item.",
+      "examples": [["id", "position"]]
+    },
+    "__schema70": { "type": "string", "minLength": 1 },
+    "__schema71": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/__schema72" },
+      "description": "Declared bounded includes applied to the query.",
+      "examples": [[]]
+    },
+    "__schema72": { "type": "string", "minLength": 1 },
+    "OperationAcceptedResponse": {
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "#/$defs/__schema73" },
+        "accepted_operation_id": { "$ref": "#/$defs/__schema74" },
+        "status": { "$ref": "#/$defs/__schema75" },
+        "poll_path": { "$ref": "#/$defs/__schema76" },
+        "accepted_at": { "$ref": "#/$defs/__schema77" },
+        "meta": { "$ref": "#/$defs/ResponseMeta" }
+      },
+      "required": ["kind", "accepted_operation_id", "status", "poll_path", "accepted_at", "meta"],
+      "additionalProperties": false,
+      "title": "Operation accepted response envelope",
+      "description": "Canonical asynchronous acceptance envelope returned instead of blocking synchronously on long-running work (ADR-0012 §14).",
+      "examples": [
+        {
+          "kind": "operation_accepted",
+          "accepted_operation_id": "op-01j0000000000000000000001",
+          "status": "accepted",
+          "poll_path": "/v1/operations/op-01j0000000000000000000001",
+          "accepted_at": "2026-08-06T12:00:01Z",
+          "meta": {
+            "operation_id": "household.diagnostics.refresh",
+            "request_id": "req-01j0000000000000000000001",
+            "correlation_id": "corr-01j0000000000000000000001",
+            "generated_at": "2026-08-06T12:00:01Z",
+            "schema_version": "1.0.0",
+            "warnings": []
+          }
+        }
+      ]
+    },
+    "__schema73": {
+      "type": "string",
+      "const": "operation_accepted",
+      "description": "Response envelope discriminator for accepted asynchronous work.",
+      "examples": ["operation_accepted"]
+    },
+    "__schema74": {
+      "description": "Unique identifier for tracking the accepted asynchronous operation.",
+      "examples": ["op-01j0000000000000000000001"],
+      "$ref": "#/$defs/CorrelationId"
+    },
+    "__schema75": {
+      "type": "string",
+      "enum": ["accepted", "queued", "in_progress"],
+      "description": "Initial observable status of the accepted asynchronous operation.",
+      "examples": ["accepted"]
+    },
+    "__schema76": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Relative API path where the caller may observe operation status.",
+      "examples": ["/v1/operations/op-01j0000000000000000000001"]
+    },
+    "__schema77": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when the operation was accepted.",
+      "examples": ["2026-08-06T12:00:01Z"]
+    }
+  }
+}

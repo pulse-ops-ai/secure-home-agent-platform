@@ -2,7 +2,9 @@
 
 Run event and evidence contracts.
 
-> **Status: package boundary only.** No event vocabulary — it arrives with the runner substrate.
+> **Status: runner event/evidence slice (L2/#51) and household audit/outcome slice (#28) implemented.**
+> Generated JSON Schemas are published under [`../../schemas/`](../../schemas/)
+> and verified by `corpus-equality.test.ts`.
 
 ## What belongs here
 
@@ -10,6 +12,10 @@ Run event and evidence contracts.
   disposition, adapter lifecycle transitions, termination reason.
 - The **evidence bundle** shape, identical across every adapter
   ([ADR-0003](../../docs/decisions/ADR-0003-use-framework-neutral-runner-profiles.md)).
+- The **household audit & outcome event** vocabulary (`household.authn.*`,
+  `household.authz.decided`, distinct `household.authz.binding_failure`,
+  `household.state.read`, `household.degraded.refused`) with mandatory attribution
+  and zero secret/payload slots (#28).
 - Stable, machine-readable dotted event names.
 
 ## What does not belong here
