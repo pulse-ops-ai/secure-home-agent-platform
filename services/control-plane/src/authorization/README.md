@@ -23,7 +23,7 @@ ADR-0008, ADR-0009).
 | `household-model.fga` | Canonical versioned (`1.0.0`) OpenFGA `schema 1.1` household authorization model DSL. |
 | `fga-model-validator.ts` | Self-contained, linear-time, prototype-safe OpenFGA `schema 1.1` DSL parser, structural validator, and household architectural invariant checker (verifying distinct `user`/`service`/`agent` types, explicit agent delegation, `not_expired` condition, zero coarse edge route types, zero wildcards, and zero privilege leaks to `autonomous_reader` or unprivileged `guest`). |
 | `model.ts` | Version constants (`HOUSEHOLD_AUTHORIZATION_MODEL_VERSION = '1.0.0'`), canonical DSL export verified byte-for-byte against `household-model.fga`, injective OpenFGA reference encoders (`encodeFgaId`, `fgaPrincipalRef`, `fgaResourceRef`), and closed `HOUSEHOLD_ACTION_CATALOG`. |
-| `household-authorization.port.ts` | Contract-aligned `HouseholdAuthorizationPort` strictly consuming `@secure-home/contracts`'s `AuthorizationDecisionRequest` and returning validated `AuthorizationDecision` (`permit` \| `deny` \| fail-closed `indeterminate`), strict payload/body/command/prototype rejection guard (`validateHouseholdAuthorizationRequest`), `FailClosedHouseholdAuthorizationPort`, and typed `AuthorizationAuditRecorder` seam (bridging bootstrap `AuditPort` and `#163`'s `HouseholdAuditSink`). |
+| `household-authorization.port.ts` | Contract-aligned `HouseholdAuthorizationPort` strictly consuming `@secure-home/contracts`'s `AuthorizationDecisionRequest` and returning validated `AuthorizationDecision` (`permit` \| `deny` \| fail-closed `indeterminate`), strict payload/body/command/prototype rejection guard (`validateHouseholdAuthorizationRequest`), `FailClosedHouseholdAuthorizationPort`, and typed `AuthorizationAuditRecorder` adapters for both bootstrap `AuditPort` (`createAuditPortAuthorizationRecorder`) and `#163`'s typed `HouseholdAuditSink` / `HouseholdAuditTrace` (`createHouseholdAuditSinkAuthorizationRecorder`, `createTraceAuthorizationAuditRecorder`). |
 | `reference-adapter.ts` | Deterministic, offline, zero-caching, `Map`/`Set`-backed OpenFGA tuple-graph evaluator directly interpreting the parsed `household-model.fga` AST with cycle detection, `not_expired(requested_at, expires_at)` condition evaluation, explicit 3-step agent delegation enforcement, autonomous-agent sensitive denial, and fault injection (`unavailable` \| `model_mismatch`). |
 | `fixtures.ts` | Synthetic offline garage-door slice and high-risk/sensitive resource tuple fixtures and request helpers. |
 | `authorization.port.ts` | Existing bootstrap `AuthorizationPort` and `FailClosedAuthorizationPort` (preserved intact for issue #26 and `HealthService`). |
@@ -53,9 +53,17 @@ ADR-0008, ADR-0009).
    `indeterminate` outcomes name `unavailable_dependency: "policy-decision-point"`,
    `isHouseholdAuthorizationPermit` returns `false`, and zero decisions are
    cached across calls.
-5. **Mandatory audit propagation (ADR-0005, ADR-0009):** Every `permit`, `deny`,
-   and `indeterminate` emits a correlated `AuthorizationAuditEntry` carrying
-   `policyModelVersion` and `decisionId` before returning; sink errors propagate.
+5. **Mandatory audit propagation & `#163` outage buffering (ADR-0005, ADR-0009):**
+   Every `permit`, `deny`, and `indeterminate` emits a correlated
+   `AuthorizationAuditEntry` carrying `policyModelVersion` and `decisionId`
+   before returning. `createHouseholdAuditSinkAuthorizationRecorder` and
+   `createTraceAuthorizationAuditRecorder` emit schema-validated
+   `@secure-home/events` `household.authz.decided` events to `HouseholdAuditSink`
+   (including `BufferedHouseholdAuditSink`), preserve causal `causation_id`
+   chaining and `agent_provenance`, surface `audit.buffered` warnings via
+   `onRecorded`, and propagate sink errors including `AuditBufferOverflowError`
+   fail-closed. Default NestJS DI (`FailClosedHouseholdAuthorizationPort`)
+   automatically emits to both `AuditPort` and `HOUSEHOLD_AUDIT_TOKENS.sink`.
 
 ## Related
 

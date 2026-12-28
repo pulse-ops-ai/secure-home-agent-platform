@@ -53,6 +53,8 @@ export {
   createAuditPortAuthorizationRecorder,
   createCompositeAuthorizationAuditRecorder,
   createFailClosedHouseholdAuthorizationPort,
+  createHouseholdAuditSinkAuthorizationRecorder,
+  createTraceAuthorizationAuditRecorder,
   FailClosedHouseholdAuthorizationPort,
   finalizeAuthorizationDecision,
   HouseholdAuthorizationValidationError,
@@ -64,6 +66,7 @@ export {
   type AuthorizationAuditEntry,
   type AuthorizationAuditRecorder,
   type FailClosedHouseholdAuthorizationOptions,
+  type HouseholdAuditSinkRecorderOptions,
   type HouseholdAuthorizationPort,
   type HouseholdAuthorizationValidationIssue,
 } from './household-authorization.port.js'

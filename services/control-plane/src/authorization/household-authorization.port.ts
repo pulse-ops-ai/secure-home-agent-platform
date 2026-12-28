@@ -10,7 +10,7 @@
  * reaching any authorization evaluator.
  */
 import { randomUUID } from 'node:crypto'
-import { Inject, Injectable } from '@nestjs/common'
+import { Inject, Injectable, Optional } from '@nestjs/common'
 import {
   type ActionCapabilityT,
   AUTHORIZATION_DECISION_ID,
@@ -26,8 +26,19 @@ import {
   type HouseholdPrincipalT,
   type HouseholdResourceRefT,
 } from '@secure-home/contracts'
+import { type AgentRunProvenanceT, type AuditBoundaryT } from '@secure-home/events'
 
-import { type AuditOutcome, type AuditPort } from '../audit/index.js'
+import {
+  type AuditClock,
+  type AuditEventIdGenerator,
+  type AuditOutcome,
+  type AuditPort,
+  type AuditRecordResult,
+  HOUSEHOLD_AUDIT_TOKENS,
+  HouseholdAuditEventFactory,
+  type HouseholdAuditSink,
+  type HouseholdAuditTrace,
+} from '../audit/index.js'
 import { CONTROL_PLANE_TOKENS } from '../tokens.js'
 import { HOUSEHOLD_AUTHORIZATION_MODEL_VERSION, parseStrictIsoTimestampMs } from './model.js'
 
@@ -480,6 +491,155 @@ export function createAuditPortAuthorizationRecorder(
   }
 }
 
+export interface HouseholdAuditSinkRecorderOptions {
+  /**
+   * Audit boundary tag recorded on each emitted `household.authz.decided`
+   * event (defaults to `entry.boundary`, `'policy_decision_point'`).
+   */
+  readonly boundary?: AuditBoundaryT
+  /**
+   * Optional agent run provenance (`run_id` + `profile`) attached to
+   * agent-initiated authorization audit events (ADR-0004, ADR-0006).
+   */
+  readonly agentProvenance?:
+    AgentRunProvenanceT | ((entry: AuthorizationAuditEntry) => AgentRunProvenanceT | undefined)
+  /**
+   * Optional per-decision `causation_id` override (otherwise derived from the
+   * active `HouseholdAuditTrace` or `entry.decision.correlation.causation_id`).
+   */
+  readonly causationId?: string | ((entry: AuthorizationAuditEntry) => string | undefined)
+  /**
+   * Optional per-request `HouseholdAuditTrace` (or dynamic resolver) to chain
+   * `causation_id` across `authn` -> `authz.decided` -> `state.read`.
+   */
+  readonly trace?:
+    HouseholdAuditTrace | ((entry: AuthorizationAuditEntry) => HouseholdAuditTrace | undefined)
+  /**
+   * Optional pre-configured `HouseholdAuditEventFactory` (monotonic IDs / clock).
+   */
+  readonly factory?: HouseholdAuditEventFactory
+  readonly clock?: AuditClock
+  readonly generateEventId?: AuditEventIdGenerator
+  /**
+   * Optional observer invoked after `sink.record(event)` succeeds, enabling
+   * callers to surface explicit `audit.buffered` degradation warnings
+   * (`result.status === 'buffered'`) per ADR-0009.
+   */
+  readonly onRecorded?: (result: AuditRecordResult, entry: AuthorizationAuditEntry) => void
+}
+
+function principalsMatch(a: HouseholdPrincipalT, b: HouseholdPrincipalT): boolean {
+  if (a.sub !== b.sub || a.principal_type !== b.principal_type || a.acting.kind !== b.acting.kind) {
+    return false
+  }
+  if (a.acting.kind === 'delegated' && b.acting.kind === 'delegated') {
+    return a.acting.sub === b.acting.sub
+  }
+  return true
+}
+
+/**
+ * Adapts a typed `#163` `HouseholdAuditSink` (such as
+ * `InMemoryHouseholdAuditSink` or `BufferedHouseholdAuditSink`) to
+ * `AuthorizationAuditRecorder`, emitting schema-validated
+ * `@secure-home/events` `household.authz.decided` events for every `permit`,
+ * `deny`, and fail-closed `indeterminate` decision.
+ *
+ * Sink failures (including `AuditSinkUnavailableError` and
+ * `AuditBufferOverflowError`) propagate fail-closed without swallowing.
+ */
+export function createHouseholdAuditSinkAuthorizationRecorder(
+  sink: HouseholdAuditSink,
+  options: HouseholdAuditSinkRecorderOptions = {},
+): AuthorizationAuditRecorder {
+  const factory =
+    options.factory ??
+    new HouseholdAuditEventFactory({
+      ...(options.clock !== undefined ? { clock: options.clock } : {}),
+      ...(options.generateEventId !== undefined
+        ? { generateEventId: options.generateEventId }
+        : {}),
+    })
+
+  return {
+    async recordDecision(entry: AuthorizationAuditEntry): Promise<void> {
+      const trace = typeof options.trace === 'function' ? options.trace(entry) : options.trace
+      const causationIdOverride =
+        typeof options.causationId === 'function' ? options.causationId(entry) : options.causationId
+      const agentProvenance =
+        typeof options.agentProvenance === 'function'
+          ? options.agentProvenance(entry)
+          : options.agentProvenance
+
+      const boundary = options.boundary ?? entry.boundary
+
+      let event
+      if (trace !== undefined) {
+        if (
+          trace.correlationId !== entry.correlationId ||
+          trace.requestId !== entry.requestId ||
+          !principalsMatch(trace.principal, entry.principal)
+        ) {
+          throw new Error(
+            'HouseholdAuditTrace correlation/principal context does not match authorization decision',
+          )
+        }
+        const effectiveCausationId =
+          causationIdOverride ??
+          (trace.currentCausationId === undefined ? entry.causationId : undefined)
+        event = trace.authzDecided({
+          outcome: entry.outcome,
+          decidingControl: entry.decidingControl,
+          reasonCode: entry.reasonCode,
+          decisionId: entry.decisionId,
+          action: entry.action,
+          resource: entry.resource,
+          boundary,
+          occurredAt: entry.decidedAt,
+          ...(entry.policyModelVersion !== undefined
+            ? { policyModelVersion: entry.policyModelVersion }
+            : {}),
+          ...(entry.unavailableDependency !== undefined
+            ? { unavailableDependency: entry.unavailableDependency }
+            : {}),
+          ...(effectiveCausationId !== undefined ? { causationId: effectiveCausationId } : {}),
+        })
+      } else {
+        event = factory.buildAuthzDecisionFromContract({
+          boundary,
+          principal: entry.principal,
+          ...(agentProvenance !== undefined ? { agentProvenance } : {}),
+          action: entry.action,
+          resource: entry.resource,
+          decision: entry.decision,
+          occurredAt: entry.decidedAt,
+          ...(causationIdOverride !== undefined ? { causationIdOverride } : {}),
+        })
+      }
+
+      const result = await sink.record(event)
+      options.onRecorded?.(result, entry)
+    },
+  }
+}
+
+/**
+ * Convenience helper binding a single per-request `HouseholdAuditTrace` and
+ * `HouseholdAuditSink` into an `AuthorizationAuditRecorder` so authorization
+ * decisions chain causally from prior authentication events into subsequent
+ * state-read or degraded-refusal audit records.
+ */
+export function createTraceAuthorizationAuditRecorder(
+  sink: HouseholdAuditSink,
+  trace: HouseholdAuditTrace,
+  options: Omit<HouseholdAuditSinkRecorderOptions, 'trace'> = {},
+): AuthorizationAuditRecorder {
+  return createHouseholdAuditSinkAuthorizationRecorder(sink, {
+    ...options,
+    trace,
+  })
+}
+
 /**
  * Composes multiple `AuthorizationAuditRecorder`s sequentially (for example,
  * bridging both bootstrap `AuditPort` and `#163`'s `HouseholdAuditSink`),
@@ -599,8 +759,18 @@ export class FailClosedHouseholdAuthorizationPort implements HouseholdAuthorizat
   private readonly auditRecorder: AuthorizationAuditRecorder
   private readonly clock: () => Date
 
-  public constructor(@Inject(CONTROL_PLANE_TOKENS.auditPort) auditPort: AuditPort) {
-    this.auditRecorder = createAuditPortAuthorizationRecorder(auditPort)
+  public constructor(
+    @Inject(CONTROL_PLANE_TOKENS.auditPort) auditPort: AuditPort,
+    @Optional() @Inject(HOUSEHOLD_AUDIT_TOKENS.sink) householdAuditSink?: HouseholdAuditSink,
+  ) {
+    const legacyRecorder = createAuditPortAuthorizationRecorder(auditPort)
+    this.auditRecorder =
+      householdAuditSink !== undefined
+        ? createCompositeAuthorizationAuditRecorder([
+            legacyRecorder,
+            createHouseholdAuditSinkAuthorizationRecorder(householdAuditSink),
+          ])
+        : legacyRecorder
     this.clock = () => new Date()
   }
 

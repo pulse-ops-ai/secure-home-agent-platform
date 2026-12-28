@@ -65,13 +65,16 @@ ADR-0005, ADR-0008, and ADR-0009:
   `not_expired` conditions (`requested_at < expires_at`), and separated
   read/actuation sensitivity relations — with zero coarse edge route types, zero
   public wildcards, and zero external `openfga` npm dependencies.
-- **Contract-aligned port & audit seam (`household-authorization.port.ts`):**
+- **Contract-aligned port & typed `#163` audit integration (`household-authorization.port.ts`):**
   Consumes strict `@secure-home/contracts` `AuthorizationDecisionRequest`
   (structurally rejecting request bodies, household payloads, device commands,
   credential fields, and prototype keys before evaluation), returns strictly
   validated `permit` / `deny` / fail-closed `indeterminate`
-  `AuthorizationDecision` values, and records correlated audit entries through
-  `AuthorizationAuditRecorder` (propagating sink failures).
+  `AuthorizationDecision` values, and emits schema-validated
+  `@secure-home/events` `household.authz.decided` events to `HouseholdAuditSink`
+  / `BufferedHouseholdAuditSink` / `HouseholdAuditTrace` (propagating sink and
+  `AuditBufferOverflowError` failures fail-closed) alongside backward-compatible
+  `AuditPort` recording.
 - **Deterministic offline reference adapter (`reference-adapter.ts`, `fixtures.ts`):**
   Pure `Map`/`Set`-backed, cycle-safe, zero-caching OpenFGA tuple evaluator
   directly interpreting the parsed `.fga` AST with fault injection

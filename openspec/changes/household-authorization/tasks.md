@@ -54,6 +54,6 @@ This section RECORDS external authorization. It can never create it.
   - **Paths:** `services/control-plane/src/authorization/index.ts`, `services/control-plane/src/authorization/README.md`, `services/control-plane/src/index.ts`, `services/control-plane/README.md`, `openspec/changes/household-authorization/**`
   - **Verification:** `OPENSPEC_TELEMETRY=0 pnpm exec openspec validate household-authorization --strict`
 
-- [x] **T6 — Full clean-`dist/` local validation suite**
-  - **Paths:** worktree-wide validation on `feat/household-authorization`
-  - **Verification:** clean `dist/`, `pnpm install --frozen-lockfile --prefer-offline`, deps/format/workspace/imports checks, build/lint/typecheck/test across contracts/errors/logging/control-plane, scaffold & secret scan, and Python conformance tests all pass
+- [x] **T6 — Direct typed `#163` `HouseholdAuditSink` / `HouseholdAuditTrace` / `BufferedHouseholdAuditSink` integration and full clean-`dist/` local validation suite**
+  - **Paths:** `services/control-plane/src/authorization/household-authorization.port.ts`, `services/control-plane/src/authorization/household-authorization.test.ts`, `services/control-plane/src/authorization/index.ts`, `services/control-plane/src/index.ts`, `services/control-plane/src/authorization/README.md`, `openspec/changes/household-authorization/**`
+  - **Verification:** clean `dist/`, `pnpm install --frozen-lockfile --prefer-offline`, deps/format/workspace/imports checks, build/lint/typecheck/test across `@secure-home/control-plane...`, `openspec validate household-authorization --strict`, scaffold & secret scan, and Python conformance tests all pass

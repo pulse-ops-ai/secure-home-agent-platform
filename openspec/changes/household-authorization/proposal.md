@@ -56,14 +56,18 @@ Extend `services/control-plane/src/authorization/` with:
    AST invariant verifier enforcing distinct principals, zero coarse edge route
    types, zero public wildcards, and zero privilege leaks to autonomous agents
    or unprivileged guests.
-3. **Contract-aligned `HouseholdAuthorizationPort` & typed audit seam (`household-authorization.port.ts`):**
+3. **Contract-aligned `HouseholdAuthorizationPort` & direct `#163` typed audit integration (`household-authorization.port.ts`):**
    Strictly validates `@secure-home/contracts` `AuthorizationDecisionRequest`
    (structurally rejecting request bodies, household payloads, device commands,
    credential fields, unknown keys, and prototype keys BEFORE evaluation),
    returns strictly validated `AuthorizationDecision` (`permit` | `deny` |
    fail-closed `indeterminate`), keeps `FailClosedHouseholdAuthorizationPort` as
-   the default NestJS binding, and records correlated audit entries via
-   `AuthorizationAuditRecorder` (propagating sink errors).
+   the default NestJS binding (wired to both `AuditPort` and
+   `HOUSEHOLD_AUDIT_TOKENS.sink`), and emits contract-validated
+   `@secure-home/events` `household.authz.decided` events through
+   `createHouseholdAuditSinkAuthorizationRecorder` /
+   `createTraceAuthorizationAuditRecorder` (propagating sink and
+   `AuditBufferOverflowError` failures fail-closed).
 4. **Deterministic offline reference adapter & fixtures (`reference-adapter.ts`, `fixtures.ts`):**
    Prototype-safe `Map`/`Set`-backed, cycle-safe, zero-caching OpenFGA tuple
    evaluator directly interpreting the parsed `.fga` AST with deterministic

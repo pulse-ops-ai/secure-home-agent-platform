@@ -137,13 +137,21 @@ before returning while propagating any audit sink failure.
   "policy-decision-point"`) or `verdict: "deny"` respectively
 - **AND** `isHouseholdAuthorizationPermit` evaluates to `false`
 
-#### Scenario: Every authorization decision emits a correlated audit record and propagates sink errors
+#### Scenario: Every authorization decision emits a correlated typed household.authz.decided audit record, buffers during outage, and propagates overflow/sink errors
 
-- **GIVEN** an `AuthorizationAuditRecorder` attached to a
-  `HouseholdAuthorizationPort`
+- **GIVEN** an `AuthorizationAuditRecorder` backed by `InMemoryHouseholdAuditSink`
+  or `BufferedHouseholdAuditSink` (`createHouseholdAuditSinkAuthorizationRecorder`
+  or `createTraceAuthorizationAuditRecorder`)
 - **WHEN** `permit`, `deny`, or `indeterminate` decisions are rendered
-- **THEN** each decision records `decisionId`, `requestId`, `correlationId`,
-  `principal`, `resource`, `policyModelVersion`, `decidingControl`,
-  `reasonCode`, and `unavailableDependency` (when indeterminate)
-- **AND** if the audit recorder rejects, `authorize()` rejects with that error
-  rather than silently returning a decision
+- **THEN** each decision emits a schema-validated `@secure-home/events`
+  `household.authz.decided` record carrying `decision_id`, `request_id`,
+  `correlation_id`, causal `causation_id`, `principal` (with delegated/autonomous
+  `acting`), optional `agent_provenance`, `resource`, `action`,
+  `policy_model_version`, `deciding_control`, `reason_code`, and
+  `unavailable_dependency` (when indeterminate)
+- **AND** during primary audit sink outage, `BufferedHouseholdAuditSink` buffers
+  events locally with an explicit `audit.buffered` warning and replays in strict
+  FIFO order on recovery with zero duplicates
+- **AND** if the audit sink rejects or local buffer overflows with
+  `AuditBufferOverflowError`, `authorize()` fails closed by propagating that
+  error rather than silently returning a decision

@@ -97,15 +97,21 @@ services/control-plane/src/authorization/
   tuple evaluation executes.
 - **Rationale:** Enforces ADR-0008 §2 structurally at the port boundary.
 
-### D5: Typed `AuthorizationAuditRecorder` seam with `AuditPort` adapter and composite fan-out
+### D5: Direct typed `#163` `HouseholdAuditSink` & `HouseholdAuditTrace` integration alongside backward-compatible `AuditPort`
 
-- **Decision:** Define `AuthorizationAuditRecorder` receiving a frozen
-  `AuthorizationAuditEntry` whose fields match both bootstrap `AuditPort` (via
-  `createAuditPortAuthorizationRecorder`) and `@secure-home/events`'s
-  `HouseholdAuthzDecidedEvent` (Track 3 #163), awaiting recording before return
-  and propagating all sink errors.
-- **Rationale:** Avoids adding `@secure-home/events` to `package.json` while
-  enabling zero-friction Track 3 integration.
+- **Decision:** Provide `createHouseholdAuditSinkAuthorizationRecorder(sink, options?)`
+  and `createTraceAuthorizationAuditRecorder(sink, trace, options?)` in
+  `household-authorization.port.ts` (unidirectional `authorization -> audit`
+  dependency, zero cycles), emitting schema-validated `@secure-home/events`
+  `household.authz.decided` events via `#163`'s `buildAuthzDecisionFromContract`
+  and `HouseholdAuditTrace.authzDecided`, surfacing `audit.buffered` results via
+  `onRecorded`, and propagating `AuditSinkUnavailableError` /
+  `AuditBufferOverflowError` fail-closed. Keep `createAuditPortAuthorizationRecorder`
+  intact and optionally inject `HOUSEHOLD_AUDIT_TOKENS.sink` into
+  `FailClosedHouseholdAuthorizationPort`.
+- **Rationale:** Satisfies ADR-0005 and ADR-0009 end-to-end with `#163`'s typed
+  audit and VPS-outage buffering pipeline while preserving 100% backward
+  compatibility with existing bootstrap callers.
 
 ## Decision Tables
 

@@ -1,12 +1,22 @@
 import { NestFactory } from '@nestjs/core'
 import { AuthorizationDecision } from '@secure-home/contracts'
+import { HouseholdAuditEvent } from '@secure-home/events'
 import { describe, expect, it, vi } from 'vitest'
 
 import {
+  AuditBufferOverflowError,
   type AuditPort,
   type AuditRecord,
   type AuditRecordInput,
+  type AuditRecordResult,
+  BufferedHouseholdAuditSink,
+  HOUSEHOLD_AUDIT_TOKENS,
+  HouseholdAuditEventFactory,
+  type HouseholdAuditSink,
+  InMemoryAuditBuffer,
   InMemoryAuditPort,
+  InMemoryHouseholdAuditSink,
+  orderAuditTrace,
 } from '../audit/index.js'
 import { CONTROL_PLANE_TOKENS } from '../tokens.js'
 import { AuthorizationModule } from './authorization.module.js'
@@ -29,6 +39,8 @@ import {
   createAuditPortAuthorizationRecorder,
   createCompositeAuthorizationAuditRecorder,
   createFailClosedHouseholdAuthorizationPort,
+  createHouseholdAuditSinkAuthorizationRecorder,
+  createTraceAuthorizationAuditRecorder,
   FailClosedHouseholdAuthorizationPort,
   type HouseholdAuthorizationPort,
   HouseholdAuthorizationValidationError,
@@ -1650,6 +1662,21 @@ describe('Structural payload/body/command/prototype rejection & audit integratio
       if (decision.verdict === 'indeterminate') {
         expect(decision.unavailable_dependency).toBe(POLICY_DECISION_POINT_DEPENDENCY)
       }
+
+      // Default NestJS DI also emits a contract-validated `household.authz.decided`
+      // (`indeterminate`) event into HOUSEHOLD_AUDIT_TOKENS.sink (#163 integration).
+      const auditSink = defaultCtx.get<HouseholdAuditSink>(HOUSEHOLD_AUDIT_TOKENS.sink)
+      const diAuditEvents = await auditSink.queryByCorrelationId('corr-fixture-0001')
+      expect(diAuditEvents).toHaveLength(1)
+      expect(diAuditEvents[0]).toMatchObject({
+        event_type: 'household.authz.decided',
+        outcome: 'indeterminate',
+        decision_id: decision.decision_id,
+        deciding_control: 'authorization',
+        reason_code: 'dependency_unavailable',
+        unavailable_dependency: POLICY_DECISION_POINT_DEPENDENCY,
+        policy_model_version: '1.0.0',
+      })
     } finally {
       await defaultCtx.close()
     }
@@ -1686,5 +1713,378 @@ describe('Structural payload/body/command/prototype rejection & audit integratio
     } finally {
       await optInCtx.close()
     }
+  })
+})
+
+describe('Direct typed #163 HouseholdAuditSink & outage buffering integration', () => {
+  const sampleAgentProvenance = {
+    run_id: 'run-01j0000000000000000000001',
+    profile: {
+      name: 'household-garage-reader',
+      version: '1.0.0',
+      digest: 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    },
+  } as const
+
+  it('emits schema-validated household.authz.decided events to InMemoryHouseholdAuditSink for permit, deny (unauthorized/expired guest/rogue agent), and fail-closed indeterminate', async () => {
+    const sink = new InMemoryHouseholdAuditSink()
+    const recorder = createHouseholdAuditSinkAuthorizationRecorder(sink, {
+      agentProvenance: (entry) =>
+        entry.principal.principal_type === 'agent' ? sampleAgentProvenance : undefined,
+    })
+    const adapter = new OpenFgaReferenceAuthorizationAdapter({
+      tuples: HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+      auditRecorder: recorder,
+      clock: FIXED_CLOCK,
+    })
+
+    // 1. Delegated agent permit with agent_provenance
+    const permitDecision = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        correlation: {
+          request_id: 'req-163-permit',
+          correlation_id: 'corr-163-suite',
+          causation_id: 'evt-163-authn-1',
+        },
+      }),
+    )
+
+    // 2. Unauthorized neighbor deny
+    const neighborDeny = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.neighbor,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        correlation: {
+          request_id: 'req-163-neighbor',
+          correlation_id: 'corr-163-suite',
+        },
+      }),
+    )
+
+    // 3. Expired guest deny
+    const expiredGuestDeny = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.guestExpired,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        correlation: {
+          request_id: 'req-163-guest',
+          correlation_id: 'corr-163-suite',
+        },
+      }),
+    )
+
+    // 4. Rogue/undelegated agent deny
+    const rogueDeny = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentRogue,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        correlation: {
+          request_id: 'req-163-rogue',
+          correlation_id: 'corr-163-suite',
+          causation_id: 'evt-163-authn-4',
+        },
+      }),
+    )
+
+    // 5. PDP unavailable indeterminate
+    adapter.setAvailability('unavailable')
+    const unavailableIndeterminate = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.homeowner,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        correlation: {
+          request_id: 'req-163-unavail',
+          correlation_id: 'corr-163-suite',
+        },
+      }),
+    )
+
+    // 6. PDP model_mismatch indeterminate
+    adapter.setAvailability('model_mismatch')
+    const mismatchIndeterminate = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.homeowner,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        correlation: {
+          request_id: 'req-163-mismatch',
+          correlation_id: 'corr-163-suite',
+        },
+      }),
+    )
+
+    // 7. FailClosedHouseholdAuthorizationPort indeterminate
+    const failClosed = createFailClosedHouseholdAuthorizationPort({
+      auditRecorder: recorder,
+      clock: FIXED_CLOCK,
+    })
+    const failClosedIndeterminate = await failClosed.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.homeowner,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        correlation: {
+          request_id: 'req-163-failclosed',
+          correlation_id: 'corr-163-suite',
+        },
+      }),
+    )
+
+    const emitted = await sink.queryByCorrelationId('corr-163-suite')
+    expect(emitted).toHaveLength(7)
+
+    // Every emitted event strictly validates against `@secure-home/events` HouseholdAuditEvent
+    for (const evt of emitted) {
+      expect(HouseholdAuditEvent.parse(evt)).toEqual(evt)
+      expect(evt.event_type).toBe('household.authz.decided')
+      expect(evt.correlation_id).toBe('corr-163-suite')
+      expect(evt.boundary).toBe('policy_decision_point')
+    }
+
+    expect(emitted[0]).toMatchObject({
+      outcome: 'permitted',
+      decision_id: permitDecision.decision_id,
+      request_id: 'req-163-permit',
+      causation_id: 'evt-163-authn-1',
+      principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
+      agent_provenance: sampleAgentProvenance,
+      action: 'household.garage.read',
+      resource: FIXTURE_RESOURCES.garageMain,
+      deciding_control: 'authorization',
+      reason_code: 'relationship_permitted',
+      policy_model_version: '1.0.0',
+    })
+    expect(emitted[1]).toMatchObject({
+      outcome: 'denied',
+      decision_id: neighborDeny.decision_id,
+      principal: FIXTURE_PRINCIPALS.neighbor,
+      reason_code: 'relationship_denied',
+    })
+    expect(emitted[2]).toMatchObject({
+      outcome: 'denied',
+      decision_id: expiredGuestDeny.decision_id,
+      principal: FIXTURE_PRINCIPALS.guestExpired,
+      reason_code: 'relationship_denied',
+    })
+    expect(emitted[3]).toMatchObject({
+      outcome: 'denied',
+      decision_id: rogueDeny.decision_id,
+      principal: FIXTURE_PRINCIPALS.agentRogue,
+      agent_provenance: sampleAgentProvenance,
+      reason_code: 'delegation_missing',
+    })
+    expect(emitted[4]).toMatchObject({
+      outcome: 'indeterminate',
+      decision_id: unavailableIndeterminate.decision_id,
+      reason_code: 'dependency_unavailable',
+      unavailable_dependency: POLICY_DECISION_POINT_DEPENDENCY,
+    })
+    expect(emitted[5]).toMatchObject({
+      outcome: 'indeterminate',
+      decision_id: mismatchIndeterminate.decision_id,
+      reason_code: 'policy_model_incompatible',
+      unavailable_dependency: POLICY_DECISION_POINT_DEPENDENCY,
+    })
+    expect(emitted[6]).toMatchObject({
+      outcome: 'indeterminate',
+      decision_id: failClosedIndeterminate.decision_id,
+      reason_code: 'dependency_unavailable',
+      unavailable_dependency: POLICY_DECISION_POINT_DEPENDENCY,
+    })
+  })
+
+  it('chains per-request HouseholdAuditTrace causation_id across authn -> authz.decided -> state.read and rejects mismatched traces', async () => {
+    const sink = new InMemoryHouseholdAuditSink()
+    const factory = new HouseholdAuditEventFactory({ clock: FIXED_CLOCK })
+    const trace = factory.startTrace({
+      requestId: 'req-trace-1',
+      correlationId: 'corr-trace-1',
+      principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
+      agentProvenance: sampleAgentProvenance,
+    })
+
+    const authnEvent = trace.authnSucceeded()
+    await sink.record(authnEvent)
+
+    const adapter = new OpenFgaReferenceAuthorizationAdapter({
+      tuples: HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+      auditRecorder: createTraceAuthorizationAuditRecorder(sink, trace),
+      clock: FIXED_CLOCK,
+    })
+
+    const decision = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        correlation: {
+          request_id: 'req-trace-1',
+          correlation_id: 'corr-trace-1',
+        },
+      }),
+    )
+    expect(isHouseholdAuthorizationPermit(decision)).toBe(true)
+
+    const stateReadEvent = trace.stateRead({
+      operationId: 'garage.getDoorState',
+      resource: FIXTURE_RESOURCES.garageMain,
+      stateOutcome: 'known',
+      freshnessStatus: 'fresh',
+      decisionId: decision.decision_id,
+    })
+    await sink.record(stateReadEvent)
+
+    const ordered = orderAuditTrace(await sink.queryByCorrelationId('corr-trace-1'))
+    expect(ordered).toHaveLength(3)
+    expect(ordered.map((e) => e.event_type)).toEqual([
+      'household.authn.succeeded',
+      'household.authz.decided',
+      'household.state.read',
+    ])
+    const authzEvent = ordered[1]
+    expect(authzEvent?.causation_id).toBe(authnEvent.event_id)
+    expect(ordered[2]?.causation_id).toBe(authzEvent?.event_id)
+
+    // Mismatched correlation/principal on bound trace fails closed rather than mis-attributing
+    await expect(
+      adapter.authorize(
+        createHouseholdAuthorizationRequest({
+          principal: FIXTURE_PRINCIPALS.homeowner,
+          action: 'household.garage.read',
+          resource: FIXTURE_RESOURCES.garageMain,
+          correlation: {
+            request_id: 'req-trace-1',
+            correlation_id: 'corr-trace-1',
+          },
+        }),
+      ),
+    ).rejects.toThrow(/does not match authorization decision/)
+  })
+
+  it('buffers household.authz.decided locally with audit.buffered warning during primary outage, replays FIFO without duplicates on recovery, and fails closed on AuditBufferOverflowError', async () => {
+    const primary = new InMemoryHouseholdAuditSink({ dependencyName: 'vps-audit-primary' })
+    const buffer = new InMemoryAuditBuffer({ maxCapacity: 2 })
+    const bufferedSink = new BufferedHouseholdAuditSink({
+      primary,
+      buffer,
+      dependencyName: 'vps-audit-primary',
+    })
+
+    const observedResults: AuditRecordResult[] = []
+    const recorder = createHouseholdAuditSinkAuthorizationRecorder(bufferedSink, {
+      onRecorded: (result) => {
+        observedResults.push(result)
+      },
+    })
+
+    const adapter = new OpenFgaReferenceAuthorizationAdapter({
+      tuples: HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+      auditRecorder: recorder,
+      clock: FIXED_CLOCK,
+    })
+
+    // Simulate primary VPS audit sink outage
+    primary.simulateOutage('VPS tailnet unreachable', 'vps_down')
+
+    // Event 1 buffered
+    const first = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.homeowner,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        correlation: { request_id: 'req-buf-1', correlation_id: 'corr-buf-1' },
+      }),
+    )
+    expect(isHouseholdAuthorizationPermit(first)).toBe(true)
+
+    // Event 2 buffered (buffer now at capacity 2/2)
+    const second = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.neighbor,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        correlation: { request_id: 'req-buf-2', correlation_id: 'corr-buf-1' },
+      }),
+    )
+    expect(second.verdict).toBe('deny')
+
+    expect(observedResults).toHaveLength(2)
+    expect(observedResults[0]).toMatchObject({
+      status: 'buffered',
+      warning: 'audit.buffered',
+      bufferedCount: 1,
+      bufferCapacity: 2,
+      unavailableDependency: 'vps-audit-primary',
+    })
+    expect(observedResults[1]).toMatchObject({
+      status: 'buffered',
+      warning: 'audit.buffered',
+      bufferedCount: 2,
+      bufferCapacity: 2,
+    })
+
+    const degradedHealth = await bufferedSink.getHealth()
+    expect(degradedHealth.status).toBe('unavailable')
+    expect(degradedHealth.warning?.code).toBe('audit.buffered')
+
+    // Event 3 while buffer is full (2/2) -> MUST fail closed with AuditBufferOverflowError!
+    await expect(
+      adapter.authorize(
+        createHouseholdAuthorizationRequest({
+          principal: FIXTURE_PRINCIPALS.homeowner,
+          action: 'household.garage.read',
+          resource: FIXTURE_RESOURCES.garageMain,
+          correlation: { request_id: 'req-buf-3', correlation_id: 'corr-buf-1' },
+        }),
+      ),
+    ).rejects.toThrow(AuditBufferOverflowError)
+
+    // FailClosedHouseholdAuthorizationPort also propagates AuditBufferOverflowError fail-closed
+    const failClosed = createFailClosedHouseholdAuthorizationPort({
+      auditRecorder: recorder,
+      clock: FIXED_CLOCK,
+    })
+    await expect(
+      failClosed.authorize(
+        createHouseholdAuthorizationRequest({
+          principal: FIXTURE_PRINCIPALS.homeowner,
+          action: 'household.garage.read',
+          resource: FIXTURE_RESOURCES.garageMain,
+          correlation: { request_id: 'req-buf-4', correlation_id: 'corr-buf-1' },
+        }),
+      ),
+    ).rejects.toThrow(AuditBufferOverflowError)
+
+    // Restore primary sink and flush -> strict FIFO replay with zero duplicates
+    primary.restore()
+    const drain = await bufferedSink.flushBuffer()
+    expect(drain.flushedCount).toBe(2)
+    expect(drain.remainingCount).toBe(0)
+    expect(drain.stoppedByOutage).toBe(false)
+
+    // Second flush is an idempotent no-op
+    const secondDrain = await bufferedSink.flushBuffer()
+    expect(secondDrain.flushedCount).toBe(0)
+
+    const replayed = await primary.queryByCorrelationId('corr-buf-1')
+    expect(replayed).toHaveLength(2)
+    expect(replayed[0]).toMatchObject({
+      request_id: 'req-buf-1',
+      decision_id: first.decision_id,
+      outcome: 'permitted',
+    })
+    expect(replayed[1]).toMatchObject({
+      request_id: 'req-buf-2',
+      decision_id: second.decision_id,
+      outcome: 'denied',
+    })
+    expect((await bufferedSink.getHealth()).status).toBe('healthy')
   })
 })
