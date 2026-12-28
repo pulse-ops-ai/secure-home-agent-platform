@@ -7,6 +7,11 @@
  */
 import { z } from 'zod'
 import { ProblemDetails } from '@secure-home/contracts'
+import {
+  createQueryInputSchema,
+  describeProjectionMetadata,
+  type ProjectionResourceMetadata,
+} from '@secure-home/query-model'
 import type { OperationCatalog } from './catalog.js'
 import { extractPathParams, HTTP_METHODS, type AnyOperationContract } from './operation.js'
 
@@ -58,6 +63,7 @@ export interface OpenApiOperationObject {
   readonly 'x-audit': Readonly<Record<string, unknown>>
   readonly 'x-degraded-mode': Readonly<Record<string, unknown>>
   readonly 'x-mcp': Readonly<Record<string, unknown>>
+  readonly 'x-query-capabilities'?: ProjectionResourceMetadata
 }
 
 export interface ProjectedOpenApiDocument {
@@ -194,6 +200,50 @@ const hoistSchema = (
   return rootBody
 }
 
+const unwrapOptionalSchema = (
+  schema: z.ZodType,
+): { readonly inner: z.ZodType; readonly required: boolean; readonly description?: string } => {
+  const outerMeta = schema.meta()
+  const outerDesc = typeof outerMeta?.description === 'string' ? outerMeta.description : undefined
+
+  if (schema instanceof z.ZodOptional) {
+    const inner = schema.unwrap() as z.ZodType
+    const innerMeta = inner.meta()
+    const innerDesc = typeof innerMeta?.description === 'string' ? innerMeta.description : undefined
+    return {
+      inner,
+      required: false,
+      ...(outerDesc !== undefined
+        ? { description: outerDesc }
+        : innerDesc !== undefined
+          ? { description: innerDesc }
+          : {}),
+    }
+  }
+
+  if (schema instanceof z.ZodDefault) {
+    const inner = schema.unwrap() as z.ZodType
+    const innerMeta = inner.meta()
+    const innerDesc = typeof innerMeta?.description === 'string' ? innerMeta.description : undefined
+    return {
+      inner,
+      required: false,
+      ...(outerDesc !== undefined
+        ? { description: outerDesc }
+        : innerDesc !== undefined
+          ? { description: innerDesc }
+          : {}),
+    }
+  }
+
+  const required = !schema.safeParse(undefined).success
+  return {
+    inner: schema,
+    required,
+    ...(outerDesc !== undefined ? { description: outerDesc } : {}),
+  }
+}
+
 const projectParameters = (
   op: AnyOperationContract,
   components: Map<string, Record<string, unknown>>,
@@ -219,15 +269,36 @@ const projectParameters = (
     }
   }
 
-  if (op.query !== undefined) {
-    const querySchema = hoistSchema(op.query, `${prefix}_query`, components)
-    parameters.push({
-      name: 'query',
-      in: 'query',
-      required: false,
-      description: 'Validated query AST parameters.',
-      schema: querySchema,
-    })
+  const effectiveQuerySchema =
+    op.query ?? (op.projection !== undefined ? createQueryInputSchema(op.projection) : undefined)
+
+  if (effectiveQuerySchema !== undefined) {
+    if (effectiveQuerySchema instanceof z.ZodObject) {
+      for (const paramName of Object.keys(effectiveQuerySchema.shape)) {
+        assertSafeDictionaryKey(paramName, 'query parameter name')
+        if (!Object.hasOwn(effectiveQuerySchema.shape, paramName)) continue
+        const rawFieldSchema = effectiveQuerySchema.shape[paramName] as z.ZodType | undefined
+        if (!rawFieldSchema) continue
+        const { inner, required, description } = unwrapOptionalSchema(rawFieldSchema)
+        const schemaRef = hoistSchema(inner, `${prefix}_query_${paramName}`, components)
+        parameters.push({
+          name: paramName,
+          in: 'query',
+          required,
+          ...(description !== undefined ? { description } : {}),
+          schema: schemaRef,
+        })
+      }
+    } else {
+      const hoistedQuery = hoistSchema(effectiveQuerySchema, `${prefix}_query`, components)
+      parameters.push({
+        name: 'query',
+        in: 'query',
+        required: false,
+        description: 'Validated query AST parameters.',
+        schema: hoistedQuery,
+      })
+    }
   }
 
   return parameters
@@ -330,6 +401,9 @@ export const projectOpenApiDocument = (
       'x-audit': op.audit as unknown as Readonly<Record<string, unknown>>,
       'x-degraded-mode': op.degradedMode as unknown as Readonly<Record<string, unknown>>,
       'x-mcp': op.mcp as unknown as Readonly<Record<string, unknown>>,
+      ...(op.projection !== undefined
+        ? { 'x-query-capabilities': describeProjectionMetadata(op.projection) }
+        : {}),
     })
   }
 
@@ -426,6 +500,15 @@ export const validateProjectedOpenApiDocument = (
         violations.push(`${method.toUpperCase()} ${path} illegally carries a requestBody`)
       }
 
+      const seenParams = new Set<string>()
+      for (const p of op.parameters ?? []) {
+        const paramKey = `${p.in}:${p.name}`
+        if (seenParams.has(paramKey)) {
+          violations.push(`${op.operationId}: duplicate ${p.in} parameter "${p.name}"`)
+        }
+        seenParams.add(paramKey)
+      }
+
       const pathParams = (op.parameters ?? []).filter((p) => p.in === 'path')
       const pathParamNames = new Set(pathParams.map((p) => p.name))
       for (const p of pathParams) {
@@ -454,6 +537,12 @@ export const validateProjectedOpenApiDocument = (
       validateSchemaExamples(`${op.operationId}.params`, op.params, violations)
     if (op.query !== undefined)
       validateSchemaExamples(`${op.operationId}.query`, op.query, violations)
+    else if (op.projection !== undefined)
+      validateSchemaExamples(
+        `${op.operationId}.projection`,
+        createQueryInputSchema(op.projection),
+        violations,
+      )
     if (op.body !== undefined) validateSchemaExamples(`${op.operationId}.body`, op.body, violations)
     validateSchemaExamples(`${op.operationId}.response`, op.response, violations)
   }

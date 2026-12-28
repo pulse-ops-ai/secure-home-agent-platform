@@ -10,7 +10,7 @@ import { SemVer } from '../primitives/index.js'
 import { HouseholdResourceRef } from './resource.js'
 
 export const HOUSEHOLD_STATE_ID = 'household-state' as const
-export const HOUSEHOLD_STATE_VERSION = '1.0.0' as const
+export const HOUSEHOLD_STATE_VERSION = '2.0.0' as const
 
 export const GARAGE_DOOR_KNOWN_POSITIONS = [
   'open',
@@ -160,6 +160,32 @@ export interface StateOutcomeMeta {
   readonly 'x-sensitivity'?: string
   readonly 'x-agent-guidance'?: string
   readonly [key: string]: unknown
+}
+
+const canonicalCandidateKey = (value: unknown): string => {
+  if (value === undefined) {
+    return 'undefined'
+  }
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalCandidateKey(item)).join(',')}]`
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalCandidateKey(v)}`).join(',')}}`
+}
+
+const hasAllDistinctCandidates = (items: readonly unknown[]): boolean => {
+  const seen = new Set<string>()
+  for (const item of items) {
+    const key = canonicalCandidateKey(item)
+    if (seen.has(key)) return false
+    seen.add(key)
+  }
+  return seen.size >= 2
 }
 
 /**
@@ -323,10 +349,18 @@ export const createHouseholdStateOutcomeSchema = <
           }),
           resource: HouseholdResourceRef,
           reason_code: AmbiguousStateReason,
-          candidate_states: z.array(candidateSchema).min(2).meta({
-            description:
-              'At least two conflicting candidate observations reported by independent sources.',
-          }),
+          candidate_states: z
+            .array(candidateSchema)
+            .min(2)
+            .refine(hasAllDistinctCandidates, {
+              message:
+                'Ambiguous outcome requires at least two distinct candidate states without duplicates.',
+            })
+            .meta({
+              uniqueItems: true,
+              description:
+                'At least two distinct conflicting candidate observations reported by independent sources.',
+            }),
           detail: z
             .string()
             .min(1)
@@ -358,7 +392,7 @@ const EXAMPLE_GARAGE_RESOURCE = {
 
 export const GarageDoorStateOutcome = createHouseholdStateOutcomeSchema(
   GarageDoorKnownValue,
-  GarageDoorPosition,
+  GarageDoorKnownPosition,
   {
     id: 'GarageDoorStateOutcome',
     title: 'Garage door state outcome',

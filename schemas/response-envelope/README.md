@@ -3,7 +3,7 @@
 The canonical schema for non-error **API response envelopes**:
 `ResourceResponse`, `CollectionResponse`, and `OperationAcceptedResponse`.
 
-> **Status: `1.0.0.json` generated** from the authored Zod contract in
+> **Status: `1.0.0.json` (superseded, retained) and `2.0.0.json` (current) generated** from the authored Zod contract in
 > [`packages/contracts`](../../packages/contracts/) (`household-domain-contracts`,
 > Issue #28) — regenerate via `pnpm --filter @secure-home/contracts run generate`;
 > never hand-edit. The `$id` embeds the exact contract version and is recorded
@@ -17,6 +17,8 @@ The canonical schema for non-error **API response envelopes**:
   cursors, explicit `count.mode` (`none` | `exact` | `estimated`), and echoed
   applied query metadata.
 - Asynchronous acceptance envelope (`kind: "operation_accepted"`).
+- `2.0.0` embeds the tightened `household-state@2.0.0` `GarageDoorStateOutcome`
+  contract (distinct physical candidate states on `ambiguous` outcomes).
 
 ## What does not belong here
 

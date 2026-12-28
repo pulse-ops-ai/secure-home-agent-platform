@@ -3,7 +3,7 @@
 The canonical schema for deterministic, read-only **household state outcomes**
 (initial vertical slice: garage-door state).
 
-> **Status: `1.0.0.json` generated** from the authored Zod contract in
+> **Status: `1.0.0.json` (superseded, retained) and `2.0.0.json` (current) generated** from the authored Zod contract in
 > [`packages/contracts`](../../packages/contracts/) (`household-domain-contracts`,
 > Issue #28) — regenerate via `pnpm --filter @secure-home/contracts run generate`;
 > never hand-edit. The `$id` embeds the exact contract version and is recorded
@@ -18,7 +18,9 @@ The canonical schema for deterministic, read-only **household state outcomes**
 - Garage-door known positions (`open`, `closed`, `opening`, `closing`,
   `stopped_or_partial`) and full 7-state observation vocabulary.
 - Required `unavailable_dependency` on `unavailable` outcomes and at least two
-  conflicting candidates on `ambiguous` outcomes.
+  distinct conflicting physical candidate states (`uniqueItems: true`,
+  `GarageDoorKnownPosition` excluding `unknown` and `unavailable` in `2.0.0`)
+  on `ambiguous` outcomes.
 
 ## What does not belong here
 

@@ -71,8 +71,12 @@ command-sending API exists anywhere in this module.
 - `unknown` (`never_observed`, `sensor_indeterminate`, `unmapped_source_state`).
 - `unavailable` (`dependency_unreachable`, `adapter_unavailable`,
   `device_offline`) explicitly naming `home-assistant-readonly-adapter`.
-- `ambiguous` (`conflicting_sensors`, `partial_transition_conflict`) whenever
-  multiple sensors or state/position attributes disagree.
+- `ambiguous` (`conflicting_sources`, `partial_transition_conflict`) carrying
+  only distinct physical `GarageDoorKnownPosition` candidates whenever multiple
+  sensors or state/position attributes report conflicting physical positions
+  (while missing/unknown/skewed companions reconcile to `unknown` /
+  `sensor_indeterminate` and offline companions reconcile to `unavailable` /
+  `device_offline`).
 
 ## Files
 

@@ -624,7 +624,7 @@ describe('ReadOnlyHomeAssistantClient end-to-end synthetic RFC 6455 WebSocket li
     ])
     expect(conflictOutcome.outcome).toBe('ambiguous')
     if (conflictOutcome.outcome === 'ambiguous') {
-      expect(conflictOutcome.reason_code).toBe('conflicting_sensors')
+      expect(conflictOutcome.reason_code).toBe('conflicting_sources')
       expect(conflictOutcome.candidate_states).toEqual(['closed', 'stopped_or_partial'])
     }
 
@@ -646,6 +646,18 @@ describe('ReadOnlyHomeAssistantClient end-to-end synthetic RFC 6455 WebSocket li
       expect(offlineOutcome.unavailable_dependency).toBe(HA_READONLY_ADAPTER_DEPENDENCY)
       expect(offlineOutcome.reason_code).toBe('device_offline')
       expect(offlineOutcome.last_known_observed_at).toBe('2026-08-06T12:01:09.000Z')
+    }
+
+    // Multi-sensor read with one unavailable cover and one closed reed sensor fails closed
+    // as typed `unavailable` (`device_offline`) rather than `known/closed` or non-physical candidates.
+    const mixedOfflineOutcome = client.readGarageDoorState(GARAGE_RESOURCE, [
+      'cover.garage_main',
+      'binary_sensor.garage_main_reed',
+    ])
+    expect(mixedOfflineOutcome.outcome).toBe('unavailable')
+    if (mixedOfflineOutcome.outcome === 'unavailable') {
+      expect(mixedOfflineOutcome.unavailable_dependency).toBe(HA_READONLY_ADAPTER_DEPENDENCY)
+      expect(mixedOfflineOutcome.reason_code).toBe('device_offline')
     }
 
     // Non-admin-safe registry snapshot reads + ping + refreshStates.
@@ -1258,7 +1270,7 @@ describe('ReadOnlyHomeAssistantClient end-to-end synthetic RFC 6455 WebSocket li
     expect(cappedClient.getAllCachedStates()).toHaveLength(0)
   })
 
-  it('fails closed as ambiguous when one of multiple configured garage-door sensors is missing from cache (M4)', async () => {
+  it('fails closed as unknown when one of multiple configured garage-door sensors is missing from cache (M4)', async () => {
     const sentinel = buildSyntheticSentinel('missing-sensor')
     const server = new FakeHomeAssistantServer({
       acceptedTokens: [sentinel],
@@ -1282,10 +1294,10 @@ describe('ReadOnlyHomeAssistantClient end-to-end synthetic RFC 6455 WebSocket li
       'cover.garage_main',
       'binary_sensor.garage_main_reed_missing',
     ])
-    expect(outcome.outcome).toBe('ambiguous')
-    if (outcome.outcome === 'ambiguous') {
-      expect(outcome.reason_code).toBe('conflicting_sensors')
-      expect(outcome.candidate_states).toEqual(['closed', 'unknown'])
+    expect(outcome.outcome).toBe('unknown')
+    if (outcome.outcome === 'unknown') {
+      expect(outcome.reason_code).toBe('sensor_indeterminate')
+      expect(outcome.last_known_observed_at).toBe('2026-08-06T12:00:00.000Z')
     }
   })
 })

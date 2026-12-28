@@ -27,6 +27,14 @@ export const GarageDoorStateParams = z
 
 export type GarageDoorStateParamsT = z.infer<typeof GarageDoorStateParams>
 
+/**
+ * Reusable collection-query projection configuration for future multi-door
+ * list endpoints (e.g. `GET /v1/garage/doors`).
+ *
+ * Intentionally NOT attached to the single-door `GetGarageDoorState`
+ * operation so single-resource reads accept only `{ doorId }` and reject
+ * unimplemented collection query parameters fail-closed.
+ */
 export const GarageDoorProjectionConfig = defineProjectionConfig({
   resource: 'garage-door',
   fields: {
@@ -85,6 +93,11 @@ export const GarageDoorProjectionConfig = defineProjectionConfig({
   maxIncludeCost: 4,
 })
 
+/**
+ * Single-door deterministic state read operation. Accepts ONLY the path
+ * parameter `{ doorId }` — collection query projection is intentionally not
+ * attached so any query parameter is rejected fail-closed as `unexpected_query`.
+ */
 export const GetGarageDoorState = defineOperation({
   operationId: 'garage.getDoorState',
   method: 'GET',

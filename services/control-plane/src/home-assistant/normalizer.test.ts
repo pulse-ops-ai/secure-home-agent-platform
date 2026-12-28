@@ -1,4 +1,8 @@
-import { GarageDoorStateOutcome, type HouseholdResourceRefT } from '@secure-home/contracts'
+import {
+  GarageDoorStateOutcome,
+  GarageDoorStateResourceResponse,
+  type HouseholdResourceRefT,
+} from '@secure-home/contracts'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -345,7 +349,7 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
     })
     expect(conflictingSensors.outcome).toBe('ambiguous')
     if (conflictingSensors.outcome === 'ambiguous') {
-      expect(conflictingSensors.reason_code).toBe('conflicting_sensors')
+      expect(conflictingSensors.reason_code).toBe('conflicting_sources')
       expect(conflictingSensors.candidate_states).toEqual(['open', 'closed'])
     }
     expect(buildWarningsForGarageDoorOutcome(conflictingSensors)[0]?.code).toBe('state.ambiguous')
@@ -353,7 +357,37 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
       'state.ambiguous',
     )
 
-    // Never trust "closed" if a companion sensor is unavailable or unknown.
+    // Conflicting physical positions alongside an unavailable or missing third sensor
+    // still emit ambiguous/conflicting_sources with ONLY sorted unique physical positions (v2.0.0).
+    const conflictPlusNonPhysical = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [
+        makeReading({ entity_id: 'cover.garage_main', state: 'closed' }),
+        makeReading({
+          entity_id: 'binary_sensor.garage_main_reed',
+          state: 'on',
+          attributes: { device_class: 'garage_door' },
+        }),
+        makeReading({
+          entity_id: 'binary_sensor.garage_main_tilt',
+          state: 'unavailable',
+          attributes: { device_class: 'garage_door' },
+        }),
+      ],
+      missingSensorCount: 1,
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      now: nowFresh,
+    })
+    expect(() => GarageDoorStateOutcome.parse(conflictPlusNonPhysical)).not.toThrow()
+    expect(conflictPlusNonPhysical.outcome).toBe('ambiguous')
+    if (conflictPlusNonPhysical.outcome === 'ambiguous') {
+      expect(conflictPlusNonPhysical.reason_code).toBe('conflicting_sources')
+      expect(conflictPlusNonPhysical.candidate_states).toEqual(['open', 'closed'])
+    }
+
+    // Never trust "closed" if a companion sensor is unavailable — emit typed `unavailable`
+    // (`device_offline`) without placing `unavailable` into `ambiguous.candidate_states` (v2.0.0).
     const closedVsUnavailable = normalizeGarageDoorState({
       resource: GARAGE_RESOURCE,
       readings: [
@@ -367,13 +401,18 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
       connectionState: 'connected',
       maxAgeSeconds: 60,
       now: nowFresh,
+      lastKnownObservedAt: '2026-08-06T12:00:00.000Z',
     })
-    expect(closedVsUnavailable.outcome).toBe('ambiguous')
-    if (closedVsUnavailable.outcome === 'ambiguous') {
-      expect(closedVsUnavailable.candidate_states).toEqual(['closed', 'unavailable'])
+    expect(() => GarageDoorStateOutcome.parse(closedVsUnavailable)).not.toThrow()
+    expect(closedVsUnavailable.outcome).toBe('unavailable')
+    if (closedVsUnavailable.outcome === 'unavailable') {
+      expect(closedVsUnavailable.unavailable_dependency).toBe(HA_READONLY_ADAPTER_DEPENDENCY)
+      expect(closedVsUnavailable.reason_code).toBe('device_offline')
+      expect(closedVsUnavailable.last_known_observed_at).toBe('2026-08-06T12:00:00.000Z')
     }
 
-    // Never trust "closed" if a configured companion sensor has not reported any state (M4).
+    // Never trust "closed" if a configured companion sensor has not reported any state or is unknown;
+    // emit typed `unknown` (`sensor_indeterminate`) without placing `unknown` into `ambiguous.candidate_states` (v2.0.0).
     const closedWithMissingCompanion = normalizeGarageDoorState({
       resource: GARAGE_RESOURCE,
       readings: [makeReading({ entity_id: 'cover.garage_main', state: 'closed' })],
@@ -381,11 +420,63 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
       connectionState: 'connected',
       maxAgeSeconds: 60,
       now: nowFresh,
+      lastKnownObservedAt: '2026-08-06T12:00:00.000Z',
     })
-    expect(closedWithMissingCompanion.outcome).toBe('ambiguous')
-    if (closedWithMissingCompanion.outcome === 'ambiguous') {
-      expect(closedWithMissingCompanion.reason_code).toBe('conflicting_sensors')
-      expect(closedWithMissingCompanion.candidate_states).toEqual(['closed', 'unknown'])
+    expect(() => GarageDoorStateOutcome.parse(closedWithMissingCompanion)).not.toThrow()
+    expect(closedWithMissingCompanion.outcome).toBe('unknown')
+    if (closedWithMissingCompanion.outcome === 'unknown') {
+      expect(closedWithMissingCompanion.reason_code).toBe('sensor_indeterminate')
+      expect(closedWithMissingCompanion.last_known_observed_at).toBe('2026-08-06T12:00:00.000Z')
+    }
+
+    // Unknown/missing companion takes precedence over unavailable companion when no physical conflict exists.
+    const closedWithUnknownAndUnavailable = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [
+        makeReading({ entity_id: 'cover.garage_main', state: 'closed' }),
+        makeReading({
+          entity_id: 'binary_sensor.garage_main_tilt',
+          state: 'unavailable',
+          attributes: { device_class: 'garage_door' },
+        }),
+        makeReading({
+          entity_id: 'binary_sensor.garage_main_reed',
+          state: 'unknown',
+          attributes: { device_class: 'garage_door' },
+        }),
+      ],
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      now: nowFresh,
+    })
+    expect(() => GarageDoorStateOutcome.parse(closedWithUnknownAndUnavailable)).not.toThrow()
+    expect(closedWithUnknownAndUnavailable.outcome).toBe('unknown')
+    if (closedWithUnknownAndUnavailable.outcome === 'unknown') {
+      expect(closedWithUnknownAndUnavailable.reason_code).toBe('sensor_indeterminate')
+    }
+
+    // All emitted outcomes validate cleanly inside GarageDoorStateResourceResponse (v2.0.0).
+    for (const outcome of [
+      conflictingSensors,
+      conflictPlusNonPhysical,
+      closedVsUnavailable,
+      closedWithMissingCompanion,
+      closedWithUnknownAndUnavailable,
+    ]) {
+      expect(() =>
+        GarageDoorStateResourceResponse.parse({
+          kind: 'resource',
+          data: outcome,
+          meta: {
+            operation_id: 'garage.getDoorState',
+            request_id: 'req-01j0000000000000000000001',
+            correlation_id: 'corr-01j0000000000000000000001',
+            generated_at: '2026-08-06T12:00:30.000Z',
+            schema_version: '2.0.0',
+            warnings: [...buildWarningsForGarageDoorOutcome(outcome)],
+          },
+        }),
+      ).not.toThrow()
     }
   })
 
@@ -513,7 +604,8 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
       expect(pollutedHistoryOutcome.last_known_observed_at).toBeUndefined()
     }
 
-    // Multi-sensor safety: one future-dated closed sensor + one fresh closed sensor yields ambiguous.
+    // Multi-sensor safety: one future-dated closed sensor + one fresh closed sensor
+    // fails closed as unknown/sensor_indeterminate (never known/closed and never unknown in candidate_states).
     const mixedSkewOutcome = normalizeGarageDoorState({
       resource: GARAGE_RESOURCE,
       readings: [
@@ -535,10 +627,10 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
       maxAgeSeconds: 60,
       now,
     })
-    expect(mixedSkewOutcome.outcome).toBe('ambiguous')
-    if (mixedSkewOutcome.outcome === 'ambiguous') {
-      expect(mixedSkewOutcome.reason_code).toBe('conflicting_sensors')
-      expect(mixedSkewOutcome.candidate_states).toEqual(['closed', 'unknown'])
+    expect(() => GarageDoorStateOutcome.parse(mixedSkewOutcome)).not.toThrow()
+    expect(mixedSkewOutcome.outcome).toBe('unknown')
+    if (mixedSkewOutcome.outcome === 'unknown') {
+      expect(mixedSkewOutcome.reason_code).toBe('sensor_indeterminate')
     }
 
     // Strict maxFutureSkewSeconds: 0 downgrades even +1s reading to unknown/sensor_indeterminate.
@@ -682,6 +774,95 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
     expect(nonPhysicalTie.outcome).toBe('unknown')
     if (nonPhysicalTie.outcome === 'unknown') {
       expect(nonPhysicalTie.reason_code).toBe('sensor_indeterminate')
+    }
+
+    // Exact-microsecond tie between a single physical position and `unavailable`/`unknown`
+    // fails closed as `unknown/sensor_indeterminate` (never placing non-physical states into candidate_states).
+    for (const nonPhysicalState of ['unavailable', 'unknown'] as const) {
+      const mixedTie = normalizeGarageDoorState({
+        resource: GARAGE_RESOURCE,
+        readings: [
+          makeReading({
+            state: 'closed',
+            last_changed: tieTimestamp,
+            last_updated: tieTimestamp,
+            observedAt: tieTimestamp,
+            receivedAt: '2026-12-28T12:00:01.000Z',
+            conflictingTieAtSameInstant: true,
+            conflictingTieStates: [
+              {
+                entity_id: 'cover.garage_main',
+                state: 'closed',
+                attributes: { device_class: 'garage' },
+                last_changed: tieTimestamp,
+                last_updated: tieTimestamp,
+              },
+              {
+                entity_id: 'cover.garage_main',
+                state: nonPhysicalState,
+                attributes: { device_class: 'garage' },
+                last_changed: tieTimestamp,
+                last_updated: tieTimestamp,
+              },
+            ],
+          }),
+        ],
+        connectionState: 'connected',
+        maxAgeSeconds: 60,
+        now: tieNow,
+      })
+      expect(() => GarageDoorStateOutcome.parse(mixedTie)).not.toThrow()
+      expect(mixedTie.outcome).toBe('unknown')
+      if (mixedTie.outcome === 'unknown') {
+        expect(mixedTie.reason_code).toBe('sensor_indeterminate')
+      }
+    }
+
+    // Exact-microsecond tie with >=2 physical positions plus `unavailable` keeps ONLY physical positions.
+    const physicalPlusUnavailableTie = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [
+        makeReading({
+          state: 'open',
+          last_changed: tieTimestamp,
+          last_updated: tieTimestamp,
+          observedAt: tieTimestamp,
+          receivedAt: '2026-12-28T12:00:01.000Z',
+          conflictingTieAtSameInstant: true,
+          conflictingTieStates: [
+            {
+              entity_id: 'cover.garage_main',
+              state: 'open',
+              attributes: { device_class: 'garage' },
+              last_changed: tieTimestamp,
+              last_updated: tieTimestamp,
+            },
+            {
+              entity_id: 'cover.garage_main',
+              state: 'closed',
+              attributes: { device_class: 'garage' },
+              last_changed: tieTimestamp,
+              last_updated: tieTimestamp,
+            },
+            {
+              entity_id: 'cover.garage_main',
+              state: 'unavailable',
+              attributes: { device_class: 'garage' },
+              last_changed: tieTimestamp,
+              last_updated: tieTimestamp,
+            },
+          ],
+        }),
+      ],
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      now: tieNow,
+    })
+    expect(() => GarageDoorStateOutcome.parse(physicalPlusUnavailableTie)).not.toThrow()
+    expect(physicalPlusUnavailableTie.outcome).toBe('ambiguous')
+    if (physicalPlusUnavailableTie.outcome === 'ambiguous') {
+      expect(physicalPlusUnavailableTie.reason_code).toBe('conflicting_sources')
+      expect(physicalPlusUnavailableTie.candidate_states).toEqual(['open', 'closed'])
     }
   })
 })

@@ -2,7 +2,6 @@ import {
   GarageDoorStateOutcome,
   type AmbiguousStateReasonT,
   type GarageDoorKnownPositionT,
-  type GarageDoorPositionT,
   type GarageDoorStateOutcomeT,
   type HouseholdResourceRefT,
   type ProblemDetailsT,
@@ -110,18 +109,16 @@ type SingleReadingClassification =
   | {
       readonly kind: 'ambiguous'
       readonly reasonCode: AmbiguousStateReasonT
-      readonly candidates: readonly GarageDoorPositionT[]
+      readonly candidates: readonly GarageDoorKnownPositionT[]
       readonly detail: string
     }
 
-const POSITION_SORT_ORDER: Readonly<Record<GarageDoorPositionT, number>> = {
+const KNOWN_POSITION_SORT_ORDER: Readonly<Record<GarageDoorKnownPositionT, number>> = {
   open: 0,
   closed: 1,
   opening: 2,
   closing: 3,
   stopped_or_partial: 4,
-  unavailable: 5,
-  unknown: 6,
 }
 
 /**
@@ -397,7 +394,7 @@ function classifyBinaryGarageDoorReading(
 function classifyConflictingTieReading(reading: CachedHaEntityState): SingleReadingClassification {
   const tieStates = reading.conflictingTieStates
   if (tieStates !== undefined && tieStates.length >= 2) {
-    const candidatePositions = new Set<GarageDoorPositionT>()
+    const physicalPositions = new Set<GarageDoorKnownPositionT>()
     for (const candidateState of tieStates) {
       const sub = classifySingleReading({
         state: candidateState,
@@ -406,26 +403,23 @@ function classifyConflictingTieReading(reading: CachedHaEntityState): SingleRead
       })
       switch (sub.kind) {
         case 'known':
-          candidatePositions.add(sub.position)
-          break
-        case 'unavailable':
-          candidatePositions.add('unavailable')
-          break
-        case 'unknown':
-          candidatePositions.add('unknown')
+          physicalPositions.add(sub.position)
           break
         case 'ambiguous':
           for (const candidate of sub.candidates) {
-            candidatePositions.add(candidate)
+            physicalPositions.add(candidate)
           }
+          break
+        case 'unavailable':
+        case 'unknown':
           break
       }
     }
-    if (candidatePositions.size >= 2) {
+    if (physicalPositions.size >= 2) {
       return {
         kind: 'ambiguous',
         reasonCode: 'conflicting_sources',
-        candidates: sortCandidateStates(candidatePositions),
+        candidates: sortCandidateStates(physicalPositions),
         detail:
           'Conflicting garage door states arrived at the exact same microsecond timestamp and cannot be ordered safely.',
       }
@@ -457,8 +451,12 @@ function classifySingleReading(reading: CachedHaEntityState): SingleReadingClass
   }
 }
 
-function sortCandidateStates(candidates: ReadonlySet<GarageDoorPositionT>): GarageDoorPositionT[] {
-  return Array.from(candidates).sort((a, b) => POSITION_SORT_ORDER[a] - POSITION_SORT_ORDER[b])
+function sortCandidateStates(
+  candidates: ReadonlySet<GarageDoorKnownPositionT>,
+): GarageDoorKnownPositionT[] {
+  return Array.from(candidates).sort(
+    (a, b) => KNOWN_POSITION_SORT_ORDER[a] - KNOWN_POSITION_SORT_ORDER[b],
+  )
 }
 
 /**
@@ -645,13 +643,23 @@ export function normalizeGarageDoorState(
     }
   }
 
-  // Multi-sensor reconciliation: never pick an arbitrary winner when sensors disagree.
-  const candidatePositions = new Set<GarageDoorPositionT>()
+  // Multi-sensor reconciliation (household-state@2.0.0):
+  // - Conflicting physical positions (>= 2 distinct GarageDoorKnownPosition values)
+  //   always yield `ambiguous` (`conflicting_sources`) with ONLY physical candidates.
+  // - Otherwise, any missing, unknown, unparseable, or future-skewed companion sensor
+  //   fails closed as `unknown` (`sensor_indeterminate`, or unified unknown reason
+  //   when all sensors are unknown) — never collapsing to `known/closed`.
+  // - Otherwise, any unavailable/offline companion sensor fails closed as
+  //   `unavailable` (`device_offline`, naming `home-assistant-readonly-adapter`).
+  // - Only unanimous established physical observations reconcile to `known`.
+  const physicalPositions = new Set<GarageDoorKnownPositionT>()
   const knownReadings: Array<{
     readonly position: GarageDoorKnownPositionT
     readonly observedAt: string
     readonly receivedAt: string
   }> = []
+  let hasUnknown = false
+  let hasUnavailable = false
   let allUnavailable = true
   let allUnknown = true
   const unknownReasons = new Set<UnknownStateReasonT>()
@@ -661,39 +669,36 @@ export function normalizeGarageDoorState(
       case 'known':
         allUnavailable = false
         allUnknown = false
-        candidatePositions.add(classification.position)
+        physicalPositions.add(classification.position)
         knownReadings.push(classification)
         break
       case 'unavailable':
         allUnknown = false
-        candidatePositions.add('unavailable')
+        hasUnavailable = true
         break
       case 'unknown':
         allUnavailable = false
-        candidatePositions.add('unknown')
+        hasUnknown = true
         unknownReasons.add(classification.reasonCode)
         break
       case 'ambiguous':
         allUnavailable = false
         allUnknown = false
         for (const candidate of classification.candidates) {
-          candidatePositions.add(candidate)
+          physicalPositions.add(candidate)
         }
         break
     }
   }
 
-  if (allUnavailable) {
+  if (physicalPositions.size >= 2) {
     return GarageDoorStateOutcome.parse({
-      outcome: 'unavailable',
+      outcome: 'ambiguous',
       resource: input.resource,
-      unavailable_dependency: HA_READONLY_ADAPTER_DEPENDENCY,
-      reason_code: 'device_offline',
-      detail: 'All configured garage door sensors reported unavailable.',
+      reason_code: 'conflicting_sources',
+      candidate_states: sortCandidateStates(physicalPositions),
+      detail: 'Multiple sensors reported conflicting physical garage door positions.',
       evaluated_at: evaluatedAt,
-      ...(safeLastKnownObservedAt !== undefined
-        ? { last_known_observed_at: safeLastKnownObservedAt }
-        : {}),
     })
   }
 
@@ -714,7 +719,50 @@ export function normalizeGarageDoorState(
     })
   }
 
-  if (candidatePositions.size === 1 && knownReadings.length === classifications.length) {
+  if (hasUnknown) {
+    return GarageDoorStateOutcome.parse({
+      outcome: 'unknown',
+      resource: input.resource,
+      reason_code: 'sensor_indeterminate',
+      detail:
+        'One or more configured garage door sensors are missing, unknown, or have an untrusted timestamp; current state cannot be established.',
+      evaluated_at: evaluatedAt,
+      ...(safeLastKnownObservedAt !== undefined
+        ? { last_known_observed_at: safeLastKnownObservedAt }
+        : {}),
+    })
+  }
+
+  if (allUnavailable) {
+    return GarageDoorStateOutcome.parse({
+      outcome: 'unavailable',
+      resource: input.resource,
+      unavailable_dependency: HA_READONLY_ADAPTER_DEPENDENCY,
+      reason_code: 'device_offline',
+      detail: 'All configured garage door sensors reported unavailable.',
+      evaluated_at: evaluatedAt,
+      ...(safeLastKnownObservedAt !== undefined
+        ? { last_known_observed_at: safeLastKnownObservedAt }
+        : {}),
+    })
+  }
+
+  if (hasUnavailable) {
+    return GarageDoorStateOutcome.parse({
+      outcome: 'unavailable',
+      resource: input.resource,
+      unavailable_dependency: HA_READONLY_ADAPTER_DEPENDENCY,
+      reason_code: 'device_offline',
+      detail:
+        'One or more configured garage door sensors reported unavailable; current state cannot be confirmed.',
+      evaluated_at: evaluatedAt,
+      ...(safeLastKnownObservedAt !== undefined
+        ? { last_known_observed_at: safeLastKnownObservedAt }
+        : {}),
+    })
+  }
+
+  if (physicalPositions.size === 1 && knownReadings.length === classifications.length) {
     const agreed = knownReadings[0]
     if (agreed !== undefined) {
       // Conservative freshness: use the oldest observation across agreeing sensors
@@ -766,12 +814,14 @@ export function normalizeGarageDoorState(
   }
 
   return GarageDoorStateOutcome.parse({
-    outcome: 'ambiguous',
+    outcome: 'unknown',
     resource: input.resource,
-    reason_code: 'conflicting_sensors',
-    candidate_states: sortCandidateStates(candidatePositions),
-    detail: 'Multiple sensors reported conflicting garage door states.',
+    reason_code: 'sensor_indeterminate',
+    detail: 'Garage door state could not be established from the configured sensors.',
     evaluated_at: evaluatedAt,
+    ...(safeLastKnownObservedAt !== undefined
+      ? { last_known_observed_at: safeLastKnownObservedAt }
+      : {}),
   })
 }
 
