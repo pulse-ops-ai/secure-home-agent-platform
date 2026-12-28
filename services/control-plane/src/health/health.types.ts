@@ -12,7 +12,7 @@ export interface LivenessReport {
 
 export interface BoundaryReadinessSummary {
   readonly identity: 'unconfigured_placeholder'
-  readonly householdState: 'unconfigured_placeholder'
+  readonly householdState: 'unconfigured_placeholder' | 'topology_backed_readonly'
   readonly authorization: 'configured' | 'fail_closed_placeholder'
   readonly audit: 'ephemeral_bootstrap_memory'
 }

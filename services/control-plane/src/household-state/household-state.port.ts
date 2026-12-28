@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common'
 
+import { type HaConnectionState } from '../home-assistant/index.js'
+
 export interface HouseholdStateReadRequest {
   readonly resourceType: string
   readonly resourceId: string
@@ -28,17 +30,46 @@ export interface HouseholdStateResolvedOutcome {
   readonly attributes: Readonly<Record<string, unknown>>
 }
 
-export type HouseholdStateReadOutcome =
-  HouseholdStateResolvedOutcome | HouseholdStateUnknownOutcome | HouseholdStateUnavailableOutcome
+export interface HouseholdStateAmbiguousOutcome {
+  readonly outcome: 'ambiguous'
+  readonly reasonCode: string
+  readonly detail: string
+  readonly evaluatedAt: string
+  readonly candidates: readonly string[]
+}
 
-export interface HouseholdStateBoundaryStatus {
+export interface HouseholdStateNotFoundOutcome {
+  readonly outcome: 'not_found'
+  readonly reasonCode: string
+  readonly detail: string
+}
+
+export type HouseholdStateReadOutcome =
+  | HouseholdStateResolvedOutcome
+  | HouseholdStateUnknownOutcome
+  | HouseholdStateUnavailableOutcome
+  | HouseholdStateAmbiguousOutcome
+  | HouseholdStateNotFoundOutcome
+
+export interface UnconfiguredHouseholdStateBoundaryStatus {
   readonly configured: false
   readonly mode: 'unconfigured_placeholder'
   readonly blockedBy: readonly string[]
 }
 
+export interface ConfiguredHouseholdStateBoundaryStatus {
+  readonly configured: true
+  readonly mode: 'topology_backed_readonly'
+  readonly healthy: boolean
+  readonly connectionState: HaConnectionState
+  readonly adapterDependency: string
+}
+
+export type HouseholdStateBoundaryStatus =
+  UnconfiguredHouseholdStateBoundaryStatus | ConfiguredHouseholdStateBoundaryStatus
+
 /**
- * Read-only household-state boundary port (issue #26).
+ * Read-only household-state boundary port (issue #26, issue #31).
  *
  * Isolates household state retrieval behind a typed port so the bootstrap
  * shell contains zero Home Assistant client code, zero credentials, and zero
@@ -57,7 +88,7 @@ export interface HouseholdStateBoundaryPort {
 export class UnconfiguredHouseholdStateBoundary implements HouseholdStateBoundaryPort {
   private readonly blockers: readonly string[] = Object.freeze(['#28', 'U10', 'U11'])
 
-  public boundaryStatus(): HouseholdStateBoundaryStatus {
+  public boundaryStatus(): UnconfiguredHouseholdStateBoundaryStatus {
     return Object.freeze({
       configured: false,
       mode: 'unconfigured_placeholder',

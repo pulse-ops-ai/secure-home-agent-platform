@@ -1,11 +1,46 @@
-export { HouseholdStateModule } from './household-state.module.js'
+export {
+  buildGarageDoorStateResourceResponse,
+  formatDeterministicGarageDoorAnswer,
+  GARAGE_DOOR_CAPABILITY_CLASS,
+  GarageDoorStateService,
+  TopologyBackedHouseholdStateBoundary,
+  type BuildGarageDoorStateResourceResponseMeta,
+  type FormatGarageDoorAnswerInput,
+  type GarageDoorAmbiguousCandidate,
+  type GarageDoorAnswerStatus,
+  type GarageDoorDeterministicAnswer,
+  type GarageDoorInternalProvenance,
+  type GarageDoorNotFoundResult,
+  type GarageDoorReadQuery,
+  type GarageDoorSourceEntityProvenance,
+  type GarageDoorStateQueryResult,
+  type GarageDoorStateResolvedQueryResult,
+  type GarageDoorStateServiceOptions,
+  type GarageDoorSubstrateReader,
+  type GarageDoorTopologyAmbiguousResult,
+  type TopologyBackedHouseholdStateBoundaryOptions,
+} from './garage-door-state.service.js'
+export {
+  formatGarageStateDemoReport,
+  runGarageStateOfflineDemo,
+  type GarageStateDemoScenarioRecord,
+  type GarageStateOfflineDemoReport,
+} from './garage-state-demo.js'
+export {
+  HouseholdStateModule,
+  type HouseholdStateLiveAdapterOptions,
+} from './household-state.module.js'
 export {
   UnconfiguredHouseholdStateBoundary,
+  type ConfiguredHouseholdStateBoundaryStatus,
+  type HouseholdStateAmbiguousOutcome,
   type HouseholdStateBoundaryPort,
   type HouseholdStateBoundaryStatus,
+  type HouseholdStateNotFoundOutcome,
   type HouseholdStateReadOutcome,
   type HouseholdStateReadRequest,
   type HouseholdStateResolvedOutcome,
   type HouseholdStateUnavailableOutcome,
   type HouseholdStateUnknownOutcome,
+  type UnconfiguredHouseholdStateBoundaryStatus,
 } from './household-state.port.js'

@@ -118,6 +118,7 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
       { state: 'opening', attributes: {}, expected: 'opening' },
       { state: 'closing', attributes: {}, expected: 'closing' },
       { state: 'stopped', attributes: {}, expected: 'stopped_or_partial' },
+      { state: 'partial', attributes: {}, expected: 'stopped_or_partial' },
       { state: 'open', attributes: { current_position: 1 }, expected: 'stopped_or_partial' },
       { state: 'open', attributes: { current_position: 45 }, expected: 'stopped_or_partial' },
       { state: 'open', attributes: { current_position: 99 }, expected: 'stopped_or_partial' },
@@ -754,6 +755,53 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
       expect(physicalTie.candidate_states).toEqual(['open', 'closed'])
     }
 
+    // Ties involving stopped, partial, or mid-travel current_position cleanly map to stopped_or_partial.
+    for (const partialCandidate of [
+      { state: 'stopped', attributes: { device_class: 'garage' } },
+      { state: 'partial', attributes: { device_class: 'garage' } },
+      { state: 'open', attributes: { device_class: 'garage', current_position: 45 } },
+    ] as const) {
+      const partialTie = normalizeGarageDoorState({
+        resource: GARAGE_RESOURCE,
+        readings: [
+          makeReading({
+            state: partialCandidate.state,
+            attributes: partialCandidate.attributes,
+            last_changed: tieTimestamp,
+            last_updated: tieTimestamp,
+            observedAt: tieTimestamp,
+            receivedAt: '2026-12-28T12:00:01.000Z',
+            conflictingTieAtSameInstant: true,
+            conflictingTieStates: [
+              {
+                entity_id: 'cover.garage_main',
+                state: partialCandidate.state,
+                attributes: partialCandidate.attributes,
+                last_changed: tieTimestamp,
+                last_updated: tieTimestamp,
+              },
+              {
+                entity_id: 'cover.garage_main',
+                state: 'closed',
+                attributes: { device_class: 'garage', current_position: 0 },
+                last_changed: tieTimestamp,
+                last_updated: tieTimestamp,
+              },
+            ],
+          }),
+        ],
+        connectionState: 'connected',
+        maxAgeSeconds: 60,
+        now: tieNow,
+      })
+      expect(() => GarageDoorStateOutcome.parse(partialTie)).not.toThrow()
+      expect(partialTie.outcome).toBe('ambiguous')
+      if (partialTie.outcome === 'ambiguous') {
+        expect(partialTie.reason_code).toBe('conflicting_sources')
+        expect(partialTie.candidate_states).toEqual(['closed', 'stopped_or_partial'])
+      }
+    }
+
     const nonPhysicalTie = normalizeGarageDoorState({
       resource: GARAGE_RESOURCE,
       readings: [
@@ -863,6 +911,120 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
     if (physicalPlusUnavailableTie.outcome === 'ambiguous') {
       expect(physicalPlusUnavailableTie.reason_code).toBe('conflicting_sources')
       expect(physicalPlusUnavailableTie.candidate_states).toEqual(['open', 'closed'])
+    }
+  })
+
+  it('reconciles transitional and partial cover states with an open companion binary contact sensor while failing closed on contradictions', () => {
+    for (const coverCase of [
+      { state: 'opening', attributes: {}, expected: 'opening' },
+      { state: 'closing', attributes: {}, expected: 'closing' },
+      { state: 'open', attributes: { current_position: 45 }, expected: 'stopped_or_partial' },
+      { state: 'stopped', attributes: {}, expected: 'stopped_or_partial' },
+      { state: 'partial', attributes: {}, expected: 'stopped_or_partial' },
+    ] as const) {
+      // Binary contact sensor reporting `on` (away from closed threshold) confirms non-closed.
+      const confirmed = normalizeGarageDoorState({
+        resource: GARAGE_RESOURCE,
+        readings: [
+          makeReading({
+            entity_id: 'cover.garage_main',
+            state: coverCase.state,
+            attributes: coverCase.attributes,
+            observedAt: '2026-08-06T12:00:25.000Z',
+            receivedAt: '2026-08-06T12:00:26.000Z',
+          }),
+          makeReading({
+            entity_id: 'binary_sensor.garage_main_reed',
+            state: 'on',
+            attributes: { device_class: 'garage_door' },
+            observedAt: '2026-08-06T12:00:20.000Z',
+            receivedAt: '2026-08-06T12:00:21.000Z',
+          }),
+        ],
+        connectionState: 'connected',
+        maxAgeSeconds: 60,
+        now: nowFresh,
+      })
+      expect(() => GarageDoorStateOutcome.parse(confirmed)).not.toThrow()
+      expect(confirmed.outcome).toBe('known')
+      if (confirmed.outcome === 'known') {
+        expect(confirmed.value.position).toBe(coverCase.expected)
+        expect(confirmed.freshness.status).toBe('fresh')
+        expect(confirmed.freshness.observed_at).toBe('2026-08-06T12:00:20.000Z')
+        expect(confirmed.freshness.received_at).toBe('2026-08-06T12:00:26.000Z')
+      }
+
+      // Binary contact sensor reporting `off` (`closed`) contradicts any transitional/partial state.
+      const contradicted = normalizeGarageDoorState({
+        resource: GARAGE_RESOURCE,
+        readings: [
+          makeReading({
+            entity_id: 'cover.garage_main',
+            state: coverCase.state,
+            attributes: coverCase.attributes,
+          }),
+          makeReading({
+            entity_id: 'binary_sensor.garage_main_reed',
+            state: 'off',
+            attributes: { device_class: 'garage_door' },
+          }),
+        ],
+        connectionState: 'connected',
+        maxAgeSeconds: 60,
+        now: nowFresh,
+      })
+      expect(() => GarageDoorStateOutcome.parse(contradicted)).not.toThrow()
+      expect(contradicted.outcome).toBe('ambiguous')
+      if (contradicted.outcome === 'ambiguous') {
+        expect(contradicted.reason_code).toBe('conflicting_sources')
+        expect(contradicted.candidate_states).toEqual(['closed', coverCase.expected])
+      }
+    }
+
+    // Two cover entities reporting `opening` vs `open` must STILL remain ambiguous.
+    const twoCoversConflict = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [
+        makeReading({ entity_id: 'cover.garage_main', state: 'opening' }),
+        makeReading({ entity_id: 'cover.garage_aux', state: 'open' }),
+      ],
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      now: nowFresh,
+    })
+    expect(() => GarageDoorStateOutcome.parse(twoCoversConflict)).not.toThrow()
+    expect(twoCoversConflict.outcome).toBe('ambiguous')
+    if (twoCoversConflict.outcome === 'ambiguous') {
+      expect(twoCoversConflict.reason_code).toBe('conflicting_sources')
+      expect(twoCoversConflict.candidate_states).toEqual(['open', 'opening'])
+    }
+
+    // Compatible non-closed cover + open contact sensor alongside an unavailable third sensor
+    // yields `unavailable` (`device_offline`), not a false physical conflict.
+    const compatiblePlusOffline = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [
+        makeReading({ entity_id: 'cover.garage_main', state: 'opening' }),
+        makeReading({
+          entity_id: 'binary_sensor.garage_main_reed',
+          state: 'on',
+          attributes: { device_class: 'garage_door' },
+        }),
+        makeReading({
+          entity_id: 'binary_sensor.garage_main_tilt',
+          state: 'unavailable',
+          attributes: { device_class: 'garage_door' },
+        }),
+      ],
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      now: nowFresh,
+    })
+    expect(() => GarageDoorStateOutcome.parse(compatiblePlusOffline)).not.toThrow()
+    expect(compatiblePlusOffline.outcome).toBe('unavailable')
+    if (compatiblePlusOffline.outcome === 'unavailable') {
+      expect(compatiblePlusOffline.reason_code).toBe('device_offline')
+      expect(compatiblePlusOffline.unavailable_dependency).toBe(HA_READONLY_ADAPTER_DEPENDENCY)
     }
   })
 })
