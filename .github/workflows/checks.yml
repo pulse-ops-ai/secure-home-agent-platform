@@ -30,6 +30,8 @@ name: checks
 
 on:
   pull_request:
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
   workflow_dispatch:
@@ -39,14 +41,17 @@ permissions:
 
 # Superseding a stale run is correct for a PULL REQUEST ref: the head moved,
 # and the newest run checks everything the old one would have. It is WRONG for
-# push and dispatch runs: each push-to-main run checks its own before->head
-# window (RELEASE_HISTORY_BASE below), so a run cancelled by the next merge
-# would leave its window examined by NO later run — quietly breaking the "the
-# baseline was itself governed" induction the release-history gate stands on.
+# merge_group, push, and dispatch runs:
+#   - Each merge_group entry tests its own merge-queue commit (`head_sha`) and
+#     must never cancel or collide with sibling queued entries.
+#   - Each push-to-main run checks its own before->head window
+#     (RELEASE_HISTORY_BASE below), so a run cancelled by the next merge would
+#     leave its window examined by NO later run — quietly breaking the "the
+#     baseline was itself governed" induction the release-history gate stands on.
 # Non-PR runs therefore each get a group of their own and always run to
 # completion.
 concurrency:
-  group: checks-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: checks-${{ github.event.merge_group.head_sha || github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -176,6 +181,25 @@ jobs:
         # defence in depth and cannot make this claim.
         run: pnpm run check:openspec-schema
 
+      - name: Resolve event baseline for history gates
+        # Resolves the authoritative base SHA across pull_request, merge_group,
+        # push, and workflow_dispatch. On merge_group, merge_group.base_sha is
+        # mandatory (entry #2+ in a queue is stacked on entry #1's commit, not
+        # origin/main), fetched if missing, and fails closed if absent or
+        # unreachable — never silently falling back to HEAD~1 or origin/main.
+        id: event_refs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          node scripts/resolve-ci-refs.mjs --mode history --fetch --github-output "$GITHUB_OUTPUT"
+
       - name: OpenSpec review history
         # Append-only history is a two-revision repository property, so it runs
         # here always. The PRE-APPLY review gate is deliberately NOT a CI step:
@@ -183,15 +207,8 @@ jobs:
         # every implementation commit legitimately is. CI tests that mechanism
         # in the governance suite instead of re-running the authorization.
         env:
-          EVENT_BASE: >-
-            ${{ github.event_name == 'pull_request'
-                && github.event.pull_request.base.sha
-                || github.event.before }}
-        run: |
-          set -euo pipefail
-          base="$EVENT_BASE"
-          case "$base" in *[!0]*) ;; *) base="" ;; esac
-          REVIEW_HISTORY_BASE="$base" pnpm run check:review-history
+          REVIEW_HISTORY_BASE: ${{ steps.event_refs.outputs.base }}
+        run: pnpm run check:review-history
 
       - name: Lint policy integrity
         # The engine-neutral policy manifest, its per-engine mappings, and the
@@ -209,20 +226,8 @@ jobs:
         # not resolve the run FAILS rather than quietly comparing against some
         # other revision.
         env:
-          EVENT_BASE: >-
-            ${{ github.event_name == 'pull_request'
-                && github.event.pull_request.base.sha
-                || github.event.before }}
-        run: |
-          set -euo pipefail
-          base="$EVENT_BASE"
-          # All-zeros is git's "no such commit" sentinel — first push,
-          # force-push, or manual dispatch. That means "no baseline to give",
-          # not "compare against nothing", so the script infers one instead and
-          # still fails if it cannot find a usable revision. Passing the
-          # sentinel through would fail every force-push for no reason.
-          case "$base" in *[!0]*) ;; *) base="" ;; esac
-          RELEASE_HISTORY_BASE="$base" pnpm run check:release-history
+          RELEASE_HISTORY_BASE: ${{ steps.event_refs.outputs.base }}
+        run: pnpm run check:release-history
 
   # ==========================================================================
   # GOVERNANCE-UNCONDITIONAL
@@ -341,26 +346,38 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      - name: Compute changed files and affected targets
-        id: compute
+      - name: Resolve event refs for affected-target diff
+        id: refs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base="${{ github.event.pull_request.base.sha }}"
-            head="${{ github.event.pull_request.head.sha }}"
-          else
-            base="${{ github.event.before }}"
-            head="${{ github.sha }}"
-          fi
+          node scripts/resolve-ci-refs.mjs --mode select --fetch --github-output "$GITHUB_OUTPUT"
 
-          # An unknown base (first push, force-push, manual dispatch) means the
-          # diff cannot be computed — so every target runs. Fail toward running
-          # more, never toward running less.
-          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-            echo "unknown base '$base' — running all targets"
+      - name: Compute changed files and affected targets
+        id: compute
+        env:
+          BASE_SHA: ${{ steps.refs.outputs.base }}
+          HEAD_SHA: ${{ steps.refs.outputs.head }}
+          FALLBACK_ALL: ${{ steps.refs.outputs.fallback_all }}
+        run: |
+          set -euo pipefail
+          # An unknown base on non-merge-group events (first push, force-push,
+          # manual dispatch) means the diff cannot be computed — so every target
+          # runs. Fail toward running more, never toward running less. On
+          # merge_group, resolve-ci-refs.mjs above fails closed if base_sha or
+          # head_sha is absent or unreachable.
+          if [ "$FALLBACK_ALL" = "true" ]; then
+            echo "unknown base '$BASE_SHA' — running all targets"
             changed="$(git ls-files)"
           else
-            changed="$(git diff --name-only "$base" "$head")"
+            changed="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
           fi
 
           echo "--- changed files ---"

@@ -36,6 +36,23 @@ export const resolveBaseSha = (options: LedgerHistoryOptions): string => {
   if (options.eventPath !== undefined) {
     const event = JSON.parse(readFileSync(options.eventPath, 'utf8')) as {
       pull_request?: { base?: { sha?: string } }
+      merge_group?: { base_sha?: string } | null
+    }
+    if ('merge_group' in event && event.merge_group !== undefined) {
+      const sha = event.merge_group?.base_sha
+      if (
+        typeof sha !== 'string' ||
+        !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(sha) ||
+        /^0+$/.test(sha)
+      ) {
+        throw new Error('merge_group event is missing a valid non-zero merge_group.base_sha')
+      }
+      try {
+        git(options.cwd, ['cat-file', '-e', `${sha}^{commit}`])
+      } catch {
+        git(options.cwd, ['fetch', '--depth=1', 'origin', sha])
+      }
+      return sha
     }
     const sha = event.pull_request?.base?.sha
     if (sha !== undefined) {
