@@ -146,10 +146,19 @@ audit correlation, ADR-0009 outage fidelity, and Pi 5 8 GB RAM constraints.
 
 ### 2. Storage engine on Pi 5: embedded SQLite, not local PostgreSQL
 
-- Configure the Pi household OpenFGA container with OpenFGA's officially
-  supported embedded SQLite datastore (`OPENFGA_DATASTORE_ENGINE=sqlite`, WAL
-  mode, single-writer, dedicated local NVMe volume) and run `openfga migrate`
-  explicitly during bootstrap and image upgrades.
+- Configure the Pi household OpenFGA container with OpenFGA's embedded SQLite
+  datastore (`OPENFGA_DATASTORE_ENGINE=sqlite`) on a dedicated local NVMe
+  volume, and run `openfga migrate` explicitly during bootstrap and image
+  upgrades.
+- **Explicit maturity and tuning requirement (`SQLite (beta)`):** OpenFGA
+  documents its SQLite datastore engine as **`SQLite (beta)`**. Deployed
+  Compose configuration MUST set explicit SQLite WAL and busy-timeout URI
+  parameters (for example,
+  `file:/home/nonroot/openfga.db?_journal_mode=WAL&_busy_timeout=5000`) and
+  explicit connection-pool bounds (`OPENFGA_DATASTORE_MAX_OPEN_CONNS`) to
+  prevent SQLite lock contention under concurrent checks and rare tuple writes,
+  and MUST verify stability under Pi 5 restart and concurrency tests before
+  production reliance (obligation O3).
 - **Why SQLite instead of local PostgreSQL on the Pi:**
   - **Memory and process budget:** The OpenFGA Go binary with embedded SQLite
     consumes roughly **30–60 MiB RSS idle** (~80–150 MiB under burst) and runs
@@ -182,7 +191,7 @@ ADR preserves that rule rather than contradicting it by distinguishing the
 |---|---|---|---|
 | **Household authorization model (`.fga`)** | **Git** (this repository, reviewed & SemVer-versioned) | Loaded as immutable model in Pi OpenFGA | Re-apply reviewed `.fga` file and record pinned `authorization_model_id` |
 | **Structural topology tuples** (`home` → `area` → `device` → `entity`, `capability_class`) | **Canonical household topology config** ([`services/control-plane/src/topology/`](../../services/control-plane/src/topology/README.md), issue #30) | Synchronized into Pi OpenFGA | Deterministically re-derived from topology config |
-| **Mutable principal, delegation, and guest tuples** | **Pi operational store (immediate write/revocation) + encrypted async off-Pi backup on VPS + append-only tuple-change audit log on VPS** | Served locally from Pi SQLite | Restore latest verified encrypted VPS snapshot, prune expired guest tuples, verify model pin before marking `/ready` |
+| **Mutable principal, delegation, and guest tuples** | **Pi operational store (immediate write/revocation) + encrypted async off-Pi backup on VPS + append-only tuple-change audit log on VPS** | Served locally from Pi SQLite | Restore latest verified encrypted VPS snapshot, prune expired guest tuples, complete operator review/re-application of any unshipped offline revocations, and verify model pin before marking `/ready` |
 
 - Local revocations (removing a guest or compromised agent delegation) take
   effect **immediately with zero WAN replication lag** on the Pi's operational
@@ -191,9 +200,16 @@ ADR preserves that rule rather than contradicting it by distinguishing the
   or paginated API tuple snapshot, encrypted before leaving the Pi) and
   append-only tuple-change audit events are shipped to the VPS without blocking
   the local request path.
+- **Bounded offline-revocation RPO edge case:** If a guest or compromised agent
+  is revoked locally during `wan_down` or `vps_down` and the Pi NVMe suffers
+  unrecoverable hardware failure before the queued encrypted backup export
+  reaches the VPS, the latest VPS snapshot will predate that offline
+  revocation. Disaster-recovery rebuild MUST therefore remain fail-closed and
+  require explicit operator review and re-application of any offline
+  revocations before marking `/ready` (obligation O6).
 - If the Pi NVMe is replaced, the store rebuilds deterministically from Git +
   canonical topology + the encrypted VPS snapshot, failing closed until
-  integrity and model-pin checks pass.
+  integrity, offline-revocation review, and model-pin checks pass.
 
 ### 4. Exact relationship to ADR-0009, U1, and U9
 
@@ -250,25 +266,39 @@ ADR preserves that rule rather than contradicting it by distinguishing the
 ```mermaid
 flowchart TB
     subgraph Z0["Z0 - Public Internet"]
-        REMOTE["Remote Household Client\n(Path A)"]
+        REMOTE["`Remote Household Client
+(Path A)`"]
     end
 
     subgraph VPS["VPS - Remote Host"]
         subgraph EDGE["platform-edge (another repo, L1-L5)"]
-            SEGW["Shared Edge Gateway + Audit Sidecar\n(L4 audit-only today)"]
-            SEFGA["Shared-Edge OpenFGA Runtime\nStore: api_surface (coarse)\nNO household tuples"]
+            SEGW["`Shared Edge Gateway + Audit Sidecar
+(L4 audit-only today)`"]
+            SEFGA["`Shared-Edge OpenFGA Runtime
+Store: api_surface (coarse)
+NO household tuples`"]
         end
-        TSDB["PostgreSQL / TimescaleDB\nAuthoritative telemetry, audit, runs"]
-        BKUP["Encrypted Off-Pi Backup Store\nAsync OpenFGA exports + tuple audit"]
+        TSDB["`PostgreSQL / TimescaleDB
+Authoritative telemetry, audit, runs`"]
+        BKUP["`Encrypted Off-Pi Backup Store
+Async OpenFGA exports + tuple audit`"]
     end
 
     subgraph PI["Raspberry Pi 5 - 8 GB RAM / 256 GB NVMe / Docker Compose"]
-        LOCAL["In-Home Client / HA Voice\n(Path B - survives WAN & VPS loss)"]
-        ING["Local Ingress (Traefik L2)\nPath A & Path B converge"]
-        CP["services/control-plane (L6/L7)\nAuthorizationPort + Policy Engine + Action Gateway"]
-        HFGA["Dedicated Household OpenFGA Container\nlinux/arm64 digest-pinned | SQLite on NVMe\nStore: household-only | Playground DISABLED\nCap: 256 MiB RAM, 0.5 CPU"]
-        HA["Home Assistant Container\nDevice/state substrate only"]
-        SBX["Agent Runner Sandbox (B4)\nUntrusted - NO OpenFGA network or creds"]
+        LOCAL["`In-Home Client / HA Voice
+(Path B - survives WAN & VPS loss)`"]
+        ING["`Local Ingress (Traefik L2)
+Path A & Path B converge`"]
+        CP["`services/control-plane (L6/L7)
+AuthorizationPort + Policy Engine + Action Gateway`"]
+        HFGA["`Dedicated Household OpenFGA Container
+linux/arm64 digest-pinned | SQLite (beta) on NVMe
+Store: household-only | Playground DISABLED
+Cap: 256 MiB RAM, 0.5 CPU`"]
+        HA["`Home Assistant Container
+Device/state substrate only`"]
+        SBX["`Agent Runner Sandbox (B4)
+Untrusted - NO OpenFGA network or creds`"]
     end
 
     REMOTE -->|"Path A"| SEGW
@@ -276,7 +306,8 @@ flowchart TB
     SEGW -->|"Tailnet transport != authority"| ING
     LOCAL -->|"Path B (LAN / tailnet)"| ING
     ING --> CP
-    CP -->|"B5: Authenticated payload-free Check\nPinned store_id + authorization_model_id"| HFGA
+    CP -->|"`B5: Authenticated payload-free Check
+Pinned store_id + authorization_model_id`"| HFGA
     CP -->|"Authorized + safety-approved + bound"| HA
     SBX -->|"Re-enters as full client"| ING
     SBX -.->|"NO DIRECT ACCESS"| HFGA
@@ -289,14 +320,29 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-    GIT["Git Repo: Household .fga Model\nCanonical policy_model_version (e.g. 1.0.0)"]
-    CI["Offline Validation (Issue #33)\nModel lint + policy-scenarios\nDeterministic in-memory suite"]
-    MIG["Operator Rollout on Pi 5\nopenfga migrate (SQLite)\nWrite immutable .fga model"]
-    PIN["Pinned Runtime Manifest\nstore_id + authorization_model_id\n<-> policy_model_version"]
-    CHK["control-plane AuthorizationPort\nExplicit store_id + authorization_model_id\nPayload-free Check (no cache until U9)"]
-    AUD["B5 Audit & Bound Approval\ncorrelation_id + decision_id\npolicy_model_version + store/model IDs"]
-    EXP["Async Encrypted Backup to VPS\nPeriodic + post-mutation tuple export"]
-    REC["Disaster Recovery Rebuild\nGit .fga + Topology (#30)\n+ Verified Encrypted VPS Tuples\n(expired guests pruned, fail-closed until verified)"]
+    GIT["`Git Repo: Household .fga Model
+Canonical policy_model_version (e.g. 1.0.0)`"]
+    CI["`Offline Validation (Issue #33)
+Model lint + policy-scenarios
+Deterministic in-memory suite`"]
+    MIG["`Operator Rollout on Pi 5
+openfga migrate (SQLite)
+Write immutable .fga model`"]
+    PIN["`Pinned Runtime Manifest
+store_id + authorization_model_id
+↔ policy_model_version`"]
+    CHK["`control-plane AuthorizationPort
+Explicit store_id + authorization_model_id
+Payload-free Check (no cache until U9)`"]
+    AUD["`B5 Audit & Bound Approval
+correlation_id + decision_id
+policy_model_version + store/model IDs`"]
+    EXP["`Async Encrypted Backup to VPS
+Periodic + post-mutation tuple export`"]
+    REC["`Disaster Recovery Rebuild
+Git .fga + Topology (#30) + Verified Encrypted VPS Tuples
+(expired guests pruned, offline revocations reviewed,
+fail-closed until verified)`"]
 
     GIT --> CI --> MIG --> PIN --> CHK --> AUD
     PIN --> EXP --> REC
@@ -375,7 +421,7 @@ operational convenience is real but recoverable (×1). Scores range from `−2`
 | Model rollout & audit correlation | 2 | −2 | +1 | **+2** | +2 | 0 |
 | Backup & disaster-recovery durability | 1 | +2 | +2 | **+1** | +1 | +2 |
 | Operational simplicity (total lifecycle) | 1 | +1 | +1 | **+1** | −1 | −2 |
-| **Weighted total** | | **−27** | **−9** | **+36** | **+30** | **+5** |
+| **Weighted total** | | **−25** | **−5** | **+36** | **+30** | **+5** |
 
 ### Why each rejected option loses
 
@@ -446,9 +492,13 @@ headroom:
 
 ### Negative
 
-- **One additional container on Pi Compose:** Adds a digest-pinned OpenFGA
-  container, SQLite migration step (`openfga migrate`), health probe, and
-  resource cap to manage on the Pi.
+- **One additional container on Pi Compose + `SQLite (beta)` operational maturity:**
+  Adds a digest-pinned OpenFGA container, SQLite migration step
+  (`openfga migrate`), explicit WAL/busy-timeout URI parameters,
+  `OPENFGA_DATASTORE_MAX_OPEN_CONNS` tuning, health probe, and resource cap to
+  manage on the Pi. Because OpenFGA documents SQLite as `SQLite (beta)`,
+  post-acceptance rollout must explicitly validate concurrency, restart, and
+  crash-recovery behavior before production reliance.
 - **Operational backup discipline required:** Because the Pi NVMe is single-host
   consumer hardware, encrypted asynchronous tuple exports to the VPS and
   periodic rebuild drills become mandatory operational hygiene.
@@ -482,7 +532,7 @@ of the chosen topology:
 | **S1** | **No shared runtime or store with `platform-edge`** | Separate Pi container, separate `store_id`, separate credentials. Coarse edge `api_surface` decisions are never accepted as household authorization. |
 | **S2** | **Co-location on the Pi is never trust (B5 boundary)** | Even inside Pi Docker Compose, OpenFGA binds to an internal control-plane-only network with **zero published host ports**, requires authenticated client access held exclusively by `services/control-plane`, and disables its interactive playground (`OPENFGA_PLAYGROUND_ENABLED=false`). |
 | **S3** | **Zero access from agent runner sandboxes (B4)** | Agent sandboxes (`services/runner-control` containers) have no network route to the OpenFGA internal network and hold no OpenFGA credentials; they re-enter only through Pi ingress (B3) as governed clients. |
-| **S4** | **Payload-free B5 crossing (ADR-0008 §2)** | Only strict `AuthorizationDecisionRequest` metadata (`principal`, `acting`, `action`, `resource`, `correlation`, optional `context_digest`, `requested_at`) crosses `AuthorizationPort`. Request bodies, household state payloads, and device commands are rejected by strict Zod schema validation before reaching the adapter. |
+| **S4** | **Payload-free B5 crossing (ADR-0008 §2)** | Only strict `AuthorizationDecisionRequest` fields (`contract_id`, `contract_version`, `principal` (`sub`, `principal_type`, `acting`), `action`, `resource`, `correlation`, optional `context_digest`, `requested_at`) cross `AuthorizationPort`. Request bodies, household state payloads, and device commands are rejected by strict Zod schema validation before reaching the adapter. |
 | **S5** | **First-class `agent` type and dual `sub`/`actor` evaluation (ADR-0004)** | The household `.fga` model models `user`, `service`, and `agent` distinctly, requires both valid agent-to-actor delegation AND actor permission on the resource, and distinguishes explicit `autonomous` runs from delegated runs. |
 | **S6** | **Immutable models and explicit pin verification** | Models originate only from reviewed Git `.fga` artifacts. Every `Check` specifies both `store_id` and `authorization_model_id`; any mismatch against the expected `policy_model_version` fails closed (`policy_model_incompatible`). |
 | **S7** | **Fail closed on `unknown` / unreachable (ADR-0008 §7, ADR-0009)** | Any transport error, timeout, 5xx, malformed response, or SQLite lock error returns `verdict: "indeterminate"` with `unavailable_dependency: "policy-decision-point"` — never `permit`. |
@@ -569,7 +619,11 @@ land **immediately offline** versus work that stays **gated**.
    - Emit mandatory B5 audit records carrying `correlation_id`, `decision_id`,
      `sub`, `principal_type`, `acting`, `deciding_control`, `reason_code`, and
      `policy_model_version` (and propagate audit failures rather than returning
-     an unaudited permit).
+     an unaudited permit). Because bootstrap `AuditRecordInput` in
+     `services/control-plane/src/audit/` does not yet carry `decisionId` or
+     `policyModelVersion`, issue #33 should extend `AuditRecordInput` (or adopt
+     issue #34's typed audit event contracts) to record both fields on B5
+     events.
 4. **Deterministic in-memory reference/mock `AuthorizationPort` adapter:**
    - Pure TypeScript offline evaluator implementing the exact household model
      semantics (area/home inheritance, dual agent+actor delegation check,
@@ -649,11 +703,11 @@ This ADR may move from `Proposed` to `Accepted` when a human reviewer confirms:
 | # | Obligation | Owner |
 |---|---|---|
 | **O1** | Author the declarative household `.fga` model, shared-edge gap analysis, contract-aligned `AuthorizationPort`, deterministic offline adapter, and policy-scenario suite without adding an `openfga` runtime dependency. | Issue #33 (unblocked offline) |
-| **O2** | **Atomic acceptance reconciliation (in the accepting change only — not before):** (1) update [`docs/decisions/INDEX.md`](INDEX.md) to move ADR-0026 from *Under review* to *Implementation decisions* as `Accepted`, add an `### ADR-0026 acceptance record`, update the *Still blocked* U8 row and *Which ADRs apply* mapping; (2) mark [U8](../architecture/unresolved-decisions.md#u8) resolved **in place** in [`unresolved-decisions.md`](../architecture/unresolved-decisions.md) and its summary table; (3) update [`system-context.md`](../architecture/system-context.md), [`trust-boundaries.md`](../architecture/trust-boundaries.md), [`identity-and-authorization-flow.md`](../architecture/identity-and-authorization-flow.md), and [`degraded-mode.md`](../architecture/degraded-mode.md) (specifically reflecting that `wan_down` and `vps_down` retain Pi-local OpenFGA while `authz_unreachable` and `idp_unreachable` remain unchanged). | The accepting change |
-| **O3** | Define the digest-pinned `linux/arm64` Household OpenFGA Compose service in [`deploy/compose/`](../../deploy/compose/README.md) with `OPENFGA_DATASTORE_ENGINE=sqlite`, `OPENFGA_PLAYGROUND_ENABLED=false`, internal-only networking, B5 client auth, zero B4 runner reachability, and explicit CPU/memory limits (`0.5` CPU / `256 MiB` RAM). | Post-acceptance deployment task contract |
+| **O2** | **Atomic acceptance reconciliation (in the accepting change only — not before):** (1) execute the lifecycle transition through `governance/state.json` per [ADR-0021](ADR-0021-establish-machine-readable-governance-state.md)/[ADR-0023](ADR-0023-separate-governance-decision-dates-from-git-commit-timestamps.md) once the governance-state registry is active (never reusing the permanently expired [ADR-0024](ADR-0024-permit-one-atomic-pre-registry-governance-acceptance-bridge.md) pre-registry bridge); (2) update [`docs/decisions/INDEX.md`](INDEX.md) completely — remove ADR-0026's row and its `ADR-0026 is Proposed` blockquote from *Under review*, add ADR-0026 to *Implementation decisions* as `Accepted`, add an `### ADR-0026 acceptance record`, and update the top accepted-set/closed-U summary, the *Still blocked* U8 row, and the *Which ADRs apply* mapping; (3) mark [U8](../architecture/unresolved-decisions.md#u8) resolved **in place** in [`unresolved-decisions.md`](../architecture/unresolved-decisions.md) and its summary table; (4) update [`system-context.md`](../architecture/system-context.md), [`trust-boundaries.md`](../architecture/trust-boundaries.md), [`identity-and-authorization-flow.md`](../architecture/identity-and-authorization-flow.md), [`degraded-mode.md`](../architecture/degraded-mode.md) (specifically reflecting that `wan_down` and `vps_down` retain Pi-local OpenFGA while `authz_unreachable` and `idp_unreachable` remain unchanged), and any affected current-state mirrors ([`AGENTS.md`](../../AGENTS.md), [`docs/AGENTS.md`](../AGENTS.md)). | The accepting change |
+| **O3** | Define the digest-pinned `linux/arm64` Household OpenFGA Compose service in [`deploy/compose/`](../../deploy/compose/README.md) with `OPENFGA_DATASTORE_ENGINE=sqlite` (`SQLite (beta)`), explicit WAL and busy-timeout URI parameters (`?_journal_mode=WAL&_busy_timeout=...`), explicit `OPENFGA_DATASTORE_MAX_OPEN_CONNS` tuning, `OPENFGA_PLAYGROUND_ENABLED=false`, internal-only networking, B5 client auth, zero B4 runner reachability, explicit CPU/memory limits (`0.5` CPU / `256 MiB` RAM), and concurrency/restart verification on the Pi 5. | Post-acceptance deployment task contract |
 | **O4** | Implement the live `OpenFgaAuthorizationAdapter` behind `AuthorizationPort` with pinned `(store_id, authorization_model_id)` verification, strict `AuthorizationDecisionRequest` validation, `policy_model_version` mapping, `indeterminate` fail-closed handling, and B5 audit correlation. | Post-acceptance live-adapter task contract |
 | **O5** | Add a mechanical repository/Compose check asserting: no published host port on Household OpenFGA, `OPENFGA_PLAYGROUND_ENABLED=false`, explicit resource limits, zero network attachment to B4 runner sandboxes, and zero reference to `platform-edge`'s OpenFGA endpoint/store in `services/control-plane/`. | Post-acceptance deployment task contract |
-| **O6** | Author the encrypted off-Pi backup export job and Pi NVMe disaster-recovery rebuild runbook in [`docs/operations/`](../operations/INDEX.md), including a verified drill confirming expired guest tuples are pruned and the service stays fail-closed until model-pin verification succeeds. | Post-acceptance operations task contract |
+| **O6** | Author the encrypted off-Pi backup export job and Pi NVMe disaster-recovery rebuild runbook in [`docs/operations/`](../operations/INDEX.md), including a verified drill confirming expired guest tuples are pruned, the offline-revocation RPO operator-review checklist is completed to re-apply any unshipped `wan_down`/`vps_down` revocations, and the service stays fail-closed until model-pin verification succeeds. | Post-acceptance operations task contract |
 | **O7** | Execute a Pi WAN-disconnect and OpenFGA-stop drill verifying both decoupled `wan_down` live local authz and strict `authz_unreachable` fail-closed refusal naming `policy-decision-point`. | Post-acceptance operations drill (with ADR-0009 obligation #6) |
 | **O8** | Resolve [U9](../architecture/unresolved-decisions.md#u9) (issue #14) before adding any authorization decision caching, and resolve [U1](../architecture/unresolved-decisions.md#u1) before implementing any `BOUNDED` offline authority fallback. | Separate future ADRs |
 
@@ -668,7 +722,10 @@ This ADR may move from `Proposed` to `Accepted` when a human reviewer confirms:
   [ADR-0008](ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md) ·
   [ADR-0009](ADR-0009-define-degraded-mode-and-offline-authorization.md) ·
   [ADR-0012](ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) ·
-  [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md)
+  [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md) ·
+  [ADR-0021](ADR-0021-establish-machine-readable-governance-state.md) ·
+  [ADR-0023](ADR-0023-separate-governance-decision-dates-from-git-commit-timestamps.md) ·
+  [ADR-0024](ADR-0024-permit-one-atomic-pre-registry-governance-acceptance-bridge.md)
 - [`docs/architecture/unresolved-decisions.md#u8`](../architecture/unresolved-decisions.md#u8) ·
   [`docs/architecture/system-context.md`](../architecture/system-context.md) ·
   [`docs/architecture/trust-boundaries.md`](../architecture/trust-boundaries.md) ·
