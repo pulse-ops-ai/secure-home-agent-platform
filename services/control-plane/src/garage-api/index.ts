@@ -32,6 +32,20 @@ export {
   type GarageHttpOfflineDemoReport,
 } from './garage-http-demo.js'
 export {
+  OFFLINE_SCENARIO_CATALOG,
+  resolveOfflineScenarioId,
+  startOfflineScenarioServer,
+  type OfflineScenarioAuditSummary,
+  type OfflineScenarioDescriptor,
+  type OfflineScenarioDoorSummary,
+  type OfflineScenarioMetricsSnapshot,
+  type OfflineScenarioServerOptions,
+  type OfflineScenarioSessionMode,
+  type OfflineScenarioSnapshot,
+  type OfflineScenarioSwitchResult,
+  type RunningOfflineScenarioServer,
+} from './offline-scenario-server.js'
+export {
   CountingGarageDoorSubstrateReader,
   createGarageApiAuthorizationAuditRecorder,
   GARAGE_API_TOKENS,
