@@ -94,8 +94,21 @@ pnpm --filter @secure-home/control-plane run demo:garage-http
 node services/control-plane/dist/garage-api/garage-http-demo.js --json
 ```
 
-See [`src/garage-api/README.md`](src/garage-api/README.md) and
-[`openspec/changes/garage-door-state-api/proposal.md`](../../openspec/changes/garage-door-state-api/proposal.md)
+Run the interactive local text CLI (GitHub Issue #38 — spawns
+`services/control-plane/dist/garage-api/offline-scenario-server.js` in a
+separate OS child process and drives `@secure-home/web` → `HomeStatusAgent` →
+`@secure-home/agent-sdk` over real loopback HTTP across all 9 configurable
+synthetic household scenarios):
+
+```sh
+pnpm run demo:home-status
+# or scripted non-interactive walkthrough across all 9 scenarios:
+pnpm run demo:home-status -- --walkthrough
+```
+
+See [`src/garage-api/README.md`](src/garage-api/README.md),
+[`openspec/changes/garage-door-state-api/proposal.md`](../../openspec/changes/garage-door-state-api/proposal.md),
+and [`openspec/changes/interactive-home-status-cli/proposal.md`](../../openspec/changes/interactive-home-status-cli/proposal.md)
 for details.
 
 ### Offline Household Authorization Model & Port (`src/authorization/`)

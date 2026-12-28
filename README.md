@@ -504,6 +504,10 @@ pnpm run format:check          # Prettier — the single formatting authority
 pnpm run check:workspace       # taxonomy + dependency direction
 pnpm lint && pnpm typecheck && pnpm test && pnpm build
 
+# Offline interactive local Home Status CLI (Issue #38 — real loopback HTTP, zero live HA/cloud)
+pnpm run demo:home-status
+pnpm run demo:home-status -- --walkthrough
+
 # Python — the admitted inference boundary only
 uv sync --all-packages --locked
 uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest

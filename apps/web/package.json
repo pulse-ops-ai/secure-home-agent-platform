@@ -2,7 +2,7 @@
   "name": "@secure-home/web",
   "version": "0.0.0",
   "private": true,
-  "description": "Household web application \u2014 boundary only, no Next.js scaffold.",
+  "description": "Household client application — local interactive text/CLI experience for read-only home status (no Next.js scaffold).",
   "license": "UNLICENSED",
   "type": "module",
   "main": "dist/index.js",
@@ -17,15 +17,22 @@
     "dist"
   ],
   "scripts": {
-    "lint": "secure-home-lint src",
+    "lint": "pnpm run deps && secure-home-lint src",
+    "pretypecheck": "pnpm run deps",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --passWithNoTests",
-    "build": "tsc -p tsconfig.build.json"
+    "test": "pnpm run deps && pnpm run build && vitest run --passWithNoTests",
+    "build": "tsc -p tsconfig.build.json",
+    "deps": "pnpm --filter @secure-home/contracts run build && pnpm --filter @secure-home/errors --filter @secure-home/events --filter @secure-home/query-model run build && pnpm --filter @secure-home/api-contracts run build && pnpm --filter @secure-home/agent-sdk run build && pnpm --filter @secure-home/agent-home-status run build"
+  },
+  "dependencies": {
+    "@secure-home/agent-home-status": "workspace:*",
+    "@secure-home/agent-sdk": "workspace:*"
   },
   "devDependencies": {
     "@secure-home/lint-config": "workspace:*",
     "@secure-home/testing": "workspace:*",
     "@secure-home/tsconfig": "workspace:*",
+    "@types/node": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
   }

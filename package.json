@@ -29,6 +29,7 @@
     "check:secrets": "bash scripts/scan-secrets.sh",
     "check:set-releases": "node scripts/check-set-releases.mjs",
     "check:workspace": "node scripts/check-workspace.mjs",
+    "demo:home-status": "pnpm --filter @secure-home/web... --filter @secure-home/control-plane... run build && node scripts/run-home-status-cli.mjs",
     "deps:check": "syncpack lint",
     "deps:fix": "syncpack fix",
     "deps:format": "syncpack format",

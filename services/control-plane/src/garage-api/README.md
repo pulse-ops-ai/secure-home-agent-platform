@@ -85,8 +85,28 @@ pnpm --filter @secure-home/control-plane run demo:garage-http
 node services/control-plane/dist/garage-api/garage-http-demo.js --json
 ```
 
+## Offline Local Scenario Server & Interactive CLI (Issue #38)
+
+`offline-scenario-server.ts` exports `startOfflineScenarioServer(...)` and runs
+as a standalone loopback child process
+(`node services/control-plane/dist/garage-api/offline-scenario-server.js`)
+hosting the real `#35` `startGovernedControlPlane(...)` HTTP server with live
+fixture switching across all 9 synthetic household scenarios (`closed`, `open`,
+`moving`, `contradictory`, `stale`, `ha-disconnected`, `authz-denied`,
+`authz-unavailable`, `multi-door`) plus sub-state variants. Stdin/stdout
+JSON-lines IPC controls only synthetic scenario switching and sanitized audit
+inspection; every household question executes over real loopback HTTP.
+
+Launch the interactive CLI or scripted walkthrough from a clean worktree:
+
+```sh
+pnpm run demo:home-status
+pnpm run demo:home-status -- --walkthrough
+```
+
 ## Related
 
+- [Household Client App (`apps/web`)](../../../../apps/web/README.md) — Local interactive text CLI client
 - [Control Plane README](../../README.md) — Service overview and module table
 - [Household State README](../household-state/README.md) — Topology-backed garage-door state normalization
 - [Authorization README](../authorization/README.md) — Offline OpenFGA model and `HouseholdAuthorizationPort`

@@ -161,6 +161,13 @@ importers:
         version: 4.1.10(@types/node@24.10.1)(vite@8.2.0(@types/node@24.10.1)(yaml@2.9.0))
 
   apps/web:
+    dependencies:
+      '@secure-home/agent-home-status':
+        specifier: workspace:*
+        version: link:../../agents/implementations/typescript/home-status
+      '@secure-home/agent-sdk':
+        specifier: workspace:*
+        version: link:../../packages/agent-sdk
     devDependencies:
       '@secure-home/lint-config':
         specifier: workspace:*
@@ -171,6 +178,9 @@ importers:
       '@secure-home/tsconfig':
         specifier: workspace:*
         version: link:../../packages/tsconfig
+      '@types/node':
+        specifier: 'catalog:'
+        version: 24.10.1
       typescript:
         specifier: 'catalog:'
         version: 7.0.2
