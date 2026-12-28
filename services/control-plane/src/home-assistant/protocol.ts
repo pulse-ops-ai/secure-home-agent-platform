@@ -249,25 +249,131 @@ export function serializeReadOnlyOutboundMessage(message: ReadOnlyHaOutboundMess
 // Inbound Home Assistant WebSocket protocol schemas & parsers
 // ---------------------------------------------------------------------------
 
-const ISO_WITH_TIMEZONE_PATTERN =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|z|[+-]\d{2}:\d{2})$/
+const MAX_ISO_TIMESTAMP_LENGTH = 64
+
+const ISO_UTC_MICROS_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):(\d{2}))$/
+
+export interface ParsedIsoUtcMicros {
+  /**
+   * Canonical UTC ISO-8601 string compatible with `@secure-home/contracts`
+   * `z.iso.datetime()`. Preserves 6 fractional microsecond digits whenever
+   * sub-millisecond precision is non-zero, and 3 millisecond digits otherwise.
+   */
+  readonly isoUtc: string
+  /** Canonical millisecond-precision UTC ISO-8601 string (3 fractional digits). */
+  readonly isoUtcMillis: string
+  /** Exact Unix epoch timestamp in integer microseconds (no float loss). */
+  readonly epochMicros: bigint
+}
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
+}
+
+function daysInUtcMonth(year: number, month: number): number {
+  switch (month) {
+    case 2:
+      return isLeapYear(year) ? 29 : 28
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30
+    default:
+      return 31
+  }
+}
+
+/**
+ * Strictly linear-time RFC 3339 / ISO-8601 UTC timestamp parser preserving
+ * exact integer microsecond (`bigint`) precision without floating-point loss
+ * or millisecond truncation.
+ *
+ * Rejects naive timestamps without an explicit timezone designator and invalid
+ * calendar dates (e.g., February 30).
+ */
+export function parseIsoUtcMicros(raw: string): ParsedIsoUtcMicros | undefined {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed.length > MAX_ISO_TIMESTAMP_LENGTH) {
+    return undefined
+  }
+  const match = ISO_UTC_MICROS_PATTERN.exec(trimmed)
+  if (match === null) {
+    return undefined
+  }
+
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const hour = Number(match[4])
+  const minute = Number(match[5])
+  const second = Number(match[6])
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > daysInUtcMonth(year, month) ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return undefined
+  }
+
+  let offsetMinutes = 0
+  if (match[8] === undefined) {
+    const offsetSign = match[9] === '-' ? -1 : 1
+    const offsetHours = Number(match[10])
+    const offsetMins = Number(match[11])
+    if (offsetHours > 23 || offsetMins > 59) {
+      return undefined
+    }
+    offsetMinutes = offsetSign * (offsetHours * 60 + offsetMins)
+  }
+
+  const utcDate = new Date(0)
+  utcDate.setUTCFullYear(year, month - 1, day)
+  utcDate.setUTCHours(hour, minute, second, 0)
+  const baseMs = utcDate.getTime() - offsetMinutes * 60_000
+  if (!Number.isSafeInteger(baseMs)) {
+    return undefined
+  }
+
+  const fracRaw = match[7] ?? ''
+  const microsPart = fracRaw.length > 0 ? BigInt(fracRaw.padEnd(6, '0').slice(0, 6)) : 0n
+  const epochMicros = BigInt(baseMs) * 1_000n + microsPart
+
+  // Floor-divide to whole milliseconds so subMsMicros is strictly in 0..999.
+  const wholeMsBig = epochMicros >= 0n ? epochMicros / 1_000n : (epochMicros - 999n) / 1_000n
+  const wholeMs = Number(wholeMsBig)
+  if (!Number.isSafeInteger(wholeMs)) {
+    return undefined
+  }
+  const subMsMicros = epochMicros - wholeMsBig * 1_000n
+  const isoUtcMillis = new Date(wholeMs).toISOString()
+  const isoUtc =
+    subMsMicros === 0n
+      ? isoUtcMillis
+      : `${isoUtcMillis.slice(0, -1)}${subMsMicros.toString().padStart(3, '0')}Z`
+
+  return Object.freeze({
+    isoUtc,
+    isoUtcMillis,
+    epochMicros,
+  })
+}
 
 /**
  * Normalizes a Home Assistant RFC 3339 / ISO-8601 timestamp (including
  * `+00:00` offsets and microsecond fractions) into a canonical `Z`-suffixed
- * UTC ISO-8601 string compatible with `@secure-home/contracts` `z.iso.datetime()`.
+ * UTC ISO-8601 string compatible with `@secure-home/contracts` `z.iso.datetime()`
+ * while preserving full microsecond precision whenever non-zero.
  * Rejects naive timestamps without an explicit timezone designator.
  */
 export function normalizeHaTimestampToUtcIso(raw: string): string | undefined {
-  const trimmed = raw.trim()
-  if (!ISO_WITH_TIMEZONE_PATTERN.test(trimmed)) {
-    return undefined
-  }
-  const ms = Date.parse(trimmed)
-  if (!Number.isFinite(ms)) {
-    return undefined
-  }
-  return new Date(ms).toISOString()
+  return parseIsoUtcMicros(raw)?.isoUtc
 }
 
 const HaUtcTimestampSchema = z.string().transform((raw, ctx) => {
@@ -345,6 +451,33 @@ const HaResultFailureFrameSchema = z.object({
   error: HaResultErrorSchema.optional(),
 })
 
+const HaStateChangedEventDataSchema = z
+  .object({
+    entity_id: HaEntityIdSchema,
+    old_state: HaEntityStateSchema.nullable().optional(),
+    new_state: HaEntityStateSchema.nullable(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.new_state !== null && data.new_state.entity_id !== data.entity_id) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['new_state', 'entity_id'],
+        message: 'new_state.entity_id must match event data.entity_id',
+      })
+    }
+    if (
+      data.old_state !== undefined &&
+      data.old_state !== null &&
+      data.old_state.entity_id !== data.entity_id
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['old_state', 'entity_id'],
+        message: 'old_state.entity_id must match event data.entity_id',
+      })
+    }
+  })
+
 const HaStateChangedEventFrameSchema = z.object({
   id: z.number().int().positive(),
   type: z.literal('event'),
@@ -352,11 +485,7 @@ const HaStateChangedEventFrameSchema = z.object({
     event_type: z.literal('state_changed'),
     time_fired: HaUtcTimestampSchema,
     origin: z.string().optional(),
-    data: z.object({
-      entity_id: HaEntityIdSchema,
-      old_state: HaEntityStateSchema.nullable().optional(),
-      new_state: HaEntityStateSchema.nullable(),
-    }),
+    data: HaStateChangedEventDataSchema,
   }),
 })
 

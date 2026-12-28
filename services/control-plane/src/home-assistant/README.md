@@ -81,6 +81,7 @@ command-sending API exists anywhere in this module.
 | `credential.ts` | `HomeAssistantCredentialBox`, `HomeAssistantTokenProvider`, strict URL/config Zod validation, text sanitization |
 | `protocol.ts` | Closed read-only command allowlist, `assertReadOnlyOutboundMessage`, wire guard, inbound frame & registry Zod parsers |
 | `normalizer.ts` | Pure normalization into `@secure-home/contracts` `GarageDoorStateOutcome` + `@secure-home/errors` warning/problem mappers |
-| `client.ts` | `ReadOnlyHomeAssistantClient` lifecycle, handshake, state cache, non-admin registry reads, heartbeat, bounded reconnect |
+| `client.ts` | `ReadOnlyHomeAssistantClient` lifecycle, handshake, microsecond-ordered state cache, non-admin registry reads, heartbeat, bounded reconnect |
+| `registry-bridge.ts` | Lossless `toSubstrateRegistrySnapshot()` bridge from `HaRegistrySnapshot` to validated `SubstrateRegistrySnapshot` for `detectTopologyDrift()` |
 | `fake-server.ts` | Self-contained zero-dependency RFC 6455 synthetic HA WebSocket server fixture (`node:http` + `node:crypto`) |
 | `index.ts` | Bounded production module exports (excludes test fixture) |

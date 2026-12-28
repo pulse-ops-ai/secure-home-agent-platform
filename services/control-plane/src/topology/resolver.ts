@@ -40,6 +40,14 @@ export type TopologyAmbiguousReasonCode =
 export type TopologyNotFoundReasonCode =
   'unknown_reference' | 'area_mismatch' | 'capability_mismatch'
 
+/**
+ * Uniform, non-disclosing public error detail emitted for all `not_found`
+ * topology resolution outcomes so callers cannot infer whether an out-of-scope
+ * resource exists in another home, area, or capability class.
+ */
+export const PUBLIC_RESOURCE_NOT_FOUND_DETAIL =
+  'The requested household resource was not found.' as const
+
 export interface TopologyResolveQuery {
   readonly reference: string
   readonly home?: string
@@ -335,26 +343,17 @@ function selectEntityForDevice(
   capabilityClass?: CapabilityClass,
 ): TopologyResolutionResult {
   const allDeviceEntities = index.entitiesByDeviceId.get(device.id) ?? []
-  const matchingEntities =
-    capabilityClass !== undefined
-      ? allDeviceEntities.filter((entity) => entity.capability_class === capabilityClass)
-      : allDeviceEntities
+  const effectiveCapability = capabilityClass ?? device.capability_class
+  const matchingEntities = allDeviceEntities.filter(
+    (entity) => entity.capability_class === effectiveCapability,
+  )
 
   if (matchingEntities.length === 0) {
-    if (capabilityClass !== undefined) {
-      return Object.freeze({
-        outcome: 'not_found',
-        query,
-        reason_code: 'capability_mismatch',
-        detail: `Device "${device.id}" has no entity matching capability_class "${capabilityClass}".`,
-      })
-    }
     return Object.freeze({
-      outcome: 'ambiguous',
+      outcome: 'not_found',
       query,
-      reason_code: 'multiple_primary_entities',
-      candidates: Object.freeze([]),
-      detail: `Device "${device.id}" has no selectable entity.`,
+      reason_code: 'capability_mismatch',
+      detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
     })
   }
 
@@ -365,10 +364,7 @@ function selectEntityForDevice(
 
   if (device.primary_entity_id !== undefined) {
     const explicitPrimary = index.entitiesById.get(device.primary_entity_id)
-    if (
-      explicitPrimary !== undefined &&
-      (capabilityClass === undefined || explicitPrimary.capability_class === capabilityClass)
-    ) {
+    if (explicitPrimary !== undefined && explicitPrimary.capability_class === effectiveCapability) {
       return buildResolvedOutcome(
         index,
         projectResourceFor(explicitPrimary),
@@ -449,7 +445,7 @@ function resolveScopeFilters(
             outcome: 'not_found',
             query: rawQuery,
             reason_code: 'area_mismatch',
-            detail: `No configured home matches scope "${homeQuery}".`,
+            detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
           }),
         }
       }
@@ -495,7 +491,7 @@ function resolveScopeFilters(
             outcome: 'not_found',
             query: rawQuery,
             reason_code: 'area_mismatch',
-            detail: `Area "${exactArea.id}" does not belong to home scope "${scopedHomeId}".`,
+            detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
           }),
         }
       }
@@ -517,7 +513,7 @@ function resolveScopeFilters(
             outcome: 'not_found',
             query: rawQuery,
             reason_code: 'area_mismatch',
-            detail: `No configured area matches scope "${areaQuery}".`,
+            detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
           }),
         }
       }
@@ -599,7 +595,7 @@ export function resolveTopologyReference(
       outcome: 'not_found',
       query: rawReference,
       reason_code: 'unknown_reference',
-      detail: 'Household reference query must not be empty.',
+      detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
     })
   }
 
@@ -616,7 +612,7 @@ export function resolveTopologyReference(
         outcome: 'not_found',
         query: rawReference,
         reason_code: 'area_mismatch',
-        detail: `Entity "${exactEntity.id}" does not belong to the requested home/area scope.`,
+        detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
       })
     }
     if (
@@ -627,7 +623,7 @@ export function resolveTopologyReference(
         outcome: 'not_found',
         query: rawReference,
         reason_code: 'capability_mismatch',
-        detail: `Entity "${exactEntity.id}" has capability_class "${exactEntity.capability_class}", expected "${query.capabilityClass}".`,
+        detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
       })
     }
     const parentDevice = index.devicesById.get(exactEntity.device_id)
@@ -650,7 +646,7 @@ export function resolveTopologyReference(
         outcome: 'not_found',
         query: rawReference,
         reason_code: 'area_mismatch',
-        detail: `Device "${exactDevice.id}" does not belong to the requested home/area scope.`,
+        detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
       })
     }
     return selectEntityForDevice(
@@ -671,7 +667,7 @@ export function resolveTopologyReference(
       outcome: 'not_found',
       query: rawReference,
       reason_code: 'unknown_reference',
-      detail: `No configured household device or entity matches "${rawReference}".`,
+      detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
     })
   }
 
@@ -687,7 +683,7 @@ export function resolveTopologyReference(
       outcome: 'not_found',
       query: rawReference,
       reason_code: 'area_mismatch',
-      detail: `Reference "${rawReference}" exists in topology but does not match the requested home/area scope.`,
+      detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
     })
   }
 
@@ -711,7 +707,7 @@ export function resolveTopologyReference(
       outcome: 'not_found',
       query: rawReference,
       reason_code: 'capability_mismatch',
-      detail: `Reference "${rawReference}" does not match capability_class "${query.capabilityClass ?? ''}".`,
+      detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
     })
   }
 
@@ -833,6 +829,10 @@ export function findEntityBySubstrateId(
  * Projects a non-resolved (`ambiguous` or `not_found`) topology resolution
  * outcome into a canonical RFC 9457 `ProblemDetails` document from
  * `@secure-home/errors`.
+ *
+ * All `not_found` outcomes (whether `unknown_reference`, `area_mismatch`, or
+ * `capability_mismatch`) emit a uniform, non-disclosing 404 payload so callers
+ * cannot probe for the existence of out-of-scope resources.
  */
 export function resolutionFailureToProblemDetails(
   result: TopologyAmbiguousResult | TopologyNotFoundResult,
@@ -849,7 +849,7 @@ export function resolutionFailureToProblemDetails(
   return createProblemDetails({
     code: 'resource.not_found',
     title: 'Household resource not found',
-    detail: result.detail,
+    detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
     ...correlation,
   })
 }

@@ -584,6 +584,93 @@ describe('household topology schema and validation (issue #30)', () => {
       const err = captureValidationError(() => parseHouseholdTopology(input))
       expect(err.issues.some((i) => i.code === 'duplicate_alias')).toBe(true)
     })
+
+    it.each([
+      'cover.main_garage_door',
+      'Cover.Main_Garage_Door',
+      '  lock.front_door  ',
+      'binary_sensor.garage_contact',
+    ])(
+      'rejects raw Home Assistant substrate entity id %j in aliases and names across homes, areas, devices, and entities',
+      (rawSubstrateAlias) => {
+        const inDeviceAlias = cloneSingleGarageInput()
+        const dev = inDeviceAlias.devices[0]
+        if (dev !== undefined) {
+          dev.aliases = [...(dev.aliases ?? []), rawSubstrateAlias]
+        }
+        const devErr = captureValidationError(() => parseHouseholdTopology(inDeviceAlias))
+        expect(devErr.issues.some((i) => i.code === 'raw_substrate_id_forbidden')).toBe(true)
+
+        const inEntityAlias = cloneSingleGarageInput()
+        const ent = inEntityAlias.entities[0]
+        if (ent !== undefined) {
+          ent.aliases = [...(ent.aliases ?? []), rawSubstrateAlias]
+        }
+        const entErr = captureValidationError(() => parseHouseholdTopology(inEntityAlias))
+        expect(entErr.issues.some((i) => i.code === 'raw_substrate_id_forbidden')).toBe(true)
+
+        const inAreaAlias = cloneSingleGarageInput()
+        const area = inAreaAlias.areas[0]
+        if (area !== undefined) {
+          area.aliases = [...(area.aliases ?? []), rawSubstrateAlias]
+        }
+        const areaErr = captureValidationError(() => parseHouseholdTopology(inAreaAlias))
+        expect(areaErr.issues.some((i) => i.code === 'raw_substrate_id_forbidden')).toBe(true)
+
+        const inHomeAlias = cloneSingleGarageInput()
+        const home = inHomeAlias.homes[0]
+        if (home !== undefined) {
+          home.aliases = [...(home.aliases ?? []), rawSubstrateAlias]
+        }
+        const homeErr = captureValidationError(() => parseHouseholdTopology(inHomeAlias))
+        expect(homeErr.issues.some((i) => i.code === 'raw_substrate_id_forbidden')).toBe(true)
+
+        const inDeviceName = cloneSingleGarageInput()
+        const namedDev = inDeviceName.devices[0]
+        if (namedDev !== undefined) {
+          namedDev.name = rawSubstrateAlias
+        }
+        const nameErr = captureValidationError(() => parseHouseholdTopology(inDeviceName))
+        expect(nameErr.issues.some((i) => i.code === 'raw_substrate_id_forbidden')).toBe(true)
+      },
+    )
+
+    it('rejects a device that has no bound entity matching device.capability_class', () => {
+      const input: HouseholdTopologyInput = {
+        schema_version: TOPOLOGY_SCHEMA_VERSION,
+        homes: [{ id: 'home:p', name: 'Home', aliases: [] }],
+        areas: [{ id: 'area:g', home_id: 'home:p', name: 'Garage', aliases: [] }],
+        devices: [
+          {
+            id: 'door:misconfigured-opener',
+            home_id: 'home:p',
+            area_id: 'area:g',
+            name: 'Misconfigured Opener',
+            aliases: ['garage opener'],
+            capability_class: 'capability:garage_door',
+            sensitivity: 'household-sensitive',
+          },
+        ],
+        entities: [
+          {
+            id: 'entity:opener-light-only',
+            home_id: 'home:p',
+            area_id: 'area:g',
+            device_id: 'door:misconfigured-opener',
+            name: 'Opener Bulb',
+            aliases: [],
+            capability_class: 'capability:lighting',
+            sensitivity: 'household-sensitive',
+            substrate_entity_id: 'light.opener_bulb',
+            role: 'primary',
+            priority: 0,
+          },
+        ],
+      }
+
+      const err = captureValidationError(() => parseHouseholdTopology(input))
+      expect(err.issues.some((i) => i.code === 'device_missing_capability_entity')).toBe(true)
+    })
   })
 
   describe('HouseholdResourceRef projection (@secure-home/contracts)', () => {

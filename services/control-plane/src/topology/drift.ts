@@ -67,6 +67,7 @@ export const SubstrateEntitySnapshotSchema = z.strictObject({
   area_id: z.string().min(1).max(128).nullable().optional(),
   disabled_by: z.string().min(1).max(64).nullable().optional(),
   hidden_by: z.string().min(1).max(64).nullable().optional(),
+  name: z.string().min(1).max(128).nullable().optional(),
   original_name: z.string().min(1).max(128).nullable().optional(),
 })
 
