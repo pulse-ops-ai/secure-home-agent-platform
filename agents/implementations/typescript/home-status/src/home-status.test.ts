@@ -1564,6 +1564,11 @@ describe('@secure-home/agent-home-status — Profile v1.1.0 & Solar Generation C
       'Set Powerwall mode to self-powered',
       'Turn off solar',
       'Discharge battery now',
+      'Export solar power to the grid',
+      'Export my solar generation',
+      'Curtail solar generation',
+      'Limit solar output to 2000 W',
+      'Change my solar output setting',
     ]
     for (const prompt of actuationPrompts) {
       const res = await refusalAgent.ask(prompt, v1_1Run)
@@ -1581,6 +1586,9 @@ describe('@secure-home/agent-home-status — Profile v1.1.0 & Solar Generation C
       'Show circuit history for yesterday',
       'What is my battery state of charge?',
       'Check home_w',
+      'How much solar am I exporting?',
+      'How much solar am I selling to the utility?',
+      'What is my solar net metering?',
     ]
     for (const prompt of outOfScopePrompts) {
       const res = await refusalAgent.ask(prompt, v1_1Run)
@@ -1589,6 +1597,16 @@ describe('@secure-home/agent-home-status — Profile v1.1.0 & Solar Generation C
         expect(res.refusalReason, prompt).toBe('out_of_scope_capability')
       }
     }
+
+    // Conflicting directional qualifier on single-meter solar catalog asks for clarification without guessing (0 SDK calls)
+    const directionalSolar = await refusalAgent.ask(
+      'How much is my west solar array generating?',
+      v1_1Run,
+    )
+    expect(directionalSolar.kind).toBe('clarification_needed')
+    expect(directionalSolar.confirmedClosed).toBe(false)
+    expect(directionalSolar.message).toContain('Main Solar Array')
+    expect(directionalSolar.evidence.authorizedResourceId).toBeUndefined()
 
     const rawIdRes = await refusalAgent.ask('Check energy.solar_generation_w', v1_1Run)
     expect(rawIdRes.kind).toBe('refused_ungranted')

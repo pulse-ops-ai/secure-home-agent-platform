@@ -348,6 +348,9 @@ export async function processReplLine(
         const doorList = switched.scenario.doors
           .map((door) => `${door.displayName} (${door.doorId})`)
           .join(', ')
+        const solarList = (switched.scenario.solarMeters ?? [])
+          .map((meter) => `${meter.displayName} (${meter.meterId})`)
+          .join(', ')
         const sessionLabel =
           switched.scenario.sessionMode === 'autonomous_undelegated_agent'
             ? 'wire_auth=autonomous_undelegated_agent (no delegated actor on wire credential)'
@@ -357,7 +360,7 @@ export async function processReplLine(
           lines: Object.freeze([
             `Switched scenario -> ${switched.scenario.scenarioId} (${switched.scenario.title})`,
             `  ${switched.scenario.description}`,
-            `  Session: ${sessionLabel} | Doors: ${doorList}`,
+            `  Session: ${sessionLabel} | Doors: ${doorList}${solarList.length > 0 ? ` | Solar: ${solarList}` : ''}`,
           ]),
           shouldExit: false,
         })

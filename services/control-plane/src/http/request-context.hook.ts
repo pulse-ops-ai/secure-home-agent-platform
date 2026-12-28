@@ -67,6 +67,7 @@ export function sanitizeCorrelationHeader(
 const RAW_SUBSTRATE_SEGMENT_RE = /^[a-z][a-z0-9_]*\.[a-z0-9_]+$/i
 const FASTIFY_ROUTE_PARAM_RE = /:([A-Za-z][A-Za-z0-9_]*)/g
 const GARAGE_DOOR_SUBPATH_RE = /^\/v1\/garage\/doors\/([^/]+)(\/.*)?$/
+const ENERGY_SOLAR_SUBPATH_RE = /^\/v1\/energy\/solar\/([^/]+)(\/.*)?$/
 
 function safeDecodePathSegment(segment: string): string {
   try {
@@ -136,6 +137,22 @@ export function sanitizeRequestPath(url: string, routeTemplate?: string): string
       }
     }
     return `/v1/garage/doors/{doorId}${suffixSegments.join('/')}`
+  }
+
+  const solarMatch = ENERGY_SOLAR_SUBPATH_RE.exec(pathname)
+  if (solarMatch !== null) {
+    const rawSuffix = solarMatch[2] ?? ''
+    if (rawSuffix.length === 0 || rawSuffix === '/state') {
+      return `/v1/energy/solar/{meterId}${rawSuffix}`
+    }
+    const suffixSegments = rawSuffix.split('/')
+    for (let i = 0; i < suffixSegments.length; i += 1) {
+      const seg = suffixSegments[i]
+      if (seg !== undefined && isSensitiveOrSubstratePathSegment(seg)) {
+        suffixSegments[i] = REDACTED_VALUE
+      }
+    }
+    return `/v1/energy/solar/{meterId}${suffixSegments.join('/')}`
   }
 
   const segments = pathname.split('/')

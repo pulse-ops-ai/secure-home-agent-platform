@@ -288,7 +288,8 @@ export const OFFLINE_SCENARIO_CATALOG: readonly OfflineScenarioDescriptor[] = Ob
   Object.freeze({
     id: 'solar-missing',
     title: 'Solar telemetry missing or null',
-    description: 'Energy telemetry provider omits solar_w (unknown; never fabricated as 0 W).',
+    description:
+      'Energy telemetry provider returns null/missing solar_w (unknown; never fabricated as 0 W).',
     primary: false,
     aliases: Object.freeze(['solar-null', 'solar-unknown']),
   }),

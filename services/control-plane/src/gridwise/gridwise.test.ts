@@ -302,6 +302,29 @@ describe('normalizeSolarGenerationState — pure deterministic truth invariants'
 
     expect(parseStrictSolarTimestampMicros('2026-02-29T12:00:00Z')).toBeUndefined()
     expect(parseStrictSolarTimestampMicros('2024-02-29T12:00:00Z')).toBeDefined()
+    expect(parseStrictSolarTimestampMicros('0050-01-01T00:00:00Z')).toBeUndefined()
+    expect(parseStrictSolarTimestampMicros('0000-01-01T00:00:00Z')).toBeUndefined()
+  })
+
+  it('omits max_age_seconds cleanly and marks reading stale when maxAgeSeconds is non-positive', () => {
+    for (const nonPositiveAge of [0, -5, Number.NaN]) {
+      const outcome = normalizeSolarGenerationState({
+        resource: SOLAR_RESOURCE,
+        now: NOW,
+        maxAgeSeconds: nonPositiveAge,
+        source: {
+          kind: 'reading',
+          timestamp: FRESH_TS,
+          solarW: 4250,
+          receivedAt: RECEIVED_AT,
+        },
+      })
+      expect(outcome.outcome).toBe('known')
+      if (outcome.outcome === 'known') {
+        expect(outcome.freshness.status).toBe('stale')
+        expect(outcome.freshness.max_age_seconds).toBeUndefined()
+      }
+    }
   })
 
   it('marks readings older than maxAgeSeconds as known + stale with freshness.stale warning', () => {
@@ -511,6 +534,99 @@ describe('ReadOnlyGridwiseClient + FakeGridwiseServer — loopback integration &
       expect(fullAuditText, `must not retain unrelated energy field "${unrelated}"`).not.toContain(
         unrelated,
       )
+    }
+  })
+
+  it('tracks lastKnownObservedAt per resource without cross-bleed, preserves monotonicity across stale/out-of-order readings, and records post-timeout evaluated_at', async () => {
+    const testCred = generateEphemeralTestCredential()
+    let nowMs = Date.parse('2026-08-06T12:00:05.000Z')
+    const clock = () => new Date(nowMs)
+
+    const fakeServer = new FakeGridwiseServer({
+      acceptedTokens: [testCred],
+      initialMode: {
+        kind: 'generating',
+        solarW: 4250,
+        timestampIso: '2026-08-06T12:00:00.000Z',
+      },
+      now: clock,
+    })
+    activeServers.push(fakeServer)
+    const { baseUrl } = await fakeServer.start()
+
+    const auxResource: HouseholdResourceRefT = Object.freeze({
+      kind: 'device',
+      id: 'energy:solar-aux',
+      sensitivity: 'non-sensitive',
+      home_id: 'home:primary',
+      area_id: 'area:energy',
+      capability_class: 'capability:energy_telemetry',
+    })
+
+    const client = new ReadOnlyGridwiseClient({
+      config: {
+        baseUrl,
+        credential: new GridwiseCredentialBox(testCred),
+        timeoutMs: 120,
+        maxAgeSeconds: 60,
+        maxFutureSkewSeconds: 5,
+      },
+      now: clock,
+    })
+
+    // 1. Fresh known observation recorded strictly for energy:solar-main at 12:00:00Z
+    const mainFresh = await client.readSolarGenerationState(SOLAR_RESOURCE)
+    expect(mainFresh.outcome).toBe('known')
+
+    // 2. Out-of-order / stale reading at 11:45:00Z arrives for energy:solar-main
+    fakeServer.setMode({ kind: 'stale', solarW: 2100, ageSeconds: 900 })
+    const mainStale = await client.readSolarGenerationState(SOLAR_RESOURCE)
+    expect(mainStale.outcome).toBe('known')
+    if (mainStale.outcome === 'known') {
+      expect(mainStale.freshness.status).toBe('stale')
+    }
+
+    // 3. Subsequent unavailable reading for energy:solar-main MUST keep monotonic 12:00:00Z (never regressed to 11:45:00Z!)
+    fakeServer.setMode({ kind: 'http_500' })
+    const mainUnavailable = await client.readSolarGenerationState(SOLAR_RESOURCE)
+    expect(mainUnavailable.outcome).toBe('unavailable')
+    if (mainUnavailable.outcome === 'unavailable') {
+      expect(mainUnavailable.last_known_observed_at).toBe('2026-08-06T12:00:00.000Z')
+    }
+
+    // 4. Separate resource energy:solar-aux MUST NOT inherit energy:solar-main's last_known_observed_at!
+    const auxUnavailable = await client.readSolarGenerationState(auxResource)
+    expect(auxUnavailable.outcome).toBe('unavailable')
+    if (auxUnavailable.outcome === 'unavailable') {
+      expect(auxUnavailable.last_known_observed_at).toBeUndefined()
+    }
+
+    // 5. Timeout evaluates `now()` AFTER the timeout fires (not at request start!)
+    const startMs = Date.parse('2026-08-06T12:01:00.000Z')
+    const afterTimeoutMs = Date.parse('2026-08-06T12:01:02.500Z')
+    nowMs = startMs
+    const timedClient = new ReadOnlyGridwiseClient({
+      config: {
+        baseUrl,
+        credential: new GridwiseCredentialBox(testCred),
+        timeoutMs: 60,
+        maxAgeSeconds: 60,
+        maxFutureSkewSeconds: 5,
+      },
+      now: clock,
+      fetchImpl: (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            nowMs = afterTimeoutMs
+            reject(new DOMException('Aborted', 'AbortError'))
+          })
+        }),
+    })
+    const timedOut = await timedClient.readSolarGenerationState(auxResource)
+    expect(timedOut.outcome).toBe('unavailable')
+    if (timedOut.outcome === 'unavailable') {
+      expect(timedOut.reason_code).toBe('source_timeout')
+      expect(timedOut.evaluated_at).toBe('2026-08-06T12:01:02.500Z')
     }
   })
 })

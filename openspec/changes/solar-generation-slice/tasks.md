@@ -24,7 +24,7 @@ This section RECORDS external authorization. It can never create it.
 | Authorized scope | Add vendor-neutral solar generation contracts and append-only frozen schemas; add governed API operation `energy.getSolarGeneration`; add `capability:energy_telemetry` and `household.energy.solar.read` while leaving `household-model.fga` at `1.0.0`; implement isolated read-only Gridwise adapter and loopback `FakeGridwiseServer` under `services/control-plane/src/gridwise/`; implement governed `GET /v1/energy/solar/{meterId}/state` endpoint under `services/control-plane/src/energy-api/`; add `getSolarGeneration` to `@secure-home/agent-sdk`; add `profiles/household/home-status/v1.1.0.json` leaving `v1.0.0.json` untouched; extend `HomeStatusAgent`, offline scenario server, Layer 99 `@secure-home/web`, and `scripts/run-home-status-cli.mjs` (`--solar-walkthrough`) with comprehensive tests covering all 10 mandatory scenarios and `openspec/changes/solar-generation-slice/`. |
 | Constraints | Zero live Gridwise / `solar-pi` / Tesla / Home Assistant network calls, zero real credentials, zero private IPs/hostnames/MACs; zero battery/solar actuation or unrelated household load/circuit/utility exposure; never treat missing/null/future-skewed/malformed/unavailable telemetry as `0 W`; preserve all existing frozen schemas, `v1.0.0.json`, `household-model.fga`, `C-EX-004`, and Task 3.1 `typecheck`/`build` scripts; keep contract structural names 100% vendor-neutral; do not push commits. |
 | Owner | `@mikegtech` / Assignment 11 Track 3 coordinator |
-| Recorded at | `2026-12-28` on `feat/solar-generation-slice` (base `6418ebf8`) |
+| Recorded at | `2026-12-28` on `feat/solar-generation-slice` (branched from `main`) |
 
 ### Status
 

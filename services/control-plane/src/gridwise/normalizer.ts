@@ -136,6 +136,7 @@ export function parseStrictSolarTimestampMicros(raw: unknown): ParsedUtcMicros |
   const tzHourRaw = match[10]
   const tzMinRaw = match[11]
 
+  if (year < 1000) return undefined
   if (month < 1 || month > 12) return undefined
   if (day < 1 || day > daysInMonth(year, month)) return undefined
   if (hour < 0 || hour > 23) return undefined
@@ -336,7 +337,7 @@ export function normalizeSolarGenerationState(
       status: freshnessStatus,
       observed_at: parsedObserved.isoUtc,
       received_at: parsedReceived.isoUtc,
-      max_age_seconds: Math.trunc(maxAgeSeconds),
+      ...(validAgeBudget ? { max_age_seconds: Math.trunc(maxAgeSeconds) } : {}),
     },
   })
 }

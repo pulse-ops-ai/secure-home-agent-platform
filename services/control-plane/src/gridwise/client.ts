@@ -31,10 +31,12 @@ import {
   ENERGY_TELEMETRY_AUTH_DEPENDENCY,
   ENERGY_TELEMETRY_PROVIDER_DEPENDENCY,
   normalizeSolarGenerationState,
+  parseStrictSolarTimestampMicros,
 } from './normalizer.js'
 
 const NODE_INSPECT_CUSTOM = Symbol.for('nodejs.util.inspect.custom')
 const GRIDWISE_STATUS_CURRENT_PATH = '/status/current' as const
+const MAX_TRACKED_RESOURCES = 256
 
 const FORBIDDEN_JSON_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
 
@@ -192,7 +194,10 @@ export class ReadOnlyGridwiseClient implements SolarGenerationSubstrateReader {
   readonly #logger: StructuredLogger
   readonly #now: () => Date
   readonly #fetchImpl: GridwiseFetchLike
-  #lastKnownObservedAt: string | undefined
+  readonly #lastKnownByResource = new Map<
+    string,
+    { readonly isoUtc: string; readonly epochMicros: bigint }
+  >()
 
   public constructor(options: ReadOnlyGridwiseClientOptions) {
     const parsed = parseReadOnlyGridwiseConfig(options.config)
@@ -224,16 +229,14 @@ export class ReadOnlyGridwiseClient implements SolarGenerationSubstrateReader {
   public async readSolarGenerationState(
     resource: HouseholdResourceRefT,
   ): Promise<SolarGenerationStateOutcomeT> {
-    const now = this.#now()
-    const baseOptions = {
+    const priorKnown = this.#lastKnownByResource.get(resource.id)
+    const buildBaseOptions = () => ({
       resource,
-      now,
+      now: this.#now(),
       maxAgeSeconds: this.#config.maxAgeSeconds,
       maxFutureSkewSeconds: this.#config.maxFutureSkewSeconds,
-      ...(this.#lastKnownObservedAt !== undefined
-        ? { lastKnownObservedAt: this.#lastKnownObservedAt }
-        : {}),
-    }
+      ...(priorKnown !== undefined ? { lastKnownObservedAt: priorKnown.isoUtc } : {}),
+    })
 
     let bearerValue: string
     try {
@@ -243,7 +246,7 @@ export class ReadOnlyGridwiseClient implements SolarGenerationSubstrateReader {
         resourceId: resource.id,
       })
       return normalizeSolarGenerationState({
-        ...baseOptions,
+        ...buildBaseOptions(),
         source: {
           kind: 'unavailable',
           dependency: ENERGY_TELEMETRY_AUTH_DEPENDENCY,
@@ -280,7 +283,7 @@ export class ReadOnlyGridwiseClient implements SolarGenerationSubstrateReader {
           status: response.status,
         })
         return normalizeSolarGenerationState({
-          ...baseOptions,
+          ...buildBaseOptions(),
           source: {
             kind: 'unavailable',
             dependency: ENERGY_TELEMETRY_AUTH_DEPENDENCY,
@@ -302,7 +305,7 @@ export class ReadOnlyGridwiseClient implements SolarGenerationSubstrateReader {
           status: response.status,
         })
         return normalizeSolarGenerationState({
-          ...baseOptions,
+          ...buildBaseOptions(),
           source: {
             kind: 'unavailable',
             dependency: ENERGY_TELEMETRY_PROVIDER_DEPENDENCY,
@@ -319,7 +322,7 @@ export class ReadOnlyGridwiseClient implements SolarGenerationSubstrateReader {
           status: response.status,
         })
         return normalizeSolarGenerationState({
-          ...baseOptions,
+          ...buildBaseOptions(),
           source: {
             kind: 'unavailable',
             dependency: ENERGY_TELEMETRY_PROVIDER_DEPENDENCY,
@@ -337,7 +340,7 @@ export class ReadOnlyGridwiseClient implements SolarGenerationSubstrateReader {
           timeoutMs: this.#config.timeoutMs,
         })
         return normalizeSolarGenerationState({
-          ...baseOptions,
+          ...buildBaseOptions(),
           source: {
             kind: 'unavailable',
             dependency: ENERGY_TELEMETRY_PROVIDER_DEPENDENCY,
@@ -352,7 +355,7 @@ export class ReadOnlyGridwiseClient implements SolarGenerationSubstrateReader {
           maxResponseBytes: this.#config.maxResponseBytes,
         })
         return normalizeSolarGenerationState({
-          ...baseOptions,
+          ...buildBaseOptions(),
           source: {
             kind: 'unavailable',
             dependency: ENERGY_TELEMETRY_PROVIDER_DEPENDENCY,
@@ -365,7 +368,7 @@ export class ReadOnlyGridwiseClient implements SolarGenerationSubstrateReader {
         resourceId: resource.id,
       })
       return normalizeSolarGenerationState({
-        ...baseOptions,
+        ...buildBaseOptions(),
         source: {
           kind: 'unavailable',
           dependency: ENERGY_TELEMETRY_PROVIDER_DEPENDENCY,
@@ -384,7 +387,7 @@ export class ReadOnlyGridwiseClient implements SolarGenerationSubstrateReader {
         reason: parsed.reason,
       })
       return normalizeSolarGenerationState({
-        ...baseOptions,
+        ...buildBaseOptions(),
         source: {
           kind: 'unavailable',
           dependency: ENERGY_TELEMETRY_PROVIDER_DEPENDENCY,
@@ -404,15 +407,14 @@ export class ReadOnlyGridwiseClient implements SolarGenerationSubstrateReader {
       ? parsed.record['solar_w']
       : undefined
 
-    const receivedAt = this.#now().toISOString()
+    const evaluatedNow = this.#now()
+    const receivedAt = evaluatedNow.toISOString()
     const outcome = normalizeSolarGenerationState({
       resource,
-      now: this.#now(),
+      now: evaluatedNow,
       maxAgeSeconds: this.#config.maxAgeSeconds,
       maxFutureSkewSeconds: this.#config.maxFutureSkewSeconds,
-      ...(this.#lastKnownObservedAt !== undefined
-        ? { lastKnownObservedAt: this.#lastKnownObservedAt }
-        : {}),
+      ...(priorKnown !== undefined ? { lastKnownObservedAt: priorKnown.isoUtc } : {}),
       source: {
         kind: 'reading',
         timestamp: extractedTimestamp,
@@ -422,7 +424,22 @@ export class ReadOnlyGridwiseClient implements SolarGenerationSubstrateReader {
     })
 
     if (outcome.outcome === 'known') {
-      this.#lastKnownObservedAt = outcome.freshness.observed_at
+      const parsedKnown = parseStrictSolarTimestampMicros(outcome.freshness.observed_at)
+      if (
+        parsedKnown !== undefined &&
+        (priorKnown === undefined || parsedKnown.epochMicros > priorKnown.epochMicros)
+      ) {
+        if (
+          !this.#lastKnownByResource.has(resource.id) &&
+          this.#lastKnownByResource.size >= MAX_TRACKED_RESOURCES
+        ) {
+          const oldestKey = this.#lastKnownByResource.keys().next().value
+          if (oldestKey !== undefined) {
+            this.#lastKnownByResource.delete(oldestKey)
+          }
+        }
+        this.#lastKnownByResource.set(resource.id, Object.freeze(parsedKnown))
+      }
     }
 
     this.#logger.info('energy_telemetry.solar_read', {

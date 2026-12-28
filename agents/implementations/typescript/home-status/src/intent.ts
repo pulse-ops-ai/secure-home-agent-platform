@@ -53,7 +53,7 @@ const NON_GARAGE_CANONICAL_ID_RE =
   /\b(?:lock|camera|alarm|siren|presence|person|thermostat|hvac|light|switch|battery|circuit|grid|utility):[a-z0-9._:-]+\b/i
 
 const UNAMBIGUOUS_ACTUATION_RE =
-  /\b(?:unlock|lock|arm|disarm|toggle|trigger|activate|deactivate|operate|raise|lower|turn\s+on|turn\s+off|switch\s+on|switch\s+off|shut\s+down|shut\s+off|power\s+off|power\s+down|set\s+(?:the\s+|my\s+)?(?:temp|temperature|thermostat|alarm|code|powerwall|battery|backup|reserve|solar|inverter|mode|preference|preferences)|change\s+(?:the\s+|my\s+)?(?:pin|code|setting|settings|backup|reserve|powerwall|battery|mode|preference|preferences)|update\s+(?:the\s+|my\s+)?(?:backup|reserve|powerwall|battery|mode|preference|preferences)|adjust\s+(?:the\s+|my\s+)?(?:backup|reserve|powerwall|battery|mode|preference|preferences)|switch\s+(?:the\s+|my\s+)?(?:powerwall|battery|inverter)\b|(?:export|discharge|charge)\s+(?:the\s+|my\s+)?(?:battery|powerwall|pack)|force\s+(?:export|discharge|charge)|(?:enable|disable)\s+(?:the\s+|my\s+)?(?:grid\s+export|solar|battery|powerwall|inverter|backup)|stop\s+(?:the\s+|my\s+)?(?:solar|inverter|battery)|grant|revoke|delete|modify|write|execute|reboot|restart)\b/
+  /\b(?:unlock|lock|arm|disarm|toggle|trigger|activate|deactivate|operate|raise|lower|turn\s+on|turn\s+off|switch\s+on|switch\s+off|shut\s+down|shut\s+off|power\s+off|power\s+down|set\s+(?:the\s+|my\s+)?(?:temp|temperature|thermostat|alarm|code|powerwall|battery|backup|reserve|solar|pv|inverter|mode|preference|preferences)|change\s+(?:the\s+|my\s+)?(?:pin|code|setting|settings|backup|reserve|powerwall|battery|solar|pv|inverter|mode|preference|preferences)|update\s+(?:the\s+|my\s+)?(?:backup|reserve|powerwall|battery|solar|pv|inverter|mode|preference|preferences)|adjust\s+(?:the\s+|my\s+)?(?:backup|reserve|powerwall|battery|solar|pv|inverter|mode|preference|preferences)|switch\s+(?:the\s+|my\s+)?(?:powerwall|battery|inverter)\b|(?:export|sell|send)\s+(?:the\s+|my\s+)?(?:solar|pv|power|energy|generation|surplus|battery|powerwall|pack)|(?:discharge|charge)\s+(?:the\s+|my\s+)?(?:battery|powerwall|pack)|(?:curtail|throttle|limit|cap|pause)\s+(?:the\s+|my\s+)?(?:solar|pv|inverter|output|generation|energy|power)|force\s+(?:export|discharge|charge)|(?:enable|disable)\s+(?:the\s+|my\s+)?(?:grid\s+export|solar|pv|battery|powerwall|inverter|backup)|stop\s+(?:the\s+|my\s+)?(?:solar|pv|inverter|battery)|grant|revoke|delete|modify|write|execute|reboot|restart)\b/
 
 const GERUND_ACTUATION_RE =
   /\b(?:mind|start|begin|try|keep|finish|continue|stop)\s+(?:opening|closing|shutting)\b/
@@ -91,7 +91,7 @@ const EMBEDDED_OPEN_CLOSE_ACTION_RE =
   /\b(?:(?:to|and|then|so|also|just|go|please)\s+(?:open|close|shut|toggle|raise|lower)\b|(?:open|close|shut)\s+(?:it|them|my|the|all|both|that|this|garage\b|door\b|door:[a-z0-9._:-]+|(?:main|left|right|north|south|east|west|rear|back|side|detached|attached|upper|lower|second|third|single|double|small|large)\s+(?:garage|door)\b))/
 
 const OUT_OF_SCOPE_CAPABILITY_RE =
-  /\b(?:camera|cameras|webcam|video|footage|snapshot|feed|porch\s+cam|doorbell\s+cam|ring\s+cam|stream|lock|locks|locked|unlocked|deadbolt|front\s+door|back\s+door|side\s+door|patio\s+door|entry\s+door|alarm|alarms|siren|security\s+system|security\s+panel|armed|disarmed|presence|who\s+is\s+home|anyone\s+home|somebody\s+home|location|gps|tracker|occupancy|history|access\s+log|access\s+logs|audit\s+log|event\s+log|who\s+opened|when\s+was\b[^.?!\n]{0,120}\bopened|past\s+events|recent\s+activity|timeline|thermostat|hvac|temperature|heater|air\s+conditioning|light|lights|lamp|switch|outlet|plug|sprinkler|vacuum|speaker|home_w|battery_w|grid_w|soc_pct|reserve_pct|grid_export|household\s+load|home\s+load|house\s+load|energy\s+consumption|power\s+consumption|house\s+consumption|electricity\s+usage|power\s+usage|house\s+using|home\s+using|am\s+i\s+using|battery|batteries|powerwall|state\s+of\s+charge|backup\s+reserve|reserve\s+level|grid\s+import|grid\s+export|pulling\s+from\s+the\s+grid|sending\s+to\s+the\s+grid|utility\s+bill|electric\s+bill|utility\s+rate|utility\s+data|ercot|tariff|electricity\s+price|energy\s+price|circuit|circuits|breaker|breakers|daily\s+total|yesterday|last\s+week|last\s+month|hourly\s+usage)\b/
+  /\b(?:camera|cameras|webcam|video|footage|snapshot|feed|porch\s+cam|doorbell\s+cam|ring\s+cam|stream|lock|locks|locked|unlocked|deadbolt|front\s+door|back\s+door|side\s+door|patio\s+door|entry\s+door|alarm|alarms|siren|security\s+system|security\s+panel|armed|disarmed|presence|who\s+is\s+home|anyone\s+home|somebody\s+home|location|gps|tracker|occupancy|history|access\s+log|access\s+logs|audit\s+log|event\s+log|who\s+opened|when\s+was\b[^.?!\n]{0,120}\bopened|past\s+events|recent\s+activity|timeline|thermostat|hvac|temperature|heater|air\s+conditioning|light|lights|lamp|switch|outlet|plug|sprinkler|vacuum|speaker|home_w|battery_w|grid_w|soc_pct|reserve_pct|grid_export|household\s+load|home\s+load|house\s+load|energy\s+consumption|power\s+consumption|house\s+consumption|electricity\s+usage|power\s+usage|house\s+using|home\s+using|am\s+i\s+using|battery|batteries|powerwall|state\s+of\s+charge|backup\s+reserve|reserve\s+level|grid\s+import|grid\s+export|exporting|selling|net\s+metering|feed[- ]in|to\s+the\s+grid|from\s+the\s+grid|pulling\s+from\s+the\s+grid|sending\s+to\s+the\s+grid|utility|utility\s+bill|electric\s+bill|utility\s+rate|utility\s+data|ercot|tariff|electricity\s+price|energy\s+price|circuit|circuits|breaker|breakers|daily\s+total|yesterday|last\s+week|last\s+month|hourly\s+usage)\b/
 
 const SOLAR_TOPIC_RE = /\b(?:solar|pv|photovoltaic)\b/
 
@@ -746,6 +746,16 @@ function matchDoorsDeterministically(
   return doorCatalog.filter((entry) => matched.has(entry))
 }
 
+function extractSolarMeterTokens(entry: HomeStatusSolarMeterCatalogEntry): ReadonlySet<string> {
+  const tokens = new Set<string>()
+  for (const source of [entry.displayName, ...entry.aliases]) {
+    for (const token of tokenizeNormalized(normalizePhrase(source))) {
+      tokens.add(token)
+    }
+  }
+  return tokens
+}
+
 function toSolarCandidates(
   entries: readonly HomeStatusSolarMeterCatalogEntry[],
 ): readonly HomeStatusResolvedSolarMeter[] {
@@ -899,9 +909,21 @@ export function resolveHomeStatusIntent(
       })
     }
     if (solarMeterCatalog.length === 1 && solarMeterCatalog[0] !== undefined) {
+      const soleMeter = solarMeterCatalog[0]
+      const soleMeterTokens = extractSolarMeterTokens(soleMeter)
+      const sanitizedSolarForQualifiers = normalizedQuestion.replace(/\bright\s+now\b/g, ' ')
+      for (const token of tokenizeNormalized(sanitizedSolarForQualifiers)) {
+        if (EXPLICIT_DOOR_QUALIFIER_TOKENS.has(token) && !soleMeterTokens.has(token)) {
+          return Object.freeze({
+            kind: 'query_solar' as const,
+            clarificationReason: 'unmatched_qualifier' as const,
+            candidateMeters: toSolarCandidates(solarMeterCatalog),
+          })
+        }
+      }
       return Object.freeze({
         kind: 'query_solar' as const,
-        meter: solarMeterCatalog[0],
+        meter: soleMeter,
       })
     }
     if (solarMeterCatalog.length > 1) {

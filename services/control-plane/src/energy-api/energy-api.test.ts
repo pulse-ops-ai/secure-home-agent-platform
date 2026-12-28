@@ -43,8 +43,19 @@ import {
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { type BufferedHouseholdAuditSink, type InMemoryHouseholdAuditSink } from '../audit/index.js'
-import { type OpenFgaReferenceAuthorizationAdapter } from '../authorization/index.js'
+import {
+  fgaAreaRef,
+  fgaCapabilityClassRef,
+  fgaDeviceRef,
+  type FgaRelationshipTuple,
+  type OpenFgaReferenceAuthorizationAdapter,
+} from '../authorization/index.js'
 import { startControlPlane } from '../bootstrap.js'
+import {
+  parseHouseholdTopology,
+  TOPOLOGY_SCHEMA_VERSION,
+  type HouseholdTopology,
+} from '../topology/index.js'
 import {
   createGovernedDemoAuthorizationTuples,
   createGovernedDemoTopology,
@@ -147,6 +158,8 @@ function createLogCapture(): { readonly stream: Writable; raw(): string } {
 async function createSolarHarness(options?: {
   readonly clock?: () => Date
   readonly primaryAuditBufferCapacity?: number
+  readonly topology?: HouseholdTopology
+  readonly authorizationTuples?: readonly FgaRelationshipTuple[]
 }): Promise<SolarHarness> {
   const clock = options?.clock ?? (() => new Date('2026-08-06T12:00:05.000Z'))
   const logCapture = createLogCapture()
@@ -206,7 +219,7 @@ async function createSolarHarness(options?: {
   const solarCounter = new CountingSolarGenerationSubstrateReader(gridwiseClient)
 
   const issuer = createSyntheticTokenIssuer({ algorithm: 'EdDSA', now: clock })
-  const topology = createGovernedDemoTopology()
+  const topology = options?.topology ?? createGovernedDemoTopology()
 
   const controlPlane = await startGovernedControlPlane({
     logDestination: logCapture.stream,
@@ -219,7 +232,7 @@ async function createSolarHarness(options?: {
     solarReader: solarCounter,
     authorization: {
       kind: 'openfga_reference',
-      tuples: createGovernedDemoAuthorizationTuples(),
+      tuples: options?.authorizationTuples ?? createGovernedDemoAuthorizationTuples(),
     },
     audit: {
       bufferCapacity: options?.primaryAuditBufferCapacity ?? 16,
@@ -712,6 +725,210 @@ describe('Governed Solar Generation API — End-to-End HTTP, SDK & Agent Suite (
     )
     expect(bareRes.status).toBe(503)
     expect((ProblemDetails.parse(await bareRes.json()) as ProblemDetailsT).code).toBe(
+      'degraded.dependency_unavailable',
+    )
+  })
+
+  it('never reflects secret-shaped /v1/energy/solar/* path segments in ProblemDetails or Winston logs across 400, 401, and unmatched/non-GET 404 (B1)', async () => {
+    const harness = await createSolarHarness()
+    const sentinel = ['SYNTH', 'PATH', 'SENTINEL', '98765'].join('-')
+    const homeownerCred = harness.issuer.issueDelegatedAgentToken({
+      sub: HOME_STATUS_SUB,
+      actorSub: 'user:homeowner',
+      ttlSeconds: 3_600,
+    })
+
+    // 1. Unauthenticated GET /v1/energy/solar/<sentinel>/state -> 401
+    const unauthRes = await fetch(`${harness.baseUrl}/v1/energy/solar/${sentinel}/state`, {
+      method: 'GET',
+    })
+    expect(unauthRes.status).toBe(401)
+    const unauthText = await unauthRes.text()
+    expect(unauthText).not.toContain(sentinel)
+    expect(JSON.parse(unauthText)['instance']).toBe('/v1/energy/solar/{meterId}/state')
+
+    // 2. Authenticated invalid meterId GET /v1/energy/solar/<sentinel>/state -> 400
+    const badIdRes = await fetch(`${harness.baseUrl}/v1/energy/solar/${sentinel}/state`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${homeownerCred}` },
+    })
+    expect(badIdRes.status).toBe(400)
+    const badIdText = await badIdRes.text()
+    expect(badIdText).not.toContain(sentinel)
+    expect(JSON.parse(badIdText)['instance']).toBe('/v1/energy/solar/{meterId}/state')
+
+    // 3. Non-GET POST /v1/energy/solar/<sentinel>/state -> 404 with sanitized instance & detail
+    const postRes = await fetch(`${harness.baseUrl}/v1/energy/solar/${sentinel}/state`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${homeownerCred}` },
+    })
+    expect(postRes.status).toBe(404)
+    const postText = await postRes.text()
+    expect(postText).not.toContain(sentinel)
+    const postProblem = JSON.parse(postText) as Record<string, unknown>
+    expect(postProblem['instance']).toBe('/v1/energy/solar/{meterId}/state')
+    expect(String(postProblem['detail'])).not.toContain(sentinel)
+
+    // 4. Unmatched subpath GET /v1/energy/solar/<sentinel>/export -> 404 with sanitized instance & detail
+    const exportRes = await fetch(`${harness.baseUrl}/v1/energy/solar/${sentinel}/export`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${homeownerCred}` },
+    })
+    expect(exportRes.status).toBe(404)
+    const exportText = await exportRes.text()
+    expect(exportText).not.toContain(sentinel)
+    const exportProblem = JSON.parse(exportText) as Record<string, unknown>
+    expect(exportProblem['instance']).toBe('/v1/energy/solar/{meterId}/export')
+    expect(String(exportProblem['detail'])).not.toContain(sentinel)
+
+    // 5. Captured Winston logs must NEVER contain the sentinel and must log templated URLs
+    const capturedLogs = harness.logCapture.raw()
+    expect(capturedLogs).not.toContain(sentinel)
+    expect(capturedLogs).toContain('/v1/energy/solar/{meterId}/state')
+    expect(capturedLogs).toContain('/v1/energy/solar/{meterId}/export')
+    expect(harness.fakeGridwise.getRequestCount()).toBe(0)
+  })
+
+  it('handles ambiguous solar topology fail-closed (403 non-disclosing for neighbor, 409 state.ambiguous + binding_failure audit for homeowner, 0 reads) and post-read audit buffer overflow with zero leaked solar watts (NB2)', async () => {
+    const ambiguousTopology = parseHouseholdTopology({
+      schema_version: TOPOLOGY_SCHEMA_VERSION,
+      homes: [{ id: 'home:primary', name: 'Primary Home' }],
+      areas: [
+        {
+          id: 'area:energy',
+          home_id: 'home:primary',
+          name: 'Home Energy System',
+          aliases: ['energy'],
+        },
+      ],
+      devices: [
+        {
+          id: 'energy:solar-ambiguous',
+          home_id: 'home:primary',
+          area_id: 'area:energy',
+          name: 'Ambiguous Solar Array',
+          aliases: ['solar'],
+          capability_class: 'capability:energy_telemetry',
+          sensitivity: 'non-sensitive',
+        },
+      ],
+      entities: [
+        {
+          id: 'entity:solar-ambig-a',
+          home_id: 'home:primary',
+          area_id: 'area:energy',
+          device_id: 'energy:solar-ambiguous',
+          name: 'Solar Inverter A',
+          aliases: [],
+          capability_class: 'capability:energy_telemetry',
+          sensitivity: 'non-sensitive',
+          substrate_entity_id: 'energy.solar_a_w',
+          role: 'primary',
+          priority: 0,
+        },
+        {
+          id: 'entity:solar-ambig-b',
+          home_id: 'home:primary',
+          area_id: 'area:energy',
+          device_id: 'energy:solar-ambiguous',
+          name: 'Solar Inverter B',
+          aliases: [],
+          capability_class: 'capability:energy_telemetry',
+          sensitivity: 'non-sensitive',
+          substrate_entity_id: 'energy.solar_b_w',
+          role: 'primary',
+          priority: 0,
+        },
+      ],
+    })
+
+    const ambiguousTuples: readonly FgaRelationshipTuple[] = [
+      ...createGovernedDemoAuthorizationTuples(),
+      {
+        user: fgaAreaRef('area:energy'),
+        relation: 'parent_area',
+        object: fgaDeviceRef('energy:solar-ambiguous'),
+      },
+      {
+        user: fgaCapabilityClassRef('capability:energy_telemetry'),
+        relation: 'capability_class',
+        object: fgaDeviceRef('energy:solar-ambiguous'),
+      },
+    ]
+
+    const ambigHarness = await createSolarHarness({
+      topology: ambiguousTopology,
+      authorizationTuples: ambiguousTuples,
+    })
+
+    const neighborCred = ambigHarness.issuer.issueDelegatedAgentToken({
+      sub: HOME_STATUS_SUB,
+      actorSub: 'user:neighbor',
+      ttlSeconds: 3_600,
+    })
+    const homeownerCred = ambigHarness.issuer.issueDelegatedAgentToken({
+      sub: HOME_STATUS_SUB,
+      actorSub: 'user:homeowner',
+      ttlSeconds: 3_600,
+    })
+
+    const ambigUrl = `${ambigHarness.baseUrl}/v1/energy/solar/energy:solar-ambiguous/state`
+
+    // Unauthorized neighbor gets uniform 403 authorization.denied (never learns topology is ambiguous) with 0 reads
+    const neighborRes = await fetch(ambigUrl, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${neighborCred}`,
+        'x-correlation-id': 'corr-ambig-neighbor',
+      },
+    })
+    expect(neighborRes.status).toBe(403)
+    expect((ProblemDetails.parse(await neighborRes.json()) as ProblemDetailsT).code).toBe(
+      'authorization.denied',
+    )
+
+    // Authorized homeowner gets 409 state.ambiguous + household.binding.failure audit with 0 reads
+    const homeownerRes = await fetch(ambigUrl, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${homeownerCred}`,
+        'x-correlation-id': 'corr-ambig-homeowner',
+      },
+    })
+    expect(homeownerRes.status).toBe(409)
+    expect((ProblemDetails.parse(await homeownerRes.json()) as ProblemDetailsT).code).toBe(
+      'state.ambiguous',
+    )
+    const ambigAudit =
+      await ambigHarness.bufferedAuditSink.queryByCorrelationId('corr-ambig-homeowner')
+    expect(ambigAudit.map((e) => e.event_type)).toEqual([
+      'household.authn.succeeded',
+      'household.authz.decided',
+      'household.authz.binding_failure',
+    ])
+    expect(ambigHarness.fakeGridwise.getRequestCount()).toBe(0)
+
+    // NB2(b): Post-read audit buffer overflow (capacity=2 -> authn + authz succeed in buffer, state.read overflows!)
+    // MUST fail closed 503 with ZERO leaked solar watts in the HTTP response!
+    const overflowHarness = await createSolarHarness({ primaryAuditBufferCapacity: 2 })
+    overflowHarness.primaryAuditSink.setOutage(true)
+    const overflowCred = overflowHarness.issuer.issueDelegatedAgentToken({
+      sub: HOME_STATUS_SUB,
+      actorSub: 'user:homeowner',
+      ttlSeconds: 3_600,
+    })
+    const postReadOverflowRes = await fetch(
+      `${overflowHarness.baseUrl}/v1/energy/solar/energy:solar-main/state`,
+      {
+        method: 'GET',
+        headers: { authorization: `Bearer ${overflowCred}` },
+      },
+    )
+    expect(postReadOverflowRes.status).toBe(503)
+    const overflowBodyText = await postReadOverflowRes.text()
+    expect(overflowBodyText).not.toContain('4250')
+    expect(overflowBodyText).not.toContain('4.25')
+    expect((ProblemDetails.parse(JSON.parse(overflowBodyText)) as ProblemDetailsT).code).toBe(
       'degraded.dependency_unavailable',
     )
   })

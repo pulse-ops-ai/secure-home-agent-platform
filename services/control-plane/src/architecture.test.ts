@@ -224,12 +224,35 @@ describe('control-plane architectural boundaries (issue #26 & issue #29)', () =>
       ).toBe(false)
     }
 
-    // Ensure no production source file in packages/ or apps/ references gridwise.
-    for (const group of ['packages', 'apps']) {
-      const groupDir = join(repoRoot, group)
-      for (const member of readdirSync(groupDir, { withFileTypes: true })) {
-        if (!member.isDirectory()) continue
-        const memberSrc = join(groupDir, member.name, 'src')
+    // Ensure no production source file in packages/, apps/, or agents/ references gridwise.
+    const collectSrcDirs = (dir: string, depth = 0): string[] => {
+      if (depth > 4) return []
+      let entries: Dirent[]
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return []
+      }
+      const found: string[] = []
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue
+        if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name.startsWith('.')) {
+          continue
+        }
+        const childPath = join(dir, entry.name)
+        if (entry.name === 'src') {
+          found.push(childPath)
+        } else {
+          found.push(...collectSrcDirs(childPath, depth + 1))
+        }
+      }
+      return found
+    }
+
+    for (const group of ['packages', 'apps', 'agents']) {
+      const srcDirs = collectSrcDirs(join(repoRoot, group))
+      expect(srcDirs.length, `${group}/ should have at least one src/ directory`).toBeGreaterThan(0)
+      for (const memberSrc of srcDirs) {
         let entries: Dirent[]
         try {
           entries = readdirSync(memberSrc, { recursive: true, withFileTypes: true })
