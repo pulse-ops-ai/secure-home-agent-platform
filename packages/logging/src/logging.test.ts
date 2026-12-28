@@ -460,4 +460,29 @@ describe('@secure-home/logging', () => {
     expect(serialized).not.toContain(sCause)
     expect(serialized).not.toContain(sAggStr)
   })
+
+  it('scrubs adversarial repeated path and scheme-URL prefixes in linear O(n) time', () => {
+    const repeatedPathWithQuery = `${'(/'.repeat(10_000)}?x=1`
+    const repeatedSchemeWithQuery = `${'(https://'.repeat(5_000)}?x=1`
+    const repeatedSchemeHostWithQuery = `${'(https://a'.repeat(5_000)}?x=1`
+
+    const startMs = Date.now()
+    const pathResult = redactSensitiveText(repeatedPathWithQuery)
+    const schemeResult = redactSensitiveText(repeatedSchemeWithQuery)
+    const schemeHostResult = redactSensitiveText(repeatedSchemeHostWithQuery)
+    const elapsedMs = Date.now() - startMs
+
+    expect(elapsedMs).toBeLessThan(250)
+    expect(pathResult).toBe('(/'.repeat(10_000))
+    expect(schemeResult).toBe(repeatedSchemeWithQuery)
+    expect(schemeHostResult).toBe('(https://a'.repeat(5_000))
+
+    // Also verifies [REDACTED]@ userinfo + query and IPv6 literal + query handling
+    expect(redactSensitiveText('https://user:synth@ha.local:8123/api?code=synth123')).toBe(
+      `https://${REDACTED_VALUE}@ha.local:8123/api`,
+    )
+    expect(redactSensitiveText('https://[::1]:8123/api?code=synth123)')).toBe(
+      'https://[::1]:8123/api)',
+    )
+  })
 })
