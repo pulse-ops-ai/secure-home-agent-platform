@@ -71,16 +71,21 @@ ambiguous or unsafe condition fails closed with non-zero exit code.
 - **EX-01:** `bash deploy/pi/validate-config.sh` passes exit `0` on the real
   repository (`test_validate_config_passes_and_all_scripts_parse`).
 - **EX-02:** `prepare-host.sh --check` writes zero files and `--apply` twice is
-  byte-for-byte idempotent (`test_prepare_host_check_and_idempotent_apply`).
+  byte-for-byte idempotent (`test_prepare_host_check_writes_nothing_and_apply_is_idempotent`).
 - **EX-03:** `check-drift.sh` passes when compliant and fails on exact mutation,
-  parameterized mutation, chmod drift, and deletion (`test_check_drift_*`).
+  parameterized mutation, chmod drift, deletion, and unreadable/corrupt inputs
+  (`test_check_drift_compliant_and_detects_mutations_and_deletions`).
 - **EX-04:** `verify-host-readiness.sh` passes compliant fixture (including
   active owner-gated services) and fails on missing `memory` cgroup,
   `40-rpi-volatile-storage.conf` without `99-secure-home.conf`, or active
-  `rpcbind` (`test_verify_host_readiness_*`).
-- **EX-05:** `backup-verify.sh` dry-run, encrypted create, staging restore,
-  SQLite `PRAGMA integrity_check == ok`, secret exclusion, and tamper refusal
-  (`test_backup_verify_round_trip_and_tamper_refusal`).
+  `rpcbind` (`test_verify_host_readiness_offline_fixtures_cover_empirical_gaps`).
+- **EX-05:** `backup-verify.sh` dry-run, encrypted create/verify across `gpg`
+  and `openssl` (and `age` if installed), SQLite `PRAGMA integrity_check == ok`,
+  secret exclusion, tamper refusal, `--name` validation, `--restore-dir`
+  canonicalization guard, and unlisted tar-member/manifest-traversal rejection
+  (`test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal`
+  and
+  `test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restore_dirs`).
 - **EX-06:** Repository gates (`validate-scaffold.sh`, `scan-secrets.sh`,
   `format:check`, `check:workspace`, `check:imports`, `check:lint-policy`,
   `ruff`, `mypy`, `pytest` sharding & doc authority).
@@ -114,11 +119,11 @@ fixture tests.
 
 | Requirement / Scenario | Landing | Task | Proving test |
 |---|---|---|---|
-| Manifest SHA-256 & static validation | PR-1 | 1.1, 1.2, 2.1 | `tests/test_pi_infrastructure.py::test_validate_config_*` |
-| Safe idempotent `prepare-host.sh` | PR-1 | 1.3, 2.1 | `tests/test_pi_infrastructure.py::test_prepare_host_*` |
-| Deterministic `check-drift.sh` | PR-1 | 1.4, 2.1 | `tests/test_pi_infrastructure.py::test_check_drift_*` |
-| Empirical Pi OS readiness fixes | PR-1 | 1.5, 2.1 | `tests/test_pi_infrastructure.py::test_verify_host_readiness_*` |
-| Encrypted backup & staging restore | PR-1 | 1.6, 2.1 | `tests/test_pi_infrastructure.py::test_backup_verify_*` |
+| Manifest SHA-256 & static validation | PR-1 | 1.1, 1.2, 2.1 | `tests/test_pi_infrastructure.py::test_validate_config_passes_and_all_scripts_parse`, `test_validate_config_rejects_mutated_template_sha256` |
+| Safe idempotent `prepare-host.sh` | PR-1 | 1.3, 2.1 | `tests/test_pi_infrastructure.py::test_prepare_host_refuses_without_mode_and_enforces_lockout_guards`, `test_prepare_host_check_writes_nothing_and_apply_is_idempotent` |
+| Deterministic `check-drift.sh` | PR-1 | 1.4, 2.1 | `tests/test_pi_infrastructure.py::test_check_drift_compliant_and_detects_mutations_and_deletions` |
+| Empirical Pi OS readiness fixes | PR-1 | 1.5, 2.1 | `tests/test_pi_infrastructure.py::test_verify_host_readiness_offline_fixtures_cover_empirical_gaps` |
+| Encrypted backup & staging restore | PR-1 | 1.6, 2.1 | `tests/test_pi_infrastructure.py::test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal`, `test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restore_dirs` |
 | Live hardware execution & recovery drill | Deferred (owner maintenance window) | Deferred | Requires authorized physical Pi drill |
 
 ## Landing plan

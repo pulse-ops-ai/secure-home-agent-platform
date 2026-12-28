@@ -14,6 +14,7 @@ be cited as a live hardware recovery test or live Pi host execution.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -21,7 +22,10 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
+import tarfile
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEPLOY_PI = REPO_ROOT / "deploy" / "pi"
@@ -177,6 +181,56 @@ def _build_compliant_readiness_fixture(
     return root, fixture_env
 
 
+def _craft_encrypted_tar(
+    tmp_path: Path,
+    name: str,
+    passphrase_file: Path,
+    files: dict[str, bytes],
+    *,
+    symlinks: dict[str, str] | None = None,
+) -> Path:
+    """Create an openssl-encrypted tar archive + valid .sha256 for hostile verify tests."""
+    plain = tmp_path / f"{name}.tar.gz"
+    with tarfile.open(plain, "w:gz") as tf:
+        for rel, content in files.items():
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(content)
+            tf.addfile(info, io.BytesIO(content))
+        for link_name, link_target in (symlinks or {}).items():
+            sinfo = tarfile.TarInfo(name=link_name)
+            sinfo.type = tarfile.SYMTYPE
+            sinfo.linkname = link_target
+            tf.addfile(sinfo)
+
+    enc = tmp_path / f"{name}.tar.gz.enc"
+    enc_res = subprocess.run(
+        [
+            "openssl",
+            "enc",
+            "-aes-256-cbc",
+            "-pbkdf2",
+            "-iter",
+            "100000",
+            "-salt",
+            "-in",
+            str(plain),
+            "-out",
+            str(enc),
+            "-pass",
+            f"file:{passphrase_file}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert enc_res.returncode == 0, enc_res.stderr
+    plain.unlink()
+
+    digest = hashlib.sha256(enc.read_bytes()).hexdigest()
+    (tmp_path / f"{name}.tar.gz.enc.sha256").write_text(f"{digest}  {enc.name}\n", encoding="utf-8")
+    return enc
+
+
 # ---------------------------------------------------------------------------
 # 1. Static validation & manifest SHA-256 parity
 # ---------------------------------------------------------------------------
@@ -226,7 +280,7 @@ def test_validate_config_rejects_mutated_template_sha256(tmp_path: Path) -> None
 
 
 def test_prepare_host_refuses_without_mode_and_enforces_lockout_guards(tmp_path: Path) -> None:
-    """Hostile cases: omitted mode, missing SSH authorized_keys, and bad CIDR fail closed."""
+    """Hostile cases: mode, SSH keys, UID/GID injection, CIDRs, RFC 5737, symlinks, rollback."""
     staging = tmp_path / "staging"
     staging.mkdir()
 
@@ -264,20 +318,101 @@ def test_prepare_host_refuses_without_mode_and_enforces_lockout_guards(tmp_path:
     assert empty_keys.returncode == 1
     assert "no valid SSH public key" in empty_keys.stderr
 
-    # 4. Malformed LAN subnet CIDR fails closed
+    # 4. Malformed or non-canonical host-bit LAN subnet CIDR fails closed (B6)
     (ssh_dir / "authorized_keys").write_text(SYNTHETIC_OPERATOR_PUBKEY, encoding="utf-8")
-    bad_cidr = _run_bash(
+    for bad_net in ("not-a-cidr", "192.0.2.1/24", "198.51.100.7/24"):
+        bad_cidr = _run_bash(
+            DEPLOY_PI / "prepare-host.sh",
+            "--apply",
+            "--root",
+            str(staging),
+            "--operator-user",
+            "piop",
+            "--lan-subnet",
+            bad_net,
+        )
+        assert bad_cidr.returncode == 2, f"expected exit 2 for {bad_net}: {bad_cidr.stderr}"
+
+    # 5. Live / refuses ANY subnet overlapping RFC 5737 TEST-NET-1/2/3 (B6; safe --check)
+    for test_net in ("192.0.2.0/24", "192.0.2.0/25", "198.51.100.0/24", "203.0.113.0/24"):
+        live_refuse = _run_bash(
+            DEPLOY_PI / "prepare-host.sh",
+            "--check",
+            "--root",
+            "/",
+            "--operator-user",
+            "piop",
+            "--lan-subnet",
+            test_net,
+        )
+        assert live_refuse.returncode == 1, f"expected RFC 5737 refusal for {test_net}"
+        assert "RFC 5737 TEST-NET" in live_refuse.stderr
+
+    # 6. UID/GID colon injection, root 0, and overflow rejected separately (B6)
+    for bad_flag, bad_val in (
+        ("--uid", "65532:65532"),
+        ("--gid", "100:200"),
+        ("--uid", "0"),
+        ("--gid", "0"),
+        ("--uid", "70000"),
+        ("--gid", "abc"),
+    ):
+        bad_id = _run_bash(
+            DEPLOY_PI / "prepare-host.sh",
+            "--apply",
+            "--root",
+            str(staging),
+            "--operator-user",
+            "piop",
+            bad_flag,
+            bad_val,
+        )
+        assert bad_id.returncode == 2, f"expected exit 2 for {bad_flag}={bad_val}"
+
+    # 7. Refuses empty cmdline.txt (NB8)
+    boot_dir = staging / "boot" / "firmware"
+    boot_dir.mkdir(parents=True)
+    (boot_dir / "cmdline.txt").write_text("   \n", encoding="utf-8")
+    empty_cmd = _run_bash(
         DEPLOY_PI / "prepare-host.sh",
         "--apply",
         "--root",
         str(staging),
         "--operator-user",
         "piop",
-        "--lan-subnet",
-        "not-a-cidr",
+        "--enable-memory-cgroup",
     )
-    assert bad_cidr.returncode == 2
-    assert "Invalid IPv4 CIDR" in bad_cidr.stderr
+    assert empty_cmd.returncode == 1
+    assert "empty kernel cmdline" in empty_cmd.stderr
+    (boot_dir / "cmdline.txt").unlink()
+
+    # 8. Refuses writing through a symlink at a managed target path (NB8)
+    sym_root = _seed_staging_root(tmp_path / "sym-staging", operator="piop")
+    (sym_root / "etc" / "docker").mkdir(parents=True)
+    outside_file = tmp_path / "outside-target.txt"
+    outside_file.write_text("untouched\n", encoding="utf-8")
+    (sym_root / "etc" / "docker" / "daemon.json").symlink_to(outside_file)
+    sym_res = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(sym_root),
+        "--operator-user",
+        "piop",
+    )
+    assert sym_res.returncode == 1
+    assert "Refusing to operate on symlink" in sym_res.stderr
+    assert outside_file.read_text(encoding="utf-8") == "untouched\n"
+
+    # 9. Structural guard for B5: systemd-run nft-rollback MUST NOT swallow errors with `|| true`
+    prep_src = (DEPLOY_PI / "prepare-host.sh").read_text(encoding="utf-8")
+    rollback_lines = [
+        ln.strip() for ln in prep_src.splitlines() if "systemd-run --unit=nft-rollback" in ln
+    ]
+    assert len(rollback_lines) == 1
+    assert "|| true" not in rollback_lines[0]
+    assert 'if file_changed "nftables-home-pi"; then' in prep_src
+    assert 'if file_changed "docker-daemon"' in prep_src
 
 
 def test_prepare_host_check_writes_nothing_and_apply_is_idempotent(tmp_path: Path) -> None:
@@ -405,7 +540,7 @@ def test_prepare_host_check_writes_nothing_and_apply_is_idempotent(tmp_path: Pat
 
 
 def test_check_drift_compliant_and_detects_mutations_and_deletions(tmp_path: Path) -> None:
-    """Drift detector returns 0 when compliant and 1 on content, mode, or deletion drift."""
+    """Drift detector returns 0 when compliant, 1 on drift/unreadable, and 2 on bad manifest."""
     root = _seed_staging_root(tmp_path / "drift-root", operator="piop")
     apply_res = _run_bash(
         DEPLOY_PI / "prepare-host.sh",
@@ -430,6 +565,7 @@ def test_check_drift_compliant_and_detects_mutations_and_deletions(tmp_path: Pat
     assert report["overall"] == "COMPLIANT"
     assert report["counts"]["drifted"] == 0
     assert report["counts"]["missing"] == 0
+    assert report["counts"]["unreadable"] == 0
 
     # Drift 1: mutate an exact managed file
     daemon_json = root / "etc" / "docker" / "daemon.json"
@@ -471,7 +607,22 @@ def test_check_drift_compliant_and_detects_mutations_and_deletions(tmp_path: Pat
     )
     sshd_dropin.chmod(0o644)
 
-    # Drift 4: missing managed file
+    # Drift 4 (NB9): unreadable managed file emits valid JSON with UNREADABLE (no traceback)
+    if os.geteuid() != 0:
+        nft_conf.chmod(0o000)
+        try:
+            unreadable = _run_bash(DEPLOY_PI / "check-drift.sh", "--root", str(root), "--json")
+            assert unreadable.returncode == 1
+            ru = json.loads(unreadable.stdout)
+            assert ru["counts"]["unreadable"] == 1
+            assert any(
+                item["path"] == "/etc/nftables.conf" and item["status"] == "UNREADABLE"
+                for item in ru["items"]
+            )
+        finally:
+            nft_conf.chmod(0o640)
+
+    # Drift 5: missing managed file
     apt_20 = root / "etc" / "apt" / "apt.conf.d" / "20auto-upgrades"
     apt_20.unlink()
     d4 = _run_bash(DEPLOY_PI / "check-drift.sh", "--root", str(root), "--json")
@@ -481,6 +632,21 @@ def test_check_drift_compliant_and_detects_mutations_and_deletions(tmp_path: Pat
         item["path"] == "/etc/apt/apt.conf.d/20auto-upgrades" and item["status"] == "MISSING"
         for item in r4["items"]
     )
+
+    # Drift 6 (NB9): corrupt manifest JSON exits 2 cleanly without Python traceback
+    bad_manifest = tmp_path / "corrupt-manifest.json"
+    bad_manifest.write_text("{not-valid-json\n", encoding="utf-8")
+    corrupt_res = _run_bash(
+        DEPLOY_PI / "check-drift.sh",
+        "--root",
+        str(root),
+        "--manifest",
+        str(bad_manifest),
+        "--json",
+    )
+    assert corrupt_res.returncode == 2
+    assert "Traceback" not in corrupt_res.stderr
+    assert json.loads(corrupt_res.stdout)["overall"] == "ERROR"
 
 
 # ---------------------------------------------------------------------------
@@ -505,7 +671,25 @@ def test_verify_host_readiness_offline_fixtures_cover_empirical_gaps(tmp_path: P
     assert "OFFLINE FIXTURE MODE" in ok.stdout
     assert "HOST BASELINE READY" in ok.stdout
 
-    # 2. Regression (Track 5 finding #1): missing kernel memory cgroup controller MUST FAIL
+    # 2. NB10: Fixed-string matching (rpcbindXservice must NOT falsely match rpcbind.service)
+    dot_env = tmp_path / "fixture-dot.env"
+    dot_env.write_text(
+        fixture_env.read_text(encoding="utf-8").replace(
+            "ACTIVE_UNITS=",
+            "ACTIVE_UNITS=rpcbindXservice,",
+        ),
+        encoding="utf-8",
+    )
+    dot_res = _run_bash(
+        DEPLOY_PI / "verify-host-readiness.sh",
+        "--root",
+        str(root),
+        "--fixture-env",
+        str(dot_env),
+    )
+    assert dot_res.returncode == 0, dot_res.stdout + dot_res.stderr
+
+    # 3. Regression (Track 5 finding #1): missing kernel memory cgroup controller MUST FAIL
     cgroup_file = root / "sys" / "fs" / "cgroup" / "cgroup.controllers"
     cgroup_file.write_text("cpuset cpu io pids\n", encoding="utf-8")
     no_mem = _run_bash(
@@ -519,7 +703,7 @@ def test_verify_host_readiness_offline_fixtures_cover_empirical_gaps(tmp_path: P
     assert "memory controller is DISABLED" in no_mem.stdout
     cgroup_file.write_text("cpuset cpu io memory pids\n", encoding="utf-8")
 
-    # 3. Regression (Track 5 finding #2): 40-rpi-volatile-storage.conf without 99-secure-home.conf
+    # 4. Regression (Track 5 finding #2): 40-rpi-volatile-storage.conf without 99-secure-home.conf
     #    MUST FAIL even when /var/log/journal directory exists!
     j99 = root / "etc" / "systemd" / "journald.conf.d" / "99-secure-home.conf"
     j99_bytes = j99.read_bytes()
@@ -535,7 +719,7 @@ def test_verify_host_readiness_offline_fixtures_cover_empirical_gaps(tmp_path: P
     assert "Storage is 'volatile'" in vol.stdout
     j99.write_bytes(j99_bytes)
 
-    # 4. Regression (Track 5 finding #3a): active rpcbind MUST FAIL
+    # 5. Regression (Track 5 finding #3a): active rpcbind MUST FAIL
     rpc_env = tmp_path / "fixture-rpc.env"
     rpc_env.write_text(
         fixture_env.read_text(encoding="utf-8").replace(
@@ -554,7 +738,7 @@ def test_verify_host_readiness_offline_fixtures_cover_empirical_gaps(tmp_path: P
     assert rpc_res.returncode == 1
     assert "Mandatory-disabled unit is active: rpcbind.service" in rpc_res.stdout
 
-    # 5. Regression (Track 5 finding #3b): active ModemManager emits WARN (advisory, not hard fail)
+    # 6. Regression (Track 5 finding #3b): active ModemManager emits WARN (advisory, not hard fail)
     mm_env = tmp_path / "fixture-mm.env"
     mm_env.write_text(
         fixture_env.read_text(encoding="utf-8").replace(
@@ -576,19 +760,21 @@ def test_verify_host_readiness_offline_fixtures_cover_empirical_gaps(tmp_path: P
 
 
 # ---------------------------------------------------------------------------
-# 5. backup-verify.sh offline disposable-fixture round-trip & tamper checks
+# 5. backup-verify.sh offline disposable-fixture round-trip & hostile checks
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("cipher", ["gpg", "openssl"])
 def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
     tmp_path: Path,
+    cipher: str,
 ) -> None:
     """Offline disposable-fixture verification of encrypted SQLite WAL backup & staging restore.
 
     NOTE: Exercises disposable synthetic fixtures strictly inside ``tmp_path``;
     this is NOT a live hardware recovery test.
     """
-    src_root = tmp_path / "src-root"
+    src_root = tmp_path / f"src-{cipher}"
     cfg_dir = src_root / "opt" / "secure-home" / "config"
     openfga_dir = src_root / "var" / "lib" / "secure-home" / "openfga"
     secrets_dir = src_root / "run" / "secure-home" / "secrets"
@@ -620,11 +806,11 @@ def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
         conn.close()
 
     # Ephemeral throwaway passphrase strictly inside tmp_path (never tracked).
-    passphrase_file = tmp_path / "fixture.passphrase"
+    passphrase_file = tmp_path / f"fixture-{cipher}.passphrase"
     passphrase_file.write_text(secrets.token_hex(24) + "\n", encoding="utf-8")
     passphrase_file.chmod(0o600)
 
-    out_dir = tmp_path / "backups"
+    out_dir = tmp_path / f"backups-{cipher}"
 
     # 1. Dry-run writes zero files
     dry = _run_bash(
@@ -640,7 +826,7 @@ def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
     assert dry.returncode == 0, dry.stdout + dry.stderr
     assert not out_dir.exists()
 
-    # 2. Encrypted backup creation
+    # 2. Encrypted backup creation (verifies 0600 mode on encrypted archive)
     created = _run_bash(
         DEPLOY_PI / "backup-verify.sh",
         "--mode",
@@ -652,16 +838,17 @@ def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
         "--key-file",
         str(passphrase_file),
         "--cipher",
-        "gpg",
+        cipher,
         "--name",
-        "fixture-pi",
+        f"fixture-pi-{cipher}",
     )
     assert created.returncode == 0, created.stdout + created.stderr
 
-    enc_archive = out_dir / "fixture-pi.tar.gz.enc"
-    sha_file = out_dir / "fixture-pi.tar.gz.enc.sha256"
-    manifest_file = out_dir / "fixture-pi.manifest.json"
+    enc_archive = out_dir / f"fixture-pi-{cipher}.tar.gz.enc"
+    sha_file = out_dir / f"fixture-pi-{cipher}.tar.gz.enc.sha256"
+    manifest_file = out_dir / f"fixture-pi-{cipher}.manifest.json"
     assert enc_archive.is_file()
+    assert f"{enc_archive.stat().st_mode & 0o7777:04o}" == "0600"
     assert sha_file.is_file()
     assert manifest_file.is_file()
 
@@ -672,24 +859,8 @@ def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
     assert "var/lib/secure-home/openfga/openfga.db" in member_paths
     assert not any("secrets" in p for p in member_paths)
 
-    # 3. Refuse restoring onto live root /
-    refuse_root = _run_bash(
-        DEPLOY_PI / "backup-verify.sh",
-        "--mode",
-        "verify",
-        "--archive",
-        str(enc_archive),
-        "--key-file",
-        str(passphrase_file),
-        "--restore-dir",
-        "/",
-        "--cipher",
-        "gpg",
-    )
-    assert refuse_root.returncode == 2
-
-    # 4. Verified decrypt + manifest checksum + staging restore + SQLite integrity_check
-    restore_dir = tmp_path / "restore-staging"
+    # 3. Verified decrypt + exact manifest parity + staging restore + SQLite integrity_check
+    restore_dir = tmp_path / f"restore-{cipher}"
     verified = _run_bash(
         DEPLOY_PI / "backup-verify.sh",
         "--mode",
@@ -701,7 +872,7 @@ def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
         "--restore-dir",
         str(restore_dir),
         "--cipher",
-        "gpg",
+        cipher,
     )
     assert verified.returncode == 0, verified.stdout + verified.stderr
 
@@ -710,7 +881,7 @@ def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
     assert not (restore_dir / "run" / "secure-home" / "secrets").exists()
 
     restored_db = restore_dir / "var" / "lib" / "secure-home" / "openfga" / "openfga.db"
-    rconn = sqlite3.connect(f"file:{restored_db}?mode=ro", uri=True)
+    rconn = sqlite3.connect(f"{restored_db.resolve().as_uri()}?mode=ro", uri=True)
     try:
         assert rconn.execute("PRAGMA integrity_check;").fetchall() == [("ok",)]
         rows = rconn.execute("SELECT subject, rel FROM fixture_tuples ORDER BY id;").fetchall()
@@ -721,7 +892,7 @@ def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
     finally:
         rconn.close()
 
-    # 5. Ciphertext tamper refusal (flip one byte in encrypted archive)
+    # 4. Ciphertext tamper refusal (flip one byte in encrypted archive)
     raw = bytearray(enc_archive.read_bytes())
     raw[-1] ^= 0xFF
     enc_archive.write_bytes(bytes(raw))
@@ -735,12 +906,285 @@ def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
         "--key-file",
         str(passphrase_file),
         "--restore-dir",
-        str(tmp_path / "restore-tampered"),
+        str(tmp_path / f"restore-tampered-{cipher}"),
         "--cipher",
-        "gpg",
+        cipher,
     )
     assert tampered.returncode != 0
     assert "SHA-256 verification FAILED" in tampered.stderr
+
+
+def test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restore_dirs(
+    tmp_path: Path,
+) -> None:
+    """Hostile regression tests for B1 (--name), B2 (--restore-dir), B3 (tar/manifest), B4 (age)."""
+    src_root = tmp_path / "src"
+    cfg_dir = src_root / "opt" / "secure-home" / "config"
+    cfg_dir.mkdir(parents=True)
+    cfg_bytes = b'{"ok":true}\n'
+    (cfg_dir / "cfg.json").write_text('{"ok":true}\n', encoding="utf-8")
+
+    passphrase_file = tmp_path / "hostile.passphrase"
+    passphrase_file.write_text(secrets.token_hex(24) + "\n", encoding="utf-8")
+    passphrase_file.chmod(0o600)
+
+    out_dir = tmp_path / "out"
+
+    # B1: Reject malicious --name values (traversal, slash, leading dot/dash, embedded ..)
+    for bad_name in ("../escape", "sub/dir", ".hidden", "-flag", "bad..name"):
+        bad_res = _run_bash(
+            DEPLOY_PI / "backup-verify.sh",
+            "--mode",
+            "create",
+            "--root",
+            str(src_root),
+            "--out-dir",
+            str(out_dir),
+            "--key-file",
+            str(passphrase_file),
+            "--cipher",
+            "openssl",
+            "--name",
+            bad_name,
+        )
+        assert bad_res.returncode == 2, f"expected exit 2 for --name={bad_name}"
+        assert not out_dir.exists()
+
+    # Build one valid archive to test B2 restore-dir canonicalization guards
+    valid_create = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "create",
+        "--root",
+        str(src_root),
+        "--out-dir",
+        str(out_dir),
+        "--key-file",
+        str(passphrase_file),
+        "--cipher",
+        "openssl",
+        "--name",
+        "valid-b2",
+    )
+    assert valid_create.returncode == 0, valid_create.stdout + valid_create.stderr
+    valid_enc = out_dir / "valid-b2.tar.gz.enc"
+
+    # B2: Reject /, ///, /., /tmp/.., system roots, live secure-home paths,
+    #     and symlinks resolving to / or /etc.
+    symlink_root = tmp_path / "link-to-root"
+    symlink_root.symlink_to("/")
+    symlink_etc = tmp_path / "link-to-etc"
+    symlink_etc.symlink_to("/etc")
+
+    parent_escape_to_root = f"{tmp_path.anchor}{'tmp'}/.."
+    for bad_restore in (
+        "/",
+        "///",
+        "/.",
+        parent_escape_to_root,
+        "/etc",
+        "/var/lib/secure-home",
+        str(symlink_root),
+        str(symlink_etc),
+    ):
+        refuse = _run_bash(
+            DEPLOY_PI / "backup-verify.sh",
+            "--mode",
+            "verify",
+            "--archive",
+            str(valid_enc),
+            "--key-file",
+            str(passphrase_file),
+            "--restore-dir",
+            bad_restore,
+            "--cipher",
+            "openssl",
+        )
+        assert refuse.returncode == 2, f"expected exit 2 for --restore-dir={bad_restore}"
+        assert "Refusing unsafe --restore-dir" in refuse.stderr
+
+    # B3a: Unlisted extra tar member not declared in backup-manifest.json MUST FAIL CLOSED
+    cfg_sha = hashlib.sha256(cfg_bytes).hexdigest()
+    good_manifest = json.dumps(
+        {
+            "schema_version": "1.0.0",
+            "members": [
+                {
+                    "path": "opt/secure-home/config/cfg.json",
+                    "kind": "config",
+                    "size_bytes": len(cfg_bytes),
+                    "sha256": cfg_sha,
+                }
+            ],
+        }
+    ).encode("utf-8")
+
+    unlisted_enc = _craft_encrypted_tar(
+        tmp_path,
+        "unlisted-member",
+        passphrase_file,
+        {
+            "backup-manifest.json": good_manifest,
+            "opt/secure-home/config/cfg.json": cfg_bytes,
+            "opt/secure-home/config/sneaky-extra.txt": b"unlisted payload\n",
+        },
+    )
+    res_unlisted = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "verify",
+        "--archive",
+        str(unlisted_enc),
+        "--key-file",
+        str(passphrase_file),
+        "--restore-dir",
+        str(tmp_path / "restore-unlisted"),
+        "--cipher",
+        "openssl",
+    )
+    assert res_unlisted.returncode == 1
+    assert "Unlisted tar member(s)" in res_unlisted.stderr
+
+    # B3b: Unlisted secret tar member MUST FAIL CLOSED before extraction
+    unlisted_secret_enc = _craft_encrypted_tar(
+        tmp_path,
+        "unlisted-secret",
+        passphrase_file,
+        {
+            "backup-manifest.json": good_manifest,
+            "opt/secure-home/config/cfg.json": cfg_bytes,
+            "run/secure-home/secrets/ha_read_token": b"synthetic-marker\n",
+        },
+    )
+    res_secret = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "verify",
+        "--archive",
+        str(unlisted_secret_enc),
+        "--key-file",
+        str(passphrase_file),
+        "--restore-dir",
+        str(tmp_path / "restore-secret"),
+        "--cipher",
+        "openssl",
+    )
+    assert res_secret.returncode == 1
+    assert "forbidden secret-shaped tar member" in res_secret.stderr
+
+    # B3c: Manifest entry["path"] traversal (../outside) MUST FAIL CLOSED
+    traversal_manifest = json.dumps(
+        {
+            "schema_version": "1.0.0",
+            "members": [
+                {
+                    "path": "../outside.txt",
+                    "kind": "config",
+                    "size_bytes": len(cfg_bytes),
+                    "sha256": cfg_sha,
+                }
+            ],
+        }
+    ).encode("utf-8")
+    traversal_enc = _craft_encrypted_tar(
+        tmp_path,
+        "manifest-traversal",
+        passphrase_file,
+        {
+            "backup-manifest.json": traversal_manifest,
+            "opt/secure-home/config/cfg.json": cfg_bytes,
+        },
+    )
+    res_trav = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "verify",
+        "--archive",
+        str(traversal_enc),
+        "--key-file",
+        str(passphrase_file),
+        "--restore-dir",
+        str(tmp_path / "restore-trav"),
+        "--cipher",
+        "openssl",
+    )
+    assert res_trav.returncode == 1
+    assert "path traversal rejected" in res_trav.stderr
+
+    # B3d: Symlink tar member MUST FAIL CLOSED
+    symlink_enc = _craft_encrypted_tar(
+        tmp_path,
+        "symlink-member",
+        passphrase_file,
+        {
+            "backup-manifest.json": good_manifest,
+            "opt/secure-home/config/cfg.json": cfg_bytes,
+        },
+        symlinks={"opt/secure-home/config/link": "/etc/passwd"},
+    )
+    res_sym = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "verify",
+        "--archive",
+        str(symlink_enc),
+        "--key-file",
+        str(passphrase_file),
+        "--restore-dir",
+        str(tmp_path / "restore-sym"),
+        "--cipher",
+        "openssl",
+    )
+    assert res_sym.returncode == 1
+    assert "non-regular/non-directory tar member" in res_sym.stderr
+
+    # B4: Verify age backend uses native identity-file (-e -i) with zero argv key expansion,
+    #     and gpg creates GNUPGHOME strictly inside WORK_DIR for guaranteed trap cleanup.
+    bv_src = (DEPLOY_PI / "backup-verify.sh").read_text(encoding="utf-8")
+    assert 'age -e -i "$keyfile" -o "$dst" "$src"' in bv_src
+    assert 'age -d -i "$keyfile" -o "$dst" "$src"' in bv_src
+    assert "$(head" not in bv_src
+    assert 'mktemp -d "${WORK_DIR}/gnupg.XXXXXX"' in bv_src
+    assert "-pbkdf2 -iter 100000" in bv_src
+
+    # If `age` and `age-keygen` happen to be installed, exercise full age round-trip too.
+    if shutil.which("age") and shutil.which("age-keygen"):
+        age_id = tmp_path / "fixture.age-identity"
+        gen = subprocess.run(
+            ["age-keygen", "-o", str(age_id)], capture_output=True, text=True, check=False
+        )
+        assert gen.returncode == 0, gen.stderr
+        age_out = tmp_path / "age-out"
+        age_c = _run_bash(
+            DEPLOY_PI / "backup-verify.sh",
+            "--mode",
+            "create",
+            "--root",
+            str(src_root),
+            "--out-dir",
+            str(age_out),
+            "--key-file",
+            str(age_id),
+            "--cipher",
+            "age",
+            "--name",
+            "fixture-age",
+        )
+        assert age_c.returncode == 0, age_c.stdout + age_c.stderr
+        age_v = _run_bash(
+            DEPLOY_PI / "backup-verify.sh",
+            "--mode",
+            "verify",
+            "--archive",
+            str(age_out / "fixture-age.tar.gz.enc"),
+            "--key-file",
+            str(age_id),
+            "--restore-dir",
+            str(tmp_path / "age-restore"),
+            "--cipher",
+            "age",
+        )
+        assert age_v.returncode == 0, age_v.stdout + age_v.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -749,15 +1193,21 @@ def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
 
 
 def test_pi_infrastructure_documentation_links_and_canonical_root() -> None:
-    """Canonical deploy/pi/ root has no competing infra/ dir and all doc links resolve."""
+    """Canonical deploy/pi/ root has no competing infra/ dir and all doc/OpenSpec links resolve."""
     assert not (REPO_ROOT / "infra").exists(), "competing top-level infra/ directory is forbidden"
 
+    openspec_dir = REPO_ROOT / "openspec" / "changes" / "pi-reproducible-infrastructure"
     docs = (
         REPO_ROOT / "deploy" / "pi" / "README.md",
         REPO_ROOT / "deploy" / "README.md",
         REPO_ROOT / "docs" / "operations" / "INDEX.md",
         REPO_ROOT / "docs" / "operations" / "pi-deployment-baseline.md",
         REPO_ROOT / "docs" / "operations" / "pi-recovery-and-reproducibility.md",
+        openspec_dir / "proposal.md",
+        openspec_dir / "design.md",
+        openspec_dir / "assurance.md",
+        openspec_dir / "tasks.md",
+        openspec_dir / "specs" / "pi-reproducible-infrastructure" / "spec.md",
     )
     link_re = re.compile(r"\]\(([^)#]+)(?:#[^)]*)?\)")
     missing: list[str] = []

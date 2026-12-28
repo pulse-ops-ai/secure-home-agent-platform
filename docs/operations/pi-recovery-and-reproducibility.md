@@ -339,8 +339,10 @@ sudo bash deploy/pi/check-drift.sh
      --key-file "<OPERATOR_PASSPHRASE_FILE_IN_TMPFS>" \
      --cipher gpg
 
-   # Verify archive SHA-256, decrypt, check member SHA-256s, restore into isolated
+   # Verify archive SHA-256, decrypt, check exact manifest member parity, restore into isolated
    # staging directory, and verify SQLite PRAGMA integrity_check == ok:
+   # Note: `--cipher gpg` and `--cipher openssl` take a symmetric passphrase file;
+   #       `--cipher age` takes an `age-keygen` identity file (`age -e -i` / `age -d -i`).
    sudo bash deploy/pi/backup-verify.sh --mode verify \
      --archive /var/lib/secure-home/backups/secure-home-backup.tar.gz.enc \
      --key-file "<OPERATOR_PASSPHRASE_FILE_IN_TMPFS>" \

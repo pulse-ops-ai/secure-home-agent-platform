@@ -90,7 +90,7 @@ Compose infrastructure under the canonical `deploy/pi/` directory:
 ## Governance
 
 Governing accepted ADRs from
-[`docs/decisions/INDEX.md`](../../docs/decisions/INDEX.md):
+[`docs/decisions/INDEX.md`](../../../docs/decisions/INDEX.md):
 
 - **ADR-0002** — Hybrid-home deployment profile; local-first household
   operation with zero WAN dependency on Path B and Tailscale as connectivity

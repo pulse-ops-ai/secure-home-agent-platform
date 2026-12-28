@@ -134,8 +134,11 @@ unit_is_active() {
   local unit="$1"
   local active_list=""
   if active_list="$(fixture_get "ACTIVE_UNITS" 2>/dev/null)"; then
-    printf ',%s,' "$active_list" | grep -q ",${unit},"
+    printf ',%s,' "$active_list" | grep -qF ",${unit},"
     return $?
+  fi
+  if [ "$OFFLINE_MODE" -eq 1 ]; then
+    return 1
   fi
   command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit" 2>/dev/null
 }

@@ -9,9 +9,14 @@
 #     never calls systemctl, sshd, nft, adduser, or touches paths outside --root.
 #   - Enforces SSH public-key presence preflight (~/.ssh/authorized_keys) BEFORE
 #     installing /etc/ssh/sshd_config.d/00-secure-home-hardening.conf.
-#   - Refuses to apply RFC 5737 TEST-NET-1 (192.0.2.0/24) to a live host firewall.
-#   - Arms a 120-second rollback timer before applying nftables on a live host
-#     unless --no-nft-rollback is explicitly supplied.
+#   - Validates LAN_SUBNET strictly (canonical IPv4 CIDR with strict=True) and
+#     refuses ANY subnet overlapping RFC 5737 TEST-NET-1/2/3 on live /.
+#   - Validates --uid and --gid separately as strict non-root integers (1..65534).
+#   - Refuses to write through symlinks at any managed target, directory, or cmdline.
+#   - Validates rendered nftables with `nft -c -f <tmpfile>` BEFORE replacing
+#     /etc/nftables.conf on a live host, and only reloads nftables / arms the
+#     120-second rollback timer when nftables changed or the table is unloaded
+#     (failing closed if systemd-run rollback cannot be armed).
 #   - NEVER starts containers, NEVER writes/reads secrets, NEVER installs Home Assistant.
 #   - NEVER disables bluetooth, avahi-daemon, lightdm, or cups unless explicitly opted in.
 #   - Records non-secret Git SHA + template/installed SHA-256 provenance in
@@ -51,9 +56,9 @@ Options:
   --root <dir>                Target root directory (default: /; non-/ enables offline staging mode)
   --manifest <path>           Override host-baseline.manifest.json path
   --operator-user <user>      Operator account checked for ~/.ssh/authorized_keys before SSH hardening
-  --lan-subnet <cidr>         IPv4 CIDR for /etc/nftables.conf LAN_SUBNET (required on live /)
-  --uid <num>                 Override numeric secure-home UID for tmpfs mount unit
-  --gid <num>                 Override numeric secure-home GID for tmpfs mount unit
+  --lan-subnet <cidr>         Canonical IPv4 CIDR for /etc/nftables.conf LAN_SUBNET (required on live /; rejects RFC 5737)
+  --uid <num>                 Override numeric secure-home UID (1..65534) for tmpfs mount unit
+  --gid <num>                 Override numeric secure-home GID (1..65534) for tmpfs mount unit
   --enable-memory-cgroup      Idempotently append cgroup_enable=memory cgroup_memory=1 to cmdline.txt
   --disable-modem-manager     Recommended opt-in: disable/mask ModemManager.service (live / only)
   --disable-bluetooth         Owner-gated opt-in: disable/mask bluetooth.service (live / only)
@@ -164,15 +169,12 @@ if [ ! -f "$MANIFEST_PATH" ]; then
   exit 2
 fi
 
-# Normalize TARGET_ROOT (strip trailing slash unless it is /).
-if [ "$TARGET_ROOT" != "/" ]; then
-  TARGET_ROOT="${TARGET_ROOT%/}"
-  if [ ! -d "$TARGET_ROOT" ]; then
-    printf 'Target --root directory does not exist: %s\n' "$TARGET_ROOT" >&2
-    exit 2
-  fi
-  TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd)"
+# Normalize TARGET_ROOT (canonicalize symlinks/slashes so /// or /tmp/.. resolve cleanly).
+if [ ! -d "$TARGET_ROOT" ]; then
+  printf 'Target --root directory does not exist: %s\n' "$TARGET_ROOT" >&2
+  exit 2
 fi
+TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd -P)"
 
 STAGING_MODE=0
 if [ "$TARGET_ROOT" != "/" ]; then
@@ -198,34 +200,51 @@ if [ "$STAGING_MODE" -eq 0 ] && [ "$MODE" = "apply" ] && [ "$(id -u)" -ne 0 ]; t
 fi
 
 # ---------------------------------------------------------------------------
-# Preflight 2: LAN_SUBNET validation
+# Preflight 2: Strict canonical LAN_SUBNET validation & RFC 5737 guard
 # ---------------------------------------------------------------------------
 
 if [ -z "$LAN_SUBNET" ]; then
   if [ "$STAGING_MODE" -eq 0 ]; then
-    log_err "Live host requires --lan-subnet <CIDR> (refusing RFC 5737 placeholder 192.0.2.0/24 on /)."
+    log_err "Live host requires --lan-subnet <CIDR> (refusing RFC 5737 TEST-NET on /)."
     exit 1
   fi
   LAN_SUBNET="192.0.2.0/24"
 fi
 
-if ! python3 - "$LAN_SUBNET" <<'PY'
-import ipaddress, sys
-try:
-    net = ipaddress.IPv4Network(sys.argv[1], strict=False)
-    if net.prefixlen < 8 or net.prefixlen > 30:
-        sys.exit(1)
-except Exception:
-    sys.exit(1)
-PY
-then
-  log_err "Invalid IPv4 CIDR for --lan-subnet: ${LAN_SUBNET}"
-  exit 2
-fi
+cidr_rc=0
+python3 - "$LAN_SUBNET" "$STAGING_MODE" <<'PY' || cidr_rc=$?
+import ipaddress
+import sys
 
-if [ "$STAGING_MODE" -eq 0 ] && [ "$LAN_SUBNET" = "192.0.2.0/24" ]; then
-  log_err "Refusing RFC 5737 TEST-NET-1 placeholder (192.0.2.0/24) on a live host."
-  exit 1
+raw = sys.argv[1]
+is_staging = sys.argv[2] == "1"
+
+try:
+    net = ipaddress.IPv4Network(raw, strict=True)
+except ValueError as exc:
+    print(f"  [ERROR]   Invalid canonical IPv4 CIDR for --lan-subnet '{raw}': {exc}", file=sys.stderr)
+    sys.exit(2)
+
+if net.prefixlen < 8 or net.prefixlen > 30:
+    print(f"  [ERROR]   --lan-subnet prefix length must be between /8 and /30 (got /{net.prefixlen})", file=sys.stderr)
+    sys.exit(2)
+
+if not is_staging:
+    rfc5737_blocks = (
+        ipaddress.IPv4Network("192.0.2.0/24"),
+        ipaddress.IPv4Network("198.51.100.0/24"),
+        ipaddress.IPv4Network("203.0.113.0/24"),
+    )
+    for block in rfc5737_blocks:
+        if net.overlaps(block):
+            print(
+                f"  [ERROR]   Refusing RFC 5737 TEST-NET subnet '{net}' (overlaps {block}) on live /",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+PY
+if [ "$cidr_rc" -ne 0 ]; then
+  exit "$cidr_rc"
 fi
 
 # ---------------------------------------------------------------------------
@@ -274,7 +293,7 @@ fi
 log_info "SSH public-key preflight passed for operator '${OPERATOR_USER}'"
 
 # ---------------------------------------------------------------------------
-# Preflight 4: Resolve secure-home UID/GID
+# Preflight 4: Resolve & strictly validate numeric non-root secure-home UID/GID
 # ---------------------------------------------------------------------------
 
 if [ "$STAGING_MODE" -eq 0 ]; then
@@ -293,22 +312,35 @@ else
   RESOLVED_GID="${OVERRIDE_GID:-65532}"
 fi
 
-case "$RESOLVED_UID:$RESOLVED_GID" in
-  *[!0-9:]*)
-    log_err "UID and GID must be numeric integers (got uid=${RESOLVED_UID}, gid=${RESOLVED_GID})"
+validate_nonroot_id() {
+  local label="$1" val="$2"
+  if ! printf '%s' "$val" | grep -qE '^[0-9]+$'; then
+    log_err "${label} must be a base-10 integer (got '${val}')"
     exit 2
-    ;;
-esac
+  fi
+  # Parse base-10 explicitly (`10#`) so leading zeros never trigger octal interpretation.
+  local num=$((10#$val))
+  if [ "$num" -lt 1 ] || [ "$num" -gt 65534 ]; then
+    log_err "${label} must be a non-root integer in range 1..65534 (got '${val}')"
+    exit 2
+  fi
+}
+
+validate_nonroot_id "--uid" "$RESOLVED_UID"
+validate_nonroot_id "--gid" "$RESOLVED_GID"
 
 # ---------------------------------------------------------------------------
-# Preflight 5: Validate template SHA-256 parity before applying anything
+# Preflight 5: Validate template SHA-256 parity and apply idempotently
 # ---------------------------------------------------------------------------
 
 git_commit="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo "unknown")"
 
-# Execute deterministic directory creation, file rendering/installation, cmdline
-# inspection, and provenance recording via Python (avoids shell escaping pitfalls
-# with systemd \x2d unit filenames and ensures atomic idempotency).
+CHANGED_TRACK_FILE="$(mktemp)"
+cleanup() {
+  rm -f "$CHANGED_TRACK_FILE"
+}
+trap cleanup EXIT
+
 python3 - \
   "$REPO_ROOT" \
   "$MANIFEST_PATH" \
@@ -319,7 +351,8 @@ python3 - \
   "$RESOLVED_UID" \
   "$RESOLVED_GID" \
   "$ENABLE_MEMORY_CGROUP" \
-  "$git_commit" <<'PY'
+  "$git_commit" \
+  "$CHANGED_TRACK_FILE" <<'PY'
 import datetime
 import grp
 import hashlib
@@ -328,6 +361,7 @@ import os
 import pwd
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -343,11 +377,13 @@ from pathlib import Path
     gid_str,
     enable_mem_cgroup_flag,
     git_commit,
+    changed_track_str,
 ) = sys.argv[1:]
 
 repo_root = Path(repo_root_str)
 manifest_path = Path(manifest_path_str)
 target_root = Path(target_root_str)
+changed_track_path = Path(changed_track_str)
 is_apply = mode == "apply"
 is_staging = staging_flag == "1"
 enable_mem_cgroup = enable_mem_cgroup_flag == "1"
@@ -360,6 +396,11 @@ manifest = json.loads(manifest_bytes.decode("utf-8"))
 def map_path(abs_target: str) -> Path:
     rel = abs_target.lstrip("/")
     return Path("/") / rel if not is_staging else target_root / rel
+
+def refuse_symlink(path: Path, label: str) -> None:
+    if path.is_symlink():
+        print(f"  [ERROR]   Refusing to operate on symlink at {label} ({path})", file=sys.stderr)
+        sys.exit(1)
 
 def chown_if_live(path: Path, owner: str, group: str) -> None:
     if is_staging or not is_root_uid:
@@ -387,6 +428,7 @@ for entry in manifest["managed_files"]:
 # 2. Directories
 for dspec in manifest["directories"]:
     dpath = map_path(dspec["path"])
+    refuse_symlink(dpath, dspec["path"])
     mode_int = int(dspec["mode"], 8)
     if not dpath.exists():
         if is_apply:
@@ -412,6 +454,8 @@ for dspec in manifest["directories"]:
 
 # 3. Managed host configuration files
 provenance_files = []
+changed_ids: list[str] = []
+
 for entry in manifest["managed_files"]:
     tpl_path = repo_root / entry["template_path"]
     raw_text = tpl_path.read_text(encoding="utf-8")
@@ -437,6 +481,7 @@ for entry in manifest["managed_files"]:
     rendered_bytes = rendered_text.encode("utf-8")
     rendered_sha = hashlib.sha256(rendered_bytes).hexdigest()
     dst_path = map_path(entry["target_path"])
+    refuse_symlink(dst_path, entry["target_path"])
     mode_int = int(entry["mode"], 8)
 
     needs_write = True
@@ -463,15 +508,37 @@ for entry in manifest["managed_files"]:
                     os.fsync(handle.fileno())
                 os.chmod(tmp_name, mode_int)
                 chown_if_live(Path(tmp_name), entry["owner"], entry["group"])
+                # Validate rendered nftables syntax BEFORE replacing /etc/nftables.conf on live /.
+                if (
+                    entry["id"] == "nftables-home-pi"
+                    and not is_staging
+                    and is_root_uid
+                    and shutil.which("nft")
+                ):
+                    check = subprocess.run(
+                        ["nft", "-c", "-f", tmp_name],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if check.returncode != 0:
+                        print(
+                            f"  [ERROR]   Pre-replace 'nft -c -f' failed for rendered nftables config:\n{check.stderr}",
+                            file=sys.stderr,
+                        )
+                        os.unlink(tmp_name)
+                        sys.exit(1)
                 os.replace(tmp_name, dst_path)
             except Exception:
                 if os.path.exists(tmp_name):
                     os.unlink(tmp_name)
                 raise
+            changed_ids.append(entry["id"])
             print(f"  [INSTALLED] file {entry['target_path']} (mode {entry['mode']}, sha256={rendered_sha[:12]}..)")
         else:
             os.chmod(dst_path, mode_int)
             chown_if_live(dst_path, entry["owner"], entry["group"])
+            changed_ids.append(entry["id"])
             print(f"  [CHMOD]     file {entry['target_path']} (mode {entry['mode']})")
     else:
         action = "install" if needs_write else "chmod"
@@ -491,35 +558,54 @@ for entry in manifest["managed_files"]:
         }
     )
 
-# 4. Kernel memory cgroup cmdline check / optional safe update
-cmdline_path = map_path(manifest["kernel_requirements"]["cmdline_path"])
+# 4. Kernel memory cgroup cmdline check / optional safe atomic update
+cmdline_rel = manifest["kernel_requirements"]["cmdline_path"]
+cmdline_path = map_path(cmdline_rel)
+refuse_symlink(cmdline_path, cmdline_rel)
 req_params = manifest["kernel_requirements"]["required_cmdline_params"]
 if cmdline_path.is_file():
     cmdline_raw = cmdline_path.read_text(encoding="utf-8").strip()
     tokens = cmdline_raw.split()
+    if not tokens:
+        print(f"  [ERROR]   Refusing to modify empty kernel cmdline file: {cmdline_rel}", file=sys.stderr)
+        sys.exit(1)
     missing_params = [p for p in req_params if p not in tokens]
     if not missing_params:
         print(f"  [UNCHANGED] kernel cmdline already includes {' '.join(req_params)}")
     elif enable_mem_cgroup:
-        new_cmdline = " ".join(tokens + missing_params) + "\n"
+        new_cmdline_bytes = (" ".join(tokens + missing_params) + "\n").encode("utf-8")
         if is_apply:
             backup_path = Path(f"{cmdline_path}.bak")
+            refuse_symlink(backup_path, f"{cmdline_rel}.bak")
             if not backup_path.exists():
                 shutil.copy2(cmdline_path, backup_path)
-            cmdline_path.write_text(new_cmdline, encoding="utf-8")
-            print(f"  [UPDATED]   kernel cmdline updated with {' '.join(missing_params)} (REBOOT REQUIRED)")
+            orig_mode = os.stat(cmdline_path).st_mode & 0o7777
+            fd, tmp_name = tempfile.mkstemp(prefix=".cmdline.", dir=str(cmdline_path.parent))
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(new_cmdline_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.chmod(tmp_name, orig_mode)
+                os.replace(tmp_name, cmdline_path)
+            except Exception:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+                raise
+            print(f"  [UPDATED]   kernel cmdline atomically updated with {' '.join(missing_params)} (REBOOT REQUIRED)")
         else:
-            print(f"  [PLAN]      append {' '.join(missing_params)} to {manifest['kernel_requirements']['cmdline_path']} (REBOOT REQUIRED)")
+            print(f"  [PLAN]      append {' '.join(missing_params)} to {cmdline_rel} (REBOOT REQUIRED)")
     else:
         print(
             f"  [WARN]      kernel cmdline lacks {' '.join(missing_params)} — Docker memory limits are unenforced until enabled "
             "(re-run with --enable-memory-cgroup or update /boot/firmware/cmdline.txt and reboot)"
         )
 else:
-    print(f"  [INFO]      {manifest['kernel_requirements']['cmdline_path']} not present under target root (skipped cmdline update)")
+    print(f"  [INFO]      {cmdline_rel} not present under target root (skipped cmdline update)")
 
 # 5. Non-secret provenance manifest (/opt/secure-home/provenance.json)
 prov_path = map_path("/opt/secure-home/provenance.json")
+refuse_symlink(prov_path, "/opt/secure-home/provenance.json")
 stable_payload = {
     "schema_version": "1.0.0",
     "git_commit": git_commit,
@@ -562,6 +648,8 @@ elif is_apply:
     print("  [WRITTEN]   provenance /opt/secure-home/provenance.json (mode 0644)")
 else:
     print("  [PLAN]      write non-secret provenance /opt/secure-home/provenance.json (mode 0644)")
+
+changed_track_path.write_text("\n".join(changed_ids) + ("\n" if changed_ids else ""), encoding="utf-8")
 PY
 
 # ---------------------------------------------------------------------------
@@ -580,35 +668,65 @@ fi
 
 # Live --apply steps below (only reached when STAGING_MODE=0 and MODE=apply and uid=0)
 
-log_info "Validating and reloading systemd units, sshd, journald, docker, and nftables..."
+file_changed() {
+  grep -qxF "$1" "$CHANGED_TRACK_FILE" 2>/dev/null
+}
+
+log_info "Evaluating selective reloads for systemd units, sshd, journald, docker, and nftables..."
 
 if command -v systemd-tmpfiles >/dev/null 2>&1; then
-  systemd-tmpfiles --create /etc/tmpfiles.d/secure-home.conf
+  if file_changed "tmpfiles-secure-home" || [ ! -d /run/secure-home/secrets ]; then
+    systemd-tmpfiles --create /etc/tmpfiles.d/secure-home.conf
+  fi
 fi
 
 if command -v systemctl >/dev/null 2>&1; then
-  systemctl daemon-reload
-  systemctl enable --now 'run-secure\x2dhome-secrets.mount'
-  systemctl restart systemd-journald
-  if systemctl list-unit-files docker.service --no-legend 2>/dev/null | grep -q .; then
+  if file_changed "systemd-secrets-mount" || ! systemctl is-active --quiet 'run-secure\x2dhome-secrets.mount' 2>/dev/null; then
+    systemctl daemon-reload
+    systemctl enable --now 'run-secure\x2dhome-secrets.mount'
+  fi
+  if file_changed "journald-secure-home" || ! systemctl is-active --quiet systemd-journald 2>/dev/null; then
+    systemctl restart systemd-journald
+  fi
+  if file_changed "docker-daemon" && systemctl list-unit-files docker.service --no-legend 2>/dev/null | grep -q .; then
     systemctl restart docker
   fi
 fi
 
 if command -v sshd >/dev/null 2>&1; then
-  sshd -t
-  systemctl reload ssh 2>/dev/null || systemctl reload sshd
+  if file_changed "sshd-hardening"; then
+    sshd -t
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd
+  fi
 fi
 
 if command -v nft >/dev/null 2>&1; then
-  nft -c -f /etc/nftables.conf
-  if [ "$NO_NFT_ROLLBACK" -eq 0 ] && command -v systemd-run >/dev/null 2>&1; then
-    log_warn "Arming 120-second nftables rollback timer (unit: nft-rollback)."
-    log_warn "Verify a second SSH session works, then cancel with: sudo systemctl stop nft-rollback.timer"
-    systemd-run --unit=nft-rollback --on-active=120s /usr/sbin/nft delete table inet secure_home_host >/dev/null 2>&1 || true
+  need_nft_reload=0
+  if file_changed "nftables-home-pi"; then
+    need_nft_reload=1
+  elif ! nft list table inet secure_home_host >/dev/null 2>&1; then
+    need_nft_reload=1
   fi
-  nft -f /etc/nftables.conf
-  systemctl enable --now nftables.service
+
+  if [ "$need_nft_reload" -eq 1 ]; then
+    nft -c -f /etc/nftables.conf
+    if [ "$NO_NFT_ROLLBACK" -eq 0 ]; then
+      if ! command -v systemd-run >/dev/null 2>&1; then
+        log_err "systemd-run is unavailable; refusing to apply nftables without rollback protection (pass --no-nft-rollback on local console)."
+        exit 1
+      fi
+      systemctl stop nft-rollback.timer 2>/dev/null || true
+      systemctl reset-failed nft-rollback.service nft-rollback.timer 2>/dev/null || true
+      log_warn "Arming 120-second nftables rollback timer (unit: nft-rollback)."
+      log_warn "Verify a second SSH session works, then cancel with: sudo systemctl stop nft-rollback.timer"
+      # Fail closed BEFORE executing `nft -f` if rollback cannot be armed.
+      systemd-run --unit=nft-rollback --on-active=120s /usr/sbin/nft delete table inet secure_home_host
+    fi
+    nft -f /etc/nftables.conf
+    systemctl enable --now nftables.service
+  else
+    log_info "nftables.conf unchanged and table inet secure_home_host already loaded (skipping reload and rollback timer)."
+  fi
 fi
 
 # Mandatory disabled units (zero need; port 111 RPC exposure)

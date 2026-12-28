@@ -99,11 +99,20 @@ manifest_path = Path(sys.argv[1])
 target_root = Path(sys.argv[2])
 json_mode = sys.argv[3] == "1"
 is_staging = str(target_root) != "/"
-check_owner = (not is_staging) and (os.geteuid() == 0)
+# os.stat() exposes uid/gid even for non-root users on live /.
+check_owner = not is_staging
 
-manifest_bytes = manifest_path.read_bytes()
-manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
-manifest = json.loads(manifest_bytes.decode("utf-8"))
+try:
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
+except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    msg = f"Failed to read or parse manifest {manifest_path}: {exc}"
+    if json_mode:
+        print(json.dumps({"overall": "ERROR", "error": msg}, indent=2))
+    else:
+        print(msg, file=sys.stderr)
+    sys.exit(2)
 
 def map_path(abs_target: str) -> Path:
     rel = abs_target.lstrip("/")
@@ -249,7 +258,30 @@ for entry in manifest.get("managed_files", []):
 
     st = os.stat(fpath)
     actual_mode = f"{st.st_mode & 0o7777:04o}"
-    actual_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+    try:
+        actual_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+    except PermissionError:
+        results.append(
+            {
+                "kind": "file",
+                "id": fid,
+                "path": entry["target_path"],
+                "status": "UNREADABLE",
+                "detail": f"permission denied reading file (mode={actual_mode}; re-run with sudo)",
+            }
+        )
+        continue
+    except OSError as exc:
+        results.append(
+            {
+                "kind": "file",
+                "id": fid,
+                "path": entry["target_path"],
+                "status": "UNREADABLE",
+                "detail": f"I/O error reading file: {exc}",
+            }
+        )
+        continue
     issues = []
 
     if actual_mode != entry["mode"]:
@@ -306,7 +338,8 @@ for entry in manifest.get("managed_files", []):
 compliant = sum(1 for r in results if r["status"] == "COMPLIANT")
 drifted = sum(1 for r in results if r["status"] == "DRIFTED")
 missing = sum(1 for r in results if r["status"] == "MISSING")
-overall = "COMPLIANT" if (drifted == 0 and missing == 0) else "DRIFT_DETECTED"
+unreadable = sum(1 for r in results if r["status"] == "UNREADABLE")
+overall = "COMPLIANT" if (drifted == 0 and missing == 0 and unreadable == 0) else "DRIFT_DETECTED"
 
 if json_mode:
     print(
@@ -314,7 +347,12 @@ if json_mode:
             {
                 "overall": overall,
                 "staging_mode": is_staging,
-                "counts": {"compliant": compliant, "drifted": drifted, "missing": missing},
+                "counts": {
+                    "compliant": compliant,
+                    "drifted": drifted,
+                    "missing": missing,
+                    "unreadable": unreadable,
+                },
                 "items": results,
             },
             indent=2,
@@ -325,7 +363,10 @@ else:
     print(f"== Configuration Drift Report ({mode_banner}) ==")
     for r in results:
         print(f"  {r['status']:<10} [{r['kind']}] {r['path']} — {r['detail']}")
-    print(f"\nSummary: COMPLIANT={compliant} | DRIFTED={drifted} | MISSING={missing} => {overall}")
+    print(
+        f"\nSummary: COMPLIANT={compliant} | DRIFTED={drifted} | MISSING={missing} "
+        f"| UNREADABLE={unreadable} => {overall}"
+    )
 
 sys.exit(0 if overall == "COMPLIANT" else 1)
 PY
