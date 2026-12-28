@@ -6,14 +6,14 @@ import {
   HttpStatus,
 } from '@nestjs/common'
 import { CorrelationId, type ProblemDetailsT } from '@secure-home/contracts'
-import { isProblemDetails } from '@secure-home/errors'
+import { isDegradedProblem, isProblemDetails } from '@secure-home/errors'
 import {
   redactSensitiveText,
   type RequestContextStore,
   type StructuredLogger,
 } from '@secure-home/logging'
 
-import { sanitizeCorrelationHeader, stripQueryString } from './request-context.hook.js'
+import { sanitizeCorrelationHeader, sanitizeRequestPath } from './request-context.hook.js'
 
 export interface ProblemDetails {
   readonly type: string
@@ -27,6 +27,7 @@ export interface ProblemDetails {
 
 interface HttpRequestLike {
   readonly url?: string
+  readonly routeOptions?: { readonly url?: string }
   readonly method?: string
   readonly headers?: Readonly<Record<string, string | readonly string[] | undefined>>
 }
@@ -79,7 +80,21 @@ function resolvePublicDetail(exception: unknown, status: number, isHttp: boolean
     rawDetail = httpException.message
   }
 
-  return redactSensitiveText(rawDetail)
+  const redacted = redactSensitiveText(rawDetail)
+  const cannotMatch = /^(Cannot [A-Z]+ )(\/.+)$/.exec(redacted)
+  if (cannotMatch !== null && cannotMatch[1] !== undefined && cannotMatch[2] !== undefined) {
+    return `${cannotMatch[1]}${sanitizeRequestPath(cannotMatch[2])}`
+  }
+  const routeNotFoundMatch = /^(Route [A-Z]+:)(\/.+?)( not found)$/.exec(redacted)
+  if (
+    routeNotFoundMatch !== null &&
+    routeNotFoundMatch[1] !== undefined &&
+    routeNotFoundMatch[2] !== undefined &&
+    routeNotFoundMatch[3] !== undefined
+  ) {
+    return `${routeNotFoundMatch[1]}${sanitizeRequestPath(routeNotFoundMatch[2])}${routeNotFoundMatch[3]}`
+  }
+  return redacted
 }
 
 function resolveCorrelationId(
@@ -124,14 +139,21 @@ export class ProblemDetailsFilter implements ExceptionFilter {
 
     const detail = resolvePublicDetail(exception, status, isHttp)
     const correlationId = resolveCorrelationId(this.contextStore, request)
-    const instance = stripQueryString(request.url ?? '/')
+    const instance = sanitizeRequestPath(request.url ?? '/', request.routeOptions?.url)
 
     // Preserve canonical @secure-home/contracts RFC 9457 ProblemDetails payloads
-    // thrown by 4xx domain/authentication exceptions without rewriting their
-    // stable URN type, code, or deciding_control fields.
-    if (isHttp && status >= 400 && status < 500) {
+    // thrown by 4xx domain/authentication/authorization exceptions OR explicit
+    // 503 degraded-mode refusals (`isDegradedProblem`), without rewriting their
+    // stable URN type, code, deciding_control, or unavailable_dependency fields.
+    // All 500/internal and non-degraded 5xx exceptions ALWAYS use SAFE_SERVER_DETAILS
+    // below so internal details can never bypass 5xx safety (B4).
+    if (isHttp && ((status >= 400 && status < 500) || status === HttpStatus.SERVICE_UNAVAILABLE)) {
       const rawResponse = exception.getResponse()
-      if (isProblemDetails(rawResponse) && rawResponse.status === status) {
+      const allowCanonical =
+        isProblemDetails(rawResponse) &&
+        rawResponse.status === status &&
+        (status < 500 || isDegradedProblem(rawResponse))
+      if (allowCanonical) {
         const canonical = rawResponse
         const storeRequestId = this.contextStore.get()?.requestId
         const resolvedRequestId =
@@ -148,14 +170,32 @@ export class ProblemDetailsFilter implements ExceptionFilter {
         const sanitizedCanonical: ProblemDetailsT = {
           ...canonical,
           detail: redactSensitiveText(canonical.detail),
-          instance: stripQueryString(canonical.instance ?? instance),
+          instance: sanitizeRequestPath(canonical.instance ?? instance, request.routeOptions?.url),
+          ...(canonical.unavailable_dependency !== undefined
+            ? { unavailable_dependency: redactSensitiveText(canonical.unavailable_dependency) }
+            : {}),
           ...(resolvedRequestId !== undefined ? { request_id: resolvedRequestId } : {}),
           ...(resolvedCorrelationId !== undefined ? { correlation_id: resolvedCorrelationId } : {}),
+        }
+
+        if (status >= 500) {
+          this.logger.error('http.request.server_error', {
+            method: request.method ?? 'UNKNOWN',
+            url: sanitizedCanonical.instance ?? instance,
+            statusCode: status,
+            problemCode: sanitizedCanonical.code,
+          })
         }
 
         const canonicalReply = reply
           .code(sanitizedCanonical.status)
           .header('content-type', 'application/problem+json; charset=utf-8')
+        if (resolvedRequestId !== undefined) {
+          canonicalReply.header('x-request-id', resolvedRequestId)
+        }
+        if (resolvedCorrelationId !== undefined) {
+          canonicalReply.header('x-correlation-id', resolvedCorrelationId)
+        }
         if (sanitizedCanonical.status === 401) {
           canonicalReply.header('www-authenticate', 'Bearer realm="secure-home"')
         }

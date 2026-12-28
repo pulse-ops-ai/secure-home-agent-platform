@@ -45,7 +45,7 @@ import {
   type StructuredLogger,
 } from '@secure-home/logging'
 
-import { stripQueryString } from '../http/request-context.hook.js'
+import { sanitizeRequestPath } from '../http/request-context.hook.js'
 import { CONTROL_PLANE_TOKENS } from '../tokens.js'
 import {
   type ActorAttribution,
@@ -198,7 +198,7 @@ export function authenticationFailureToProblemDetails(
   const correlationId =
     validCorrelationIdOrUndefined(options.correlationId) ?? outcome.correlation?.correlation_id
   const rawInstance = options.instance ?? outcome.problem?.instance
-  const instance = rawInstance !== undefined ? stripQueryString(rawInstance) : undefined
+  const instance = rawInstance !== undefined ? sanitizeRequestPath(rawInstance) : undefined
 
   return createProblemDetails({
     code,
@@ -283,7 +283,7 @@ export class VerifiedIdentityBoundary implements IdentityBoundaryPort {
   public authenticate(input: IdentityVerificationInput): Promise<VerifiedIdentityOutcome> {
     const correlation = resolveCallerCorrelationContext(input)
     const sanitizedInstance =
-      input.instance !== undefined ? stripQueryString(input.instance) : undefined
+      input.instance !== undefined ? sanitizeRequestPath(input.instance) : undefined
 
     const buildFailure = (
       problemCode: AuthenticationProblemCode,
@@ -438,6 +438,7 @@ interface HttpRequestWithIdentity {
   readonly headers?: HeaderMap
   readonly raw?: { readonly rawHeaders?: readonly string[] }
   readonly url?: string
+  readonly routeOptions?: { readonly url?: string }
   readonly ip?: string
 }
 
@@ -475,7 +476,7 @@ export class CallerAuthGuard implements CanActivate {
   public async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest<HttpRequestWithIdentity>()
     const activeContext = this.contextStore.get()
-    const instance = stripQueryString(request.url ?? '/')
+    const instance = sanitizeRequestPath(request.url ?? '/', request.routeOptions?.url)
 
     const rawHeaders = request.raw?.rawHeaders
     const effectiveHeaders: HeaderMap =

@@ -232,6 +232,18 @@ describe('GetGarageDoorState operation contract and runtime validation (EX-HH-00
   it('keeps MCP exposure explicitly disabled and narrows GetGarageDoorState away from collection projection', () => {
     expect(GetGarageDoorState.mcp.eligible).toBe(false)
     expect(GetGarageDoorState.projection).toBeUndefined()
+    expect(GetGarageDoorState.errorResponses).toEqual([
+      'validation.invalid_input',
+      'authentication.required',
+      'authentication.invalid',
+      'authentication.expired',
+      'authorization.denied',
+      'authorization.delegation_denied',
+      'authorization.binding_failure',
+      'degraded.dependency_unavailable',
+      'resource.not_found',
+      'state.ambiguous',
+    ])
     expect(HOUSEHOLD_OPERATION_CATALOG.mcpAllowlist).toEqual([])
     expect(HOUSEHOLD_OPERATION_CATALOG.getCatalogOverview().mcpEligibleCount).toBe(0)
     expect(GarageDoorProjectionConfig.resource).toBe('garage-door')
@@ -606,6 +618,25 @@ describe('deterministic single-source OpenAPI 3.1.0 projection (EX-HH-006, PROP-
     expect(getOp?.['x-capability']).toBe('household.garage.read')
     expect(getOp?.['x-sensitivity']).toBe('household-sensitive')
     expect(getOp?.['x-mcp']).toEqual(GetGarageDoorState.mcp)
+    expect(getOp?.responses['200']).toEqual({
+      description: GetGarageDoorState.summary,
+      content: {
+        'application/json': {
+          schema: { $ref: '#/components/schemas/GarageDoorStateResourceResponse' },
+        },
+      },
+    })
+    expect(getOp?.responses.default).toEqual({
+      description: 'RFC 9457 ProblemDetails error response.',
+      content: {
+        'application/problem+json': {
+          schema: { $ref: '#/components/schemas/ProblemDetails' },
+        },
+      },
+    })
+    expect(
+      'application/json' in (getOp?.responses.default.content as Record<string, unknown>),
+    ).toBe(false)
 
     // Single-source proof: core schemas live in components.schemas and no unimplemented
     // collection query schemas leak onto the single-door OpenAPI document.

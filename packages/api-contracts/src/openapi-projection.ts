@@ -29,6 +29,32 @@ export interface OpenApiParameterObject {
   readonly schema: Record<string, unknown>
 }
 
+export interface OpenApiMediaTypeObject {
+  readonly schema: Record<string, unknown>
+}
+
+export interface OpenApiJsonResponseObject {
+  readonly description: string
+  readonly content: {
+    readonly 'application/json': OpenApiMediaTypeObject
+  }
+}
+
+export interface OpenApiProblemResponseObject {
+  readonly description: string
+  readonly content: {
+    readonly 'application/problem+json': OpenApiMediaTypeObject
+  }
+}
+
+export type OpenApiResponseObject = OpenApiJsonResponseObject | OpenApiProblemResponseObject
+
+export interface OpenApiResponsesObject {
+  readonly default: OpenApiProblemResponseObject
+  readonly [statusCode: `${number}`]: OpenApiJsonResponseObject
+  readonly [statusCode: string]: OpenApiResponseObject
+}
+
 export interface OpenApiOperationObject {
   readonly operationId: string
   readonly summary: string
@@ -37,24 +63,10 @@ export interface OpenApiOperationObject {
   readonly requestBody?: {
     readonly required: true
     readonly content: {
-      readonly 'application/json': {
-        readonly schema: Record<string, unknown>
-      }
+      readonly 'application/json': OpenApiMediaTypeObject
     }
   }
-  readonly responses: Readonly<
-    Record<
-      string,
-      {
-        readonly description: string
-        readonly content: {
-          readonly 'application/json': {
-            readonly schema: Record<string, unknown>
-          }
-        }
-      }
-    >
-  >
+  readonly responses: OpenApiResponsesObject
   readonly 'x-capability': string
   readonly 'x-sensitivity': string
   readonly 'x-side-effect': string
@@ -348,18 +360,8 @@ export const projectOpenApiDocument = (
           }
         : undefined
 
-    const responses: Record<
-      string,
-      {
-        readonly description: string
-        readonly content: {
-          readonly 'application/json': {
-            readonly schema: Record<string, unknown>
-          }
-        }
-      }
-    > = {}
-    defineSafeProperty(
+    const responses: Record<string, OpenApiResponseObject> = {}
+    defineSafeProperty<OpenApiResponseObject>(
       responses,
       String(op.responseStatus),
       {
@@ -372,13 +374,13 @@ export const projectOpenApiDocument = (
       },
       'response status',
     )
-    defineSafeProperty(
+    defineSafeProperty<OpenApiResponseObject>(
       responses,
       'default',
       {
         description: 'RFC 9457 ProblemDetails error response.',
         content: {
-          'application/json': {
+          'application/problem+json': {
             schema: problemRef,
           },
         },
@@ -392,7 +394,7 @@ export const projectOpenApiDocument = (
       description: op.description,
       ...(parameters.length > 0 ? { parameters } : {}),
       ...(requestBody !== undefined ? { requestBody } : {}),
-      responses,
+      responses: responses as OpenApiResponsesObject,
       'x-capability': op.capability,
       'x-sensitivity': op.sensitivity,
       'x-side-effect': op.sideEffect,
@@ -498,6 +500,13 @@ export const validateProjectedOpenApiDocument = (
 
       if ((method === 'get' || method === 'head') && op.requestBody !== undefined) {
         violations.push(`${method.toUpperCase()} ${path} illegally carries a requestBody`)
+      }
+
+      const defaultContent = op.responses.default?.content as Record<string, unknown> | undefined
+      if (defaultContent?.['application/problem+json'] === undefined) {
+        violations.push(
+          `${op.operationId}: default error response must use "application/problem+json"`,
+        )
       }
 
       const seenParams = new Set<string>()

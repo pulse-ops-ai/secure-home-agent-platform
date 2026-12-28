@@ -1,13 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import {
+  REDACTED_VALUE,
+  redactSensitiveText,
   type RequestContext,
   type RequestContextStore,
   type StructuredLogger,
 } from '@secure-home/logging'
 
+import { containsForbiddenAuditSecret } from '../audit/audit-redaction.js'
+
 interface FastifyRequestLike {
   readonly method: string
   readonly url: string
+  readonly routeOptions?: { readonly url?: string }
   readonly headers: Readonly<Record<string, string | readonly string[] | undefined>>
 }
 
@@ -49,10 +54,43 @@ export function sanitizeCorrelationHeader(
       : Array.isArray(raw) && typeof raw[0] === 'string'
         ? raw[0].trim()
         : undefined
-  if (candidate === undefined || !SAFE_CORRELATION_HEADER_PATTERN.test(candidate)) {
+  if (
+    candidate === undefined ||
+    !SAFE_CORRELATION_HEADER_PATTERN.test(candidate) ||
+    containsForbiddenAuditSecret(candidate)
+  ) {
     return undefined
   }
   return candidate
+}
+
+const RAW_SUBSTRATE_SEGMENT_RE = /^[a-z][a-z0-9_]*\.[a-z0-9_]+$/i
+const FASTIFY_ROUTE_PARAM_RE = /:([A-Za-z][A-Za-z0-9_]*)/g
+const GARAGE_DOOR_SUBPATH_RE = /^\/v1\/garage\/doors\/([^/]+)(\/.*)?$/
+
+function safeDecodePathSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return segment
+  }
+}
+
+function isSensitiveOrSubstratePathSegment(rawSegment: string): boolean {
+  if (rawSegment.length === 0) {
+    return false
+  }
+  const decoded = safeDecodePathSegment(rawSegment)
+  if (RAW_SUBSTRATE_SEGMENT_RE.test(rawSegment) || RAW_SUBSTRATE_SEGMENT_RE.test(decoded)) {
+    return true
+  }
+  if (containsForbiddenAuditSecret(rawSegment) || containsForbiddenAuditSecret(decoded)) {
+    return true
+  }
+  if (redactSensitiveText(rawSegment) !== rawSegment || redactSensitiveText(decoded) !== decoded) {
+    return true
+  }
+  return false
 }
 
 /**
@@ -63,6 +101,53 @@ export function stripQueryString(url: string): string {
   const queryIndex = url.indexOf('?')
   const pathname = queryIndex === -1 ? url : url.slice(0, queryIndex)
   return pathname.length > 0 ? pathname : '/'
+}
+
+/**
+ * Produces a safe, non-leaking path suitable for RFC 9457 `ProblemDetails.instance`
+ * and structured HTTP request logs:
+ * - Prefers the matched Fastify route template converted to canonical OpenAPI
+ *   `{param}` placeholders so raw path parameters (including raw Home Assistant
+ *   entity IDs or caller-supplied secrets) are never reflected.
+ * - Falls back to stripping query strings, templating known parameterized paths,
+ *   and redacting raw device-substrate or secret-shaped path segments.
+ */
+export function sanitizeRequestPath(url: string, routeTemplate?: string): string {
+  if (
+    typeof routeTemplate === 'string' &&
+    routeTemplate.startsWith('/') &&
+    !routeTemplate.includes('*')
+  ) {
+    return routeTemplate.replace(FASTIFY_ROUTE_PARAM_RE, '{$1}')
+  }
+
+  const pathname = stripQueryString(url)
+  const garageMatch = GARAGE_DOOR_SUBPATH_RE.exec(pathname)
+  if (garageMatch !== null) {
+    const rawSuffix = garageMatch[2] ?? ''
+    if (rawSuffix.length === 0 || rawSuffix === '/state') {
+      return `/v1/garage/doors/{doorId}${rawSuffix}`
+    }
+    const suffixSegments = rawSuffix.split('/')
+    for (let i = 0; i < suffixSegments.length; i += 1) {
+      const seg = suffixSegments[i]
+      if (seg !== undefined && isSensitiveOrSubstratePathSegment(seg)) {
+        suffixSegments[i] = REDACTED_VALUE
+      }
+    }
+    return `/v1/garage/doors/{doorId}${suffixSegments.join('/')}`
+  }
+
+  const segments = pathname.split('/')
+  let changed = false
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]
+    if (seg !== undefined && isSensitiveOrSubstratePathSegment(seg)) {
+      segments[i] = REDACTED_VALUE
+      changed = true
+    }
+  }
+  return changed ? segments.join('/') : pathname
 }
 
 /**
@@ -110,7 +195,7 @@ export function registerRequestContextHooks(
     const emitLog = (): void => {
       logger.info('http.request.completed', {
         method: request.method,
-        url: stripQueryString(request.url),
+        url: sanitizeRequestPath(request.url, request.routeOptions?.url),
         statusCode: reply.statusCode,
         ...(durationMs !== undefined ? { durationMs: Math.round(durationMs * 100) / 100 } : {}),
       })

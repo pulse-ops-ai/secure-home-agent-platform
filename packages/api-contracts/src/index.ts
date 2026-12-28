@@ -11,8 +11,13 @@ export {
 } from './openapi-projection.js'
 export type {
   OpenApiDocumentInfo,
+  OpenApiJsonResponseObject,
+  OpenApiMediaTypeObject,
   OpenApiOperationObject,
   OpenApiParameterObject,
+  OpenApiProblemResponseObject,
+  OpenApiResponseObject,
+  OpenApiResponsesObject,
   ProjectedOpenApiDocument,
 } from './openapi-projection.js'
 export {
