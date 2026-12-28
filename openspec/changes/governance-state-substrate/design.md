@@ -1786,11 +1786,11 @@ no authority independently of the rows:
 | Disposition | Count |
 | --- | --- |
 | stable-pointer | 72 |
-| retained-semantic-prose | 10 |
+| retained-semantic-prose | 69 |
 | generated-region | 2 |
 | historical-record | 66 |
-| not-a-governance-consumer | 32 |
-| total | 182 |
+| not-a-governance-consumer | 22 |
+| total | 231 |
 <!-- consumer-scope-counts:end -->
 
 The exact sorted unique union of tasks 8.2, 8.2a, 8.3, 8.4 and 8.5 is currently
