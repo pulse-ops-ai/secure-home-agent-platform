@@ -6,8 +6,9 @@ Python toolchain boundary enforcement in `secure-home-agent-platform`.
 
 > Subordinate to [`../../../AGENTS.md`](../../../AGENTS.md),
 > [`../../../CONTRIBUTING.md`](../../../CONTRIBUTING.md), and accepted ADRs
-> (`ADR-0012`, `ADR-0022`). Grants no workflow dispatch, repository settings,
-> runner provisioning, or merge authority.
+> (resolve live status in [`../../decisions/INDEX.md`](../../decisions/INDEX.md)).
+> Grants no workflow dispatch, repository settings, runner provisioning, or
+> merge authority.
 
 ## Ownership and scope
 
@@ -37,7 +38,7 @@ Python toolchain boundary enforcement in `secure-home-agent-platform`.
 - [`../../../.github/workflows/checks.yml`](../../../.github/workflows/checks.yml)
 - [`../../../scripts/README.md`](../../../scripts/README.md)
 - [`../../../packages/lint-config/README.md`](../../../packages/lint-config/README.md) and [`../../../packages/tsconfig/README.md`](../../../packages/tsconfig/README.md)
-- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) — accepted ADRs `0012` (§§15, 19, 20), `0022`
+- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) and [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md) — resolve live ADR status and open decision gates directly here (including ADRs `0012` §§15, 19, 20 and `0022`)
 
 ## Associated portable skills
 

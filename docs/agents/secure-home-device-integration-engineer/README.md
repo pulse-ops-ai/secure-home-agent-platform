@@ -17,11 +17,13 @@ household topology/state ingestion, and future extraction-ready
   confinement tests (`services/control-plane/src/architecture.test.ts`), and
   future extraction-ready `action-gateway` mediation contracts.
 - **Out of scope:** Contacting a live Home Assistant instance; actuating any
-  device; wiring live credentials or deploying Home Assistant before
-  [`U10`](../../architecture/unresolved-decisions.md#u10) /
-  [`ADR-0025`](../../decisions/ADR-0025-select-home-assistant-credential-strategy.md)
-  is accepted and authorized; placing Home Assistant clients in `agents/`,
-  `services/runner-control/`, `services/workers/*`, `apps/web/`, or `packages/`.
+  device; wiring live credentials or deploying Home Assistant while its
+  governing ADR / unresolved decision (check `U10` / `ADR-0025` in
+  [`../../decisions/INDEX.md`](../../decisions/INDEX.md) and
+  [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md))
+  is not accepted and explicitly authorized; placing Home Assistant clients in
+  `agents/`, `services/runner-control/`, `services/workers/*`, `apps/web/`, or
+  `packages/`.
 
 ## Authoritative entrypoints
 
@@ -29,7 +31,7 @@ household topology/state ingestion, and future extraction-ready
 - [`../../architecture/system-context.md`](../../architecture/system-context.md)
 - [`../../architecture/trust-boundaries.md`](../../architecture/trust-boundaries.md)
 - [`../../architecture/degraded-mode.md`](../../architecture/degraded-mode.md)
-- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) — accepted ADRs `0002`, `0004`, `0005`, `0008`, `0009`, `0012`; Proposed [`ADR-0025`](../../decisions/ADR-0025-select-home-assistant-credential-strategy.md)
+- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) and [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md) — resolve live ADR status and open decision gates directly here (including ADRs `0002`, `0004`, `0005`, `0008`, `0009`, `0012`, `0025`)
 
 ## Associated portable skills
 

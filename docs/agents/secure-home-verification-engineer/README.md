@@ -29,8 +29,8 @@ and proof-quality auditing in `secure-home-agent-platform`.
 
 - [`../../../CONTRIBUTING.md`](../../../CONTRIBUTING.md#proof-quality) — Review policy and Proof quality
 - [`../../../.github/agents/review.agent.md`](../../../.github/agents/review.agent.md) — 19-point contract review checklist
-- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) and [`../../architecture/INDEX.md`](../../architecture/INDEX.md)
-- [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md) — `U1–U11`
+- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) and [`../../architecture/INDEX.md`](../../architecture/INDEX.md) — authoritative ADR status and system map
+- [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md) — authoritative open/resolved decision registry
 - [`../../../openspec/AGENTS.md`](../../../openspec/AGENTS.md) — v1/v2 planning and review gate rules
 - [`../../../tests/README.md`](../../../tests/README.md)
 

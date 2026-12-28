@@ -25,9 +25,9 @@ integration across `secure-home-agent-platform`.
 ## Authoritative entrypoints
 
 - [`../../../AGENTS.md`](../../../AGENTS.md) — universal repository contract
-- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) — ADR applicability and acceptance state
+- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) — authoritative ADR status and applicability mapping
 - [`../../architecture/INDEX.md`](../../architecture/INDEX.md) — system map and landed vs. unimplemented status
-- [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md) — open blockers (`U1–U11`)
+- [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md) — authoritative open/resolved decision registry
 - [`../../../openspec/AGENTS.md`](../../../openspec/AGENTS.md) — OpenSpec planning-only and staged v2 rules
 - [`../../../CONTRIBUTING.md`](../../../CONTRIBUTING.md) — merge gate, review policy, and proof quality
 

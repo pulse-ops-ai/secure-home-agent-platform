@@ -15,16 +15,17 @@ and `knowledge/household/energy-semantics/` governance in
 - **In scope:** Secure Home consumer contracts for Gridwise tariff/cost
   signals (`packages/contracts/` when authorized), consumer adapters,
   `knowledge/household/energy-semantics/` boundary specifications,
-  `gridwise-default` knowledge-set family alignment in `knowledge/catalog.json`
-  / `knowledge/INDEX.md`, and future household energy-planner proposal
-  integration (`agents/implementations/`, `profiles/`).
+  `gridwise-default` knowledge-set family alignment in `knowledge/catalog.json`,
+  `knowledge/set-releases.json`, and `knowledge/INDEX.md`, and future household
+  energy-planner proposal integration (`agents/implementations/`, `profiles/`).
 - **Out of scope:** Modifying the upstream Gridwise repository; reimplementing
   Gridwise tariff modelling or consumption analytics inside Secure Home;
   storing live prices, endpoints, credentials, or raw meter telemetry in
-  `knowledge/`; authoring rollout-blocked `household/**` OKF content while
-  `blockedByRollout` holds; bypassing OpenFGA authorization or deterministic
-  safety policy on load-shifting proposals; making household operation depend
-  on Gridwise or WAN reachability.
+  `knowledge/`; authoring `household/**` OKF content while `blockedByRollout`
+  holds in `knowledge/catalog.json` or bypassing `knowledge/set-releases.json`
+  immutable release rules (ADR-0019); bypassing OpenFGA authorization or
+  deterministic safety policy on load-shifting proposals; making household
+  operation depend on Gridwise or WAN reachability.
 
 ## Authoritative entrypoints
 
@@ -32,7 +33,7 @@ and `knowledge/household/energy-semantics/` governance in
 - [`../../architecture/system-context.md`](../../architecture/system-context.md#the-gridwise-relationship) — The Gridwise relationship
 - [`../../../knowledge/INDEX.md`](../../../knowledge/INDEX.md) and [`../../../knowledge/household/energy-semantics/README.md`](../../../knowledge/household/energy-semantics/README.md)
 - [`../../../agents/implementations/README.md`](../../../agents/implementations/README.md) — planned energy planner (`R1/R2`)
-- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) — accepted ADRs `0002`, `0004`, `0005`, `0008`, `0009`, `0010`, `0012`, `0015`, `0016`, `0019`
+- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) and [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md) — resolve live ADR status and open decision gates directly here (including ADRs `0002`, `0004`, `0005`, `0008`, `0009`, `0010`, `0012`, `0015`, `0016`, `0019`)
 
 ## Associated portable skills
 

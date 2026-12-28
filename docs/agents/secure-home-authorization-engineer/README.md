@@ -7,9 +7,10 @@ deterministic safety-policy boundaries, and degraded-mode posture in
 
 > Subordinate to [`../../../AGENTS.md`](../../../AGENTS.md),
 > [`../../../services/AGENTS.md`](../../../services/AGENTS.md), and accepted
-> ADRs. Offline model structure and deterministic test doubles are eligible
-> under an authorizing task contract; live OpenFGA deployment (`U8`), decision
-> caching (`U9`), and offline local authority (`U1`) remain blocked.
+> ADRs. Resolve current ADR acceptance and unresolved-decision status directly
+> from [`../../decisions/INDEX.md`](../../decisions/INDEX.md) and
+> [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md)
+> before attempting gated work.
 
 ## Ownership and scope
 
@@ -19,19 +20,19 @@ deterministic safety-policy boundaries, and degraded-mode posture in
   deterministic safety-policy boundary checks, ADR-0008 §3 bound-approval
   contracts, ADR-0009 `(operation × requester)` degraded-mode matrices, and
   `tests/policy-scenarios/`.
-- **Out of scope:** Deploying or mutating OpenFGA or Keycloak runtimes;
-  implementing offline local authority (`U1`), authorization caching (`U9`),
-  runner credential issuance (`U2`), or L6 envelope issuer selection (`U3`)
-  before closing ADRs are accepted; touching `platform-edge`'s shared OpenFGA
-  store.
+- **Out of scope:** Deploying or mutating OpenFGA or Keycloak runtimes without
+  accepted governing ADRs and an explicit task contract; implementing
+  unresolved-decision-gated capabilities (`U1`, `U2`, `U3`, `U8`, `U9`) while
+  open in [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md);
+  touching `platform-edge`'s shared OpenFGA store.
 
 ## Authoritative entrypoints
 
 - [`../../architecture/trust-boundaries.md`](../../architecture/trust-boundaries.md)
 - [`../../architecture/identity-and-authorization-flow.md`](../../architecture/identity-and-authorization-flow.md)
 - [`../../architecture/degraded-mode.md`](../../architecture/degraded-mode.md)
-- [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md) — `U1`, `U2`, `U3`, `U8`, `U9`
-- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) — accepted ADRs `0004`, `0005`, `0008`, `0009`; Proposed [`ADR-0026`](../../decisions/ADR-0026-choose-household-openfga-topology.md)
+- [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md) — check live status for `U1`, `U2`, `U3`, `U8`, `U9`
+- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) — check live ADR status and applicability (including ADRs `0004`, `0005`, `0008`, `0009`, `0026`, `0027`)
 
 ## Associated portable skills
 

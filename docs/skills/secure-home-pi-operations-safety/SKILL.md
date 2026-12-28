@@ -1,6 +1,6 @@
 ---
 name: secure-home-pi-operations-safety
-description: Enforce read-only readiness, digest pinning, Pi 5 resource budgets, and no-live-mutation guardrails for deployment assets and operational runbooks
+description: Enforce read-only readiness, digest pinning, Pi 5 resource budgets, vault/host defaults, and no-live-mutation guardrails for deployment assets and operational runbooks
 ---
 
 # Secure Home Raspberry Pi Operations Safety Guardrails
@@ -14,24 +14,33 @@ remain authoritative.
 
 ## 1. Authoring is never deploying
 
-- Under an explicit task contract and accepted ADR, you may author or review
-  repository files under `deploy/` and `docs/operations/`.
+- Under an explicit task contract and accepted governing ADR, you may author or
+  review repository files under `deploy/` (including `deploy/pi/` and
+  `deploy/images/`) and `docs/operations/`.
 - Never run `docker compose up`, `docker build` against a live host, `tailscale up`,
   `systemctl` mutations, firewall changes, or credential installs unless an
   explicit human operational contract authorizes that exact target and effect.
-- Treat any read-only host inspection as strictly observational; never mutate
-  files, packages, containers, or secrets on `home-agent-pi` while gathering
-  baseline facts.
+- Treat any read-only host inspection (such as `deploy/pi/verify-host-readiness.sh`)
+  as strictly observational; never mutate files, packages, containers, or
+  secrets on `home-agent-pi` while gathering baseline facts.
 
-## 2. Respect the Raspberry Pi 5 target baseline and local-first rule
+## 2. Respect the Raspberry Pi 5 baseline, host defaults, and local-first rule
 
 - Target host: Raspberry Pi 5 (8 GB RAM, 4-core ARM64 `aarch64`, 256 GB NVMe,
   Debian 13 trixie, Docker Compose). No Kubernetes.
-- Household operation must survive WAN, shared-edge (`platform-edge`), VPS,
-  Exxact workstation, and cloud-provider outages (ADR-0002, ADR-0009).
-- Pi runtime containers must never hold `BWS_ACCESS_TOKEN`, call external secret
-  managers at boot, or depend on remote databases completing writes on the
-  household control path.
+- **Operator credential vault:** **1Password** is the preferred operator
+  credential vault (alongside existing Bitwarden `bws` compatibility). Pi
+  runtime containers must boot 100% offline and never hold external vault
+  tokens (such as `OP_SERVICE_ACCOUNT_TOKEN` or `BWS_ACCESS_TOKEN`), invoke
+  external secret-manager SDKs/CLIs at runtime, or depend on WAN/VPS/shared-edge/
+  Exxact/cloud reachability on the household control path (ADR-0002, ADR-0009).
+- **Preserve existing host administration defaults:** Preserve existing SSH,
+  `sudo`, and `tmux` configuration on `home-agent-pi` by default. SSH hardening
+  is optional and explicitly deferred unless specifically authorized by the
+  operator.
+- **External network controls:** Treat existing UniFi network segmentation and
+  firewall controls as documented external dependencies rather than Pi-managed
+  configuration, and never treat network controls as identity or authorization.
 
 ## 3. Enforce container, network, and secret hygiene
 
@@ -44,25 +53,27 @@ remain authoritative.
 - **Resource limits:** Declare explicit memory and CPU limits on every Compose
   service so no workload can starve the household control path on 8 GB RAM.
 - **Network is never authority:** Never document or configure a Docker network,
-  loopback port, or Tailscale ACL as identity or authorization. Default all
-  services to internal-only with zero unnecessary host port publishing.
+  loopback port, UniFi rule, or Tailscale ACL as identity or authorization.
+  Default services to internal-only with zero unnecessary host port publishing.
 - **Zero real identifiers or secrets:** Never place real tokens, `.env` values,
   tailnet IPs/hostnames, Home Assistant device IDs, or household member names in
   runbooks, examples, or Compose files. Use obviously fake placeholders only.
 
-## 4. Check open decisions before proposing live runtime wiring
+## 4. Resolve live governance and decision gates before proposing runtime wiring
 
-Confirm the work does not silently resolve any open item in
-`docs/architecture/unresolved-decisions.md` (`U1-U11`, where only `U6` and `U7`
-are closed):
+Before proposing or authoring live runtime wiring, check the current status
+directly in `docs/decisions/INDEX.md`, `docs/architecture/unresolved-decisions.md`,
+`AGENTS.md`, and canonical governance state once activated (never rely on
+cached status assumptions):
 
-- `U2` (runner workload identity)
-- `U4` (`runner-control` host placement; ADR-0020 is `Proposed`)
-- `U8` (household OpenFGA topology; ADR-0026 is `Proposed`)
-- `U10` (Home Assistant credential strategy; ADR-0025 is `Proposed`)
-
-If a task asks to wire live runtime components blocked on a `Proposed` ADR or
-open decision, stop, name the blocking item, and report clearly.
+- Verify every governing ADR is actually `Accepted` (never act on a `Proposed`
+  ADR as operative).
+- Verify no dependency remains open in `docs/architecture/unresolved-decisions.md`
+  (such as workload identity, `runner-control` placement, OpenFGA topology, or
+  Home Assistant credential strategy).
+- If a task asks to wire live runtime components blocked on a non-accepted ADR
+  or open unresolved decision, stop, name the authoritative blocking entry, and
+  report clearly.
 
 ## 5. Runbook completeness and validation
 

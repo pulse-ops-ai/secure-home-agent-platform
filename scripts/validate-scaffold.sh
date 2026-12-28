@@ -185,7 +185,7 @@ for root in $SCAN_ROOTS; do
     # Canonical portable skill bundles under docs/skills/<id>/ are strictly
     # validated by `agent-control` (ACP-AGI-2), which forbids extra README.md
     # files inside a skill bundle; SKILL.md is the bundle's self-description.
-    case "$dir" in docs/skills/*) [ -f "$dir/SKILL.md" ] && continue ;; esac
+    case "$dir" in docs/skills/*/*) ;; docs/skills/*) [ -f "$dir/SKILL.md" ] && continue ;; esac
     # A pure grouping directory holds no files of its own.
     if [ -z "$(find "$dir" -maxdepth 1 -type f -print -quit)" ] \
        && [ -n "$(find "$dir" -mindepth 1 -maxdepth 1 -type d -print -quit)" ]; then

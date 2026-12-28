@@ -13,25 +13,31 @@ budgeting, and read-only host readiness verification in
 ## Ownership and scope
 
 - **In scope:** Human operational runbooks under `docs/operations/` (including
-  `pi-bootstrap.md` and future indexed runbooks), deployment definitions under
-  `deploy/` (`deploy/images/` digest-locked inert image lineage, future
-  `deploy/compose/`), Raspberry Pi 5 (8 GB RAM, 4-core ARM64, 256 GB NVMe,
-  Debian 13 trixie, Docker Compose) readiness and resource budgets, and
-  strictly read-only host baseline checklists.
+  `pi-bootstrap.md`, `pi-deployment-baseline.md`, and future indexed runbooks),
+  deployment definitions under `deploy/` (`deploy/pi/` host templates and
+  read-only verification script, `deploy/images/` digest-locked inert image
+  lineage, future `deploy/compose/`), Raspberry Pi 5 (8 GB RAM, 4-core ARM64,
+  256 GB NVMe, Debian 13 trixie, Docker Compose) readiness and resource
+  budgets, operator-side vault hygiene (**1Password** preferred alongside
+  existing `bws` compatibility; zero vault tokens on Pi runtime containers),
+  preserving existing SSH / `sudo` / `tmux` configuration by default (SSH
+  hardening optional and explicitly deferred), and documenting existing UniFi
+  network controls as external dependencies.
 - **Out of scope:** Executing `docker compose up`, live container starts,
-  Tailscale/Keycloak/OpenFGA/Traefik live configuration, installing Home
-  Assistant, provisioning real secrets, using Kubernetes, mirroring
-  `platform-edge`, or resolving open decisions (`U2`, `U4`, `U8`, `U10`) by
-  authoring live deployment wiring before ADR acceptance.
+  Tailscale/Keycloak/OpenFGA/Traefik live configuration, unapproved SSH/`sudo`/
+  `tmux` mutations, installing Home Assistant, provisioning real secrets, using
+  Kubernetes, mirroring `platform-edge`, or resolving open decisions in
+  [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md)
+  before governing ADRs are accepted.
 
 ## Authoritative entrypoints
 
-- [`../../../deploy/AGENTS.md`](../../../deploy/AGENTS.md) and [`../../../deploy/README.md`](../../../deploy/README.md)
-- [`../../operations/INDEX.md`](../../operations/INDEX.md) and [`../../operations/pi-bootstrap.md`](../../operations/pi-bootstrap.md)
+- [`../../../deploy/AGENTS.md`](../../../deploy/AGENTS.md), [`../../../deploy/README.md`](../../../deploy/README.md), and [`../../../deploy/pi/README.md`](../../../deploy/pi/README.md)
+- [`../../operations/INDEX.md`](../../operations/INDEX.md), [`../../operations/pi-bootstrap.md`](../../operations/pi-bootstrap.md), and [`../../operations/pi-deployment-baseline.md`](../../operations/pi-deployment-baseline.md)
 - [`../../architecture/system-context.md`](../../architecture/system-context.md)
 - [`../../architecture/local-remote-routing.md`](../../architecture/local-remote-routing.md)
 - [`../../architecture/trust-boundaries.md`](../../architecture/trust-boundaries.md)
-- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) — accepted ADRs `0002`, `0007`, `0009`, `0011`; Proposed [`ADR-0020`](../../decisions/ADR-0020-place-runner-control-by-workload-class.md), [`ADR-0025`](../../decisions/ADR-0025-select-home-assistant-credential-strategy.md), [`ADR-0026`](../../decisions/ADR-0026-choose-household-openfga-topology.md)
+- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) and [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md) — resolve live ADR status and open decision gates directly here (including ADRs `0002`, `0007`, `0009`, `0011`, `0020`, `0025`, `0026`, `0027`)
 
 ## Associated portable skills
 

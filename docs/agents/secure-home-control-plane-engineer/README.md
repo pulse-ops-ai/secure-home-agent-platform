@@ -17,11 +17,12 @@ runner-control orchestration, and shared contract/runtime packages in
   `packages/runner-core/`, `packages/events/`, `packages/errors/`,
   `packages/logging/`, `packages/observability/`, `packages/worker-base/`, and
   shared contract consumption edges in `apps/web/`.
-- **Out of scope:** Persistence schemas/migrations/repositories while
-  [`U11`](../../architecture/unresolved-decisions.md#u11) is open; live Home
-  Assistant contact or credentials (`U10`); OpenFGA model semantics owned by
+- **Out of scope:** Persistence schemas/migrations/repositories or other
+  decision-gated surfaces whose entry remains open in
+  [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md);
+  live Home Assistant contact or credentials; OpenFGA model semantics owned by
   `secure-home-authorization-engineer`; live Pi deployment or Docker Compose
-  execution; deciding `U1–U11` open items in code.
+  execution; resolving unresolved decisions in code.
 
 ## Authoritative entrypoints
 
@@ -31,7 +32,7 @@ runner-control orchestration, and shared contract/runtime packages in
 - [`../../architecture/runner-model.md`](../../architecture/runner-model.md)
 - [`../../architecture/effect-boundary-model.md`](../../architecture/effect-boundary-model.md)
 - [`../../architecture/distributed-effect-lifecycle.md`](../../architecture/distributed-effect-lifecycle.md)
-- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) — ADRs `0002`, `0004`, `0005`, `0006`, `0008`, `0009`, `0012`, `0013`, `0017`, `0018`
+- [`../../decisions/INDEX.md`](../../decisions/INDEX.md) and [`../../architecture/unresolved-decisions.md`](../../architecture/unresolved-decisions.md) — resolve live ADR status and open decision gates directly here (including ADRs `0002`, `0004`, `0005`, `0006`, `0008`, `0009`, `0012`, `0013`, `0017`, `0018`)
 
 ## Associated portable skills
 
