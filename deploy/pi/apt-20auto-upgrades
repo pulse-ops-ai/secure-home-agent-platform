@@ -1,0 +1,14 @@
+// Periodic APT metadata update and unattended security patching schedule.
+//
+// Target host path (operator-applied):
+//   /etc/apt/apt.conf.d/20auto-upgrades
+//
+// Paired with deploy/pi/apt-51secure-home-unattended (trixie-security only,
+// automatic reboot disabled).
+//
+// Governed by docs/operations/pi-deployment-baseline.md and
+// docs/operations/pi-recovery-and-reproducibility.md.
+
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";

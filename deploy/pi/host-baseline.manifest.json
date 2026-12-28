@@ -1,0 +1,225 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Declarative Raspberry Pi 5 (Debian 13 trixie arm64) host-hardening baseline manifest. Single source of truth for template provenance, permissions, service tiers, and drift detection.",
+  "target_platform": {
+    "os_id": "debian",
+    "os_version_id": "13",
+    "os_codename": "trixie",
+    "kernel_arch": "aarch64",
+    "dpkg_arch": "arm64",
+    "min_cpus": 4,
+    "min_ram_mib": 7000,
+    "min_disk_free_gib": 20,
+    "max_disk_used_pct": 85
+  },
+  "kernel_requirements": {
+    "cmdline_path": "/boot/firmware/cmdline.txt",
+    "required_cgroup_controllers": ["memory"],
+    "required_cmdline_params": ["cgroup_enable=memory", "cgroup_memory=1"]
+  },
+  "apt_prerequisites": {
+    "third_party_repos": [
+      {
+        "name": "docker-ce",
+        "repo_url": "https://download.docker.com/linux/debian",
+        "keyring_path": "/etc/apt/keyrings/docker.asc",
+        "suite": "trixie",
+        "components": ["stable"],
+        "arch": "arm64",
+        "packages": ["docker-ce", "docker-ce-cli", "containerd.io", "docker-compose-plugin"]
+      },
+      {
+        "name": "tailscale",
+        "repo_url": "https://pkgs.tailscale.com/stable/debian",
+        "keyring_path": "/usr/share/keyrings/tailscale-archive-keyring.gpg",
+        "suite": "trixie",
+        "components": ["main"],
+        "arch": "arm64",
+        "packages": ["tailscale"]
+      }
+    ],
+    "production_packages": [
+      "nftables",
+      "unattended-upgrades",
+      "apt-listchanges",
+      "sqlite3",
+      "jq",
+      "ca-certificates",
+      "curl",
+      "gnupg"
+    ],
+    "excluded_dev_tooling": ["nvm", "pnpm", "uv", "vscode-server", "coding-agent-clis"]
+  },
+  "service_policy": {
+    "mandatory_disabled_units": ["rpcbind.socket", "rpcbind.service", "nfs-blkmap.service"],
+    "recommended_disabled_units": ["ModemManager.service"],
+    "owner_gated_optional_units": [
+      "bluetooth.service",
+      "avahi-daemon.socket",
+      "avahi-daemon.service",
+      "lightdm.service",
+      "cups.socket",
+      "cups.service",
+      "cups-browsed.service"
+    ]
+  },
+  "directories": [
+    {
+      "path": "/opt/secure-home",
+      "owner": "root",
+      "group": "secure-home",
+      "mode": "0750"
+    },
+    {
+      "path": "/opt/secure-home/config",
+      "owner": "root",
+      "group": "secure-home",
+      "mode": "0750"
+    },
+    {
+      "path": "/var/lib/secure-home",
+      "owner": "secure-home",
+      "group": "secure-home",
+      "mode": "0750"
+    },
+    {
+      "path": "/var/lib/secure-home/openfga",
+      "owner": "secure-home",
+      "group": "secure-home",
+      "mode": "0700"
+    },
+    {
+      "path": "/var/lib/secure-home/audit-buffer",
+      "owner": "secure-home",
+      "group": "secure-home",
+      "mode": "0700"
+    },
+    {
+      "path": "/var/lib/secure-home/backups",
+      "owner": "root",
+      "group": "root",
+      "mode": "0700"
+    },
+    {
+      "path": "/run/secure-home",
+      "owner": "root",
+      "group": "secure-home",
+      "mode": "0750"
+    },
+    {
+      "path": "/run/secure-home/secrets",
+      "owner": "secure-home",
+      "group": "secure-home",
+      "mode": "0700",
+      "requires_noswap_tmpfs": true
+    }
+  ],
+  "managed_files": [
+    {
+      "id": "docker-daemon",
+      "template_path": "deploy/pi/docker-daemon.json",
+      "target_path": "/etc/docker/daemon.json",
+      "owner": "root",
+      "group": "root",
+      "mode": "0644",
+      "render_mode": "exact",
+      "template_sha256": "7a4e0e7dcca78b0a46e75ab67d7ce5b64e6a2b8b85e0a49934105ceb49ef946c",
+      "notes": "Hardened Docker daemon config with bounded json-file logs, live-restore, no-new-privileges, icc=false, userland-proxy=false."
+    },
+    {
+      "id": "journald-secure-home",
+      "template_path": "deploy/pi/journald-secure-home.conf",
+      "target_path": "/etc/systemd/journald.conf.d/99-secure-home.conf",
+      "owner": "root",
+      "group": "root",
+      "mode": "0644",
+      "render_mode": "exact",
+      "template_sha256": "01f33a72c317da2ef9c3d7be4ff9ca4e5270c18f48aad0e2935ca3e4ef457cb1",
+      "notes": "Explicit Storage=persistent overriding 40-rpi-volatile-storage.conf with 512M/10G/30day bounds."
+    },
+    {
+      "id": "nftables-home-pi",
+      "template_path": "deploy/pi/nftables-home-pi.conf",
+      "target_path": "/etc/nftables.conf",
+      "owner": "root",
+      "group": "root",
+      "mode": "0640",
+      "render_mode": "parameterized",
+      "parameters": ["LAN_SUBNET"],
+      "template_sha256": "0ee56a0b3aa51c700f2623ca9133a2adc1616f601ca51ed12fa4b80b1a49d00c",
+      "notes": "Default-deny input policy + docker_user_guard forward hook; substitutes LAN_SUBNET on live hosts."
+    },
+    {
+      "id": "sshd-hardening",
+      "template_path": "deploy/pi/sshd-00-secure-home-hardening.conf",
+      "target_path": "/etc/ssh/sshd_config.d/00-secure-home-hardening.conf",
+      "owner": "root",
+      "group": "root",
+      "mode": "0644",
+      "render_mode": "exact",
+      "template_sha256": "358abef37d559a228727bc55f40b36c181480f4d65864356e91595d1de06a8c6",
+      "notes": "OpenSSH first-match-wins pubkey-only hardening; requires verified authorized_keys preflight."
+    },
+    {
+      "id": "apt-auto-upgrades",
+      "template_path": "deploy/pi/apt-20auto-upgrades",
+      "target_path": "/etc/apt/apt.conf.d/20auto-upgrades",
+      "owner": "root",
+      "group": "root",
+      "mode": "0644",
+      "render_mode": "exact",
+      "template_sha256": "389d216a29dd832632106ffb870e19ca5a40ebf08966eddaa888acc12dbc08be",
+      "notes": "Daily APT metadata and security upgrade timer config."
+    },
+    {
+      "id": "apt-unattended-security",
+      "template_path": "deploy/pi/apt-51secure-home-unattended",
+      "target_path": "/etc/apt/apt.conf.d/51secure-home-unattended",
+      "owner": "root",
+      "group": "root",
+      "mode": "0644",
+      "render_mode": "exact",
+      "template_sha256": "4e0a40db15878972f999b2725f2a9566c9c35a40ff7459d6447eaafb5c8c86fc",
+      "notes": "Restricts unattended-upgrades to Debian-Security (trixie-security) with Automatic-Reboot disabled."
+    },
+    {
+      "id": "tmpfiles-secure-home",
+      "template_path": "deploy/pi/tmpfiles-secure-home.conf",
+      "target_path": "/etc/tmpfiles.d/secure-home.conf",
+      "owner": "root",
+      "group": "root",
+      "mode": "0644",
+      "render_mode": "exact",
+      "template_sha256": "eac711730ce8bb510d4e6e01d2d63c3bd8d7d01ac4157632f38425be0c9ba32e",
+      "notes": "Recreates /run/secure-home and /run/secure-home/secrets mountpoint on boot."
+    },
+    {
+      "id": "systemd-secrets-mount",
+      "template_path": "deploy/pi/run-secure-home-secrets.mount",
+      "target_path": "/etc/systemd/system/run-secure\\x2dhome-secrets.mount",
+      "owner": "root",
+      "group": "root",
+      "mode": "0644",
+      "render_mode": "parameterized",
+      "parameters": ["SECURE_HOME_UID", "SECURE_HOME_GID"],
+      "template_sha256": "3daeef8c7f306aca2149ff2f54851f9f683bb321d2c2b46248b6f33f98570c19",
+      "notes": "Dedicated 4 MiB noswap,noexec,nosuid,nodev tmpfs mount isolating runtime 0400 secret files from zram0/NVMe swap."
+    }
+  ],
+  "compose_templates": [
+    {
+      "id": "control-plane-and-openfga-template",
+      "template_path": "deploy/pi/docker-compose.template.yml",
+      "template_sha256": "6a04b84a4441b2b5d5e894b4e2882d237160f97d12552b1a33a29b197ed8cb39",
+      "live_launch_authorized": false,
+      "gated_on": ["ADR-0025 (U10)", "ADR-0026 (U8)", "explicit deployment authorization"]
+    }
+  ],
+  "operator_scripts": [
+    "deploy/pi/validate-config.sh",
+    "deploy/pi/prepare-host.sh",
+    "deploy/pi/verify-host-readiness.sh",
+    "deploy/pi/check-drift.sh",
+    "deploy/pi/backup-verify.sh"
+  ]
+}

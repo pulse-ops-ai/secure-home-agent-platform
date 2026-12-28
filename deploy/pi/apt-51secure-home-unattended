@@ -1,0 +1,21 @@
+// Security-only unattended-upgrades policy for Debian 13 (trixie) Pi 5 host.
+//
+// Target host path (operator-applied):
+//   /etc/apt/apt.conf.d/51secure-home-unattended
+//
+// Restricts automatic upgrades strictly to Debian-Security (`trixie-security`)
+// and disables automatic reboots so kernel patches never cause an unplanned
+// mid-day household outage. Operators monitor `/var/run/reboot-required` during
+// scheduled maintenance windows.
+//
+// Verify with:
+//   sudo unattended-upgrade --dry-run --debug | tail -n 30
+//
+// Governed by docs/operations/pi-deployment-baseline.md and
+// docs/operations/pi-recovery-and-reproducibility.md.
+
+Unattended-Upgrade::Origins-Pattern {
+  "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+};
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Automatic-Reboot "false";

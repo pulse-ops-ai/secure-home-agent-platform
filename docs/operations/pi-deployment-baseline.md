@@ -32,11 +32,18 @@ power-loss recovery drills for the household control-plane host.
 
 - **Audience:** A human operator with local console or SSH access to the
   Raspberry Pi 5.
-- **Prerequisite runbook:** [`pi-bootstrap.md`](pi-bootstrap.md) covers initial
-  repository checkout and developer toolchain verification (`uv`, Node/Corepack).
-  This runbook builds on that foundation with the operational host-hardening,
-  secret-delivery, bounded-storage, and recovery baseline paired with reviewable
-  templates in [`deploy/pi/`](../../deploy/pi/README.md).
+- **Companion runbooks:**
+  - [`pi-bootstrap.md`](pi-bootstrap.md) covers initial repository checkout and
+    developer toolchain verification (`uv`, Node/Corepack) on development
+    machines.
+  - [`pi-recovery-and-reproducibility.md`](pi-recovery-and-reproducibility.md)
+    covers the IaC tool evaluation, official APT keyring provenance, Tailscale
+    WAN-down lifecycle, idempotent operator scripts (`prepare-host.sh`,
+    `validate-config.sh`, `check-drift.sh`, `backup-verify.sh`), and the
+    replacement-NVMe rebuild checklist.
+  - This runbook owns the host-hardening baseline, operator-side `bws` secret
+    boundary, bounded logging limits, RPO/RTO targets, and power-loss recovery
+    drills paired with [`deploy/pi/`](../../deploy/pi/README.md).
 
 ---
 
@@ -59,31 +66,45 @@ verified with [`deploy/pi/verify-host-readiness.sh`](../../deploy/pi/verify-host
 | **Memory & swap** | `7.9 GiB` RAM (`~7.3 GiB` available at idle); `zram0` (`2 GiB`) + `loop0` (`2 GiB`) swap | Container memory limits must preserve `>= 2 GiB` OS/page-cache headroom; active `loop0` NVMe swap makes `noswap` mandatory on `/run/secure-home/secrets` (`tmpfs`, supported by Linux `6.12`) |
 | **Storage** | `238.5 GiB` Samsung NVMe (`MZ9LQ256HBJD-00BVL`), `ext4`, `noatime`, `~212 GiB` free | Single consumer NVMe — authoritative durable history stays on the VPS ([ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md)) |
 | **OS & kernel** | Debian GNU/Linux 13.2 (`trixie`), Linux `6.12.47+rpt-rpi-2712` (`aarch64`) | Matches repository ARM64 target |
-| **Logging & clock** | Persistent `/var/log/journal`; `systemd-timesyncd` active & synced | Persistent logs require explicit disk caps (`SystemMaxUse`) |
-| **Container runtime** | Docker `29.7.1`, Docker Compose `v5.3.1` (`overlayfs`, `systemd` cgroups, `seccomp`, `cgroupns`); `/etc/docker/daemon.json` absent | Leave Docker 29 `overlayfs` snapshotter untouched; install hardened `/etc/docker/daemon.json` |
+| **Logging & clock** | `/var/log/journal` directory present (empty) but `/usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf` forces `Storage=volatile` (8M RAM-only, lost on reboot); `systemd-timesyncd` active & synced | Must install `/etc/systemd/journald.conf.d/99-secure-home.conf` setting `Storage=persistent` + explicit `SystemMaxUse` to override `40-*` |
+| **Container runtime** | Docker `29.7.1`, Docker Compose `v5.3.1` (`overlayfs`, `systemd` cgroups, `seccomp`, `cgroupns`); `/etc/docker/daemon.json` absent; kernel `memory` cgroup controller disabled (`cpuset cpu io pids` only) | Leave Docker 29 `overlayfs` snapshotter untouched; install hardened `/etc/docker/daemon.json`; add `cgroup_enable=memory cgroup_memory=1` to `/boot/firmware/cmdline.txt` and reboot so container memory limits are enforced |
 | **Tooling present** | Node `v24.18.1` + `pnpm 11.18.0` (`~/.nvm`), Python `3.13.5` + `uv 0.12.1`, Git `2.47.3`, Bitwarden Secrets Manager CLI `bws 2.1.0` (`aarch64` at `/usr/local/bin/bws`) | `bws` is strictly for operator-side retrieval — never runtime Pi automation |
 | **Networking posture** | Wired `eth0` via DHCP (needs static router reservation); `wlan0` DOWN; Tailscale `tailscale0` active with MagicDNS managing `/etc/resolv.conf` | Local Path B resolution must **not** depend on WAN or Tailscale MagicDNS |
 
 ### Observed host gaps remediated by this baseline
 
-Read-only inspection of `home-agent-pi` identified eight concrete gaps that
-this runbook remediates deterministically before any future deployment:
+Read-only inspection of `home-agent-pi` identified ten concrete gaps that this
+runbook and [`pi-recovery-and-reproducibility.md`](pi-recovery-and-reproducibility.md)
+remediate deterministically before any future deployment:
 
-1. **No active host firewall:** `INPUT` policy is `accept`, `ufw` is absent,
+1. **Kernel memory cgroup controller disabled by default:**
+   `/boot/firmware/cmdline.txt` lacks `cgroup_enable=memory cgroup_memory=1`,
+   leaving `/sys/fs/cgroup/cgroup.controllers` without `memory` and rendering
+   Docker Compose memory limits (`256M`, `512M`) silently unenforced.
+2. **Volatile `systemd-journald` override:** Raspberry Pi OS ships
+   `/usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf` forcing
+   `Storage=volatile` (RAM-only, lost on reboot) even when `/var/log/journal`
+   exists, with no `/etc/systemd/journald.conf.d/99-secure-home.conf` override.
+3. **No active host firewall:** `INPUT` policy is `accept`, `ufw` is absent,
    and `nftables.service` is inactive.
-2. **SSH password authentication enabled:** `sshd` permits
+4. **SSH password authentication enabled:** `sshd` permits
    `PasswordAuthentication yes` on `0.0.0.0:22` and `[::]:22`.
-3. **Unnecessary services running/listening:** `rpcbind` listening on
-   `0.0.0.0:111` and `[::]:111`, plus `nfs-blkmap`, `cups*`, `bluetooth`,
-   `lightdm`, and `ModemManager`.
-4. **Unconfigured Docker daemon:** `/etc/docker/daemon.json` is absent, leaving
+5. **Unneeded RPC exposure & service safety nuances:** `rpcbind` listening on
+   `0.0.0.0:111` / `[::]:111` and `nfs-blkmap` have zero need and must be
+   disabled/masked; `ModemManager.service` is a known hazard for future USB
+   Zigbee/Z-Wave/Thread serial dongles (recommended opt-in disable); while
+   `bluetooth`, `avahi-daemon`, `lightdm`, and `cups` are explicitly kept
+   **owner-gated opt-in** rather than blindly disabled.
+6. **Unconfigured Docker daemon:** `/etc/docker/daemon.json` is absent, leaving
    container JSON logs unbounded and `live-restore` / `no-new-privileges` unset.
-5. **Unbounded persistent journald:** `/var/log/journal` has no
-   `/etc/systemd/journald.conf.d/` size cap.
-6. **No automatic security patching:** `unattended-upgrades` is not installed.
-7. **Missing operational inspection utilities:** `sqlite3` and `jq` are absent.
-8. **Dynamic LAN lease & MagicDNS dependency risk:** `eth0` lacks a static
+7. **No automatic security patching:** `unattended-upgrades` is not installed.
+8. **Missing operational inspection utilities:** `sqlite3` and `jq` are absent
+   (while clean production rebuilds exclude developer tooling such as `nvm`,
+   `pnpm`, `uv`, `vscode-server`, and coding CLIs).
+9. **Dynamic LAN lease & MagicDNS dependency risk:** `eth0` lacks a static
    router DHCP reservation, and Tailscale MagicDNS manages `/etc/resolv.conf`.
+10. **No host configuration provenance / drift check:** No `/opt/secure-home/provenance.json`
+    manifest tying installed host configs to reviewed Git SHA-256 templates.
 
 ---
 
@@ -350,33 +371,41 @@ sudo sshd -T | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pe
 Test a brand-new SSH connection in a separate terminal before closing your
 existing session.
 
-### 4.3 Disable and mask unnecessary host services
+### 4.3 Disable and mask unnecessary host services (tiered safety policy)
 
-Remediates the unneeded services and open RPC port (`111`) observed on
-`home-agent-pi`, and sets the headless `multi-user.target` boot target:
+Follow a three-tier safety policy instead of blindly disabling every daemon:
+
+1. **Mandatory disabled (applied by default in `prepare-host.sh`):**
+   `rpcbind.socket`, `rpcbind.service`, and `nfs-blkmap.service` have zero need
+   on the Pi and expose RPC port `111`:
+
+   ```sh
+   for unit in rpcbind.socket rpcbind.service nfs-blkmap.service; do
+     if systemctl list-unit-files "$unit" --no-legend 2>/dev/null | grep -q .; then
+       sudo systemctl disable --now "$unit" || true
+       sudo systemctl mask "$unit" || true
+     fi
+   done
+   ```
+
+2. **Recommended opt-in hardening (`--disable-modem-manager`):**
+   `ModemManager.service` probes USB serial devices and is a known hazard for
+   future Zigbee/Z-Wave/Thread USB coordinators. Disable and mask it unless a
+   cellular modem is attached:
+
+   ```sh
+   sudo systemctl disable --now ModemManager.service && sudo systemctl mask ModemManager.service
+   ```
+
+3. **Owner-gated optional units (NEVER disabled by default):**
+   Do **not** blindly mask `bluetooth.service`, `avahi-daemon.service`,
+   `lightdm.service`, or `cups*`. Bluetooth and mDNS (`avahi-daemon`) may be
+   needed by future Home Assistant integrations, and desktop (`lightdm`) or
+   printing (`cups`) require explicit owner confirmation (available as opt-in
+   flags `--disable-bluetooth`, `--disable-desktop`, `--disable-cups` in
+   [`deploy/pi/prepare-host.sh`](../../deploy/pi/prepare-host.sh)).
 
 ```sh
-UNWANTED_UNITS=(
-  rpcbind.socket
-  rpcbind.service
-  nfs-blkmap.service
-  cups.socket
-  cups.service
-  cups-browsed.service
-  bluetooth.service
-  lightdm.service
-  ModemManager.service
-)
-
-for unit in "${UNWANTED_UNITS[@]}"; do
-  if systemctl list-unit-files "$unit" --no-legend 2>/dev/null | grep -q .; then
-    sudo systemctl disable --now "$unit" || true
-    sudo systemctl mask "$unit" || true
-  fi
-done
-
-sudo systemctl set-default multi-user.target
-
 # Confirm port 111 is no longer listening and only expected sockets remain:
 sudo ss -tulnp
 ```
@@ -629,10 +658,14 @@ docker info --format 'Logging={{.LoggingDriver}} LiveRestore={{.LiveRestoreEnabl
 
 ### 6.2 Persistent `systemd-journald` drop-in
 
-Install [`deploy/pi/journald-secure-home.conf`](../../deploy/pi/journald-secure-home.conf)
-(`Storage=persistent`, `Compress=yes`, `SystemMaxUse=512M`,
-`SystemKeepFree=10G`, `SystemMaxFileSize=64M`, `MaxRetentionSec=30day`,
-`RuntimeMaxUse=128M`):
+Raspberry Pi OS ships `/usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf`
+forcing `Storage=volatile` (RAM-only, lost on reboot) even when
+`/var/log/journal` exists. Install
+[`deploy/pi/journald-secure-home.conf`](../../deploy/pi/journald-secure-home.conf)
+at `99-secure-home.conf` so it sorts lexically after `40-*` and explicitly
+restores `Storage=persistent` alongside `Compress=yes`, `SystemMaxUse=512M`,
+`SystemKeepFree=10G`, `SystemMaxFileSize=64M`, `MaxRetentionSec=30day`, and
+`RuntimeMaxUse=128M`:
 
 ```sh
 sudo install -d -o root -g root -m 0755 /etc/systemd/journald.conf.d
@@ -640,6 +673,7 @@ sudo install -o root -g root -m 0644 \
   deploy/pi/journald-secure-home.conf \
   /etc/systemd/journald.conf.d/99-secure-home.conf
 sudo systemctl restart systemd-journald
+systemd-analyze cat-config systemd/journald.conf | grep -E '^(Storage|SystemMaxUse|SystemKeepFree|MaxRetentionSec)='
 journalctl --disk-usage
 ```
 
@@ -764,13 +798,21 @@ any household service is ever authorized to launch:
 3. **Verify post-reboot invariants (expected within 90 seconds of power-on):**
    - SSH succeeds **only** with public key (test `ssh -o PubkeyAuthentication=no -o PasswordAuthentication=yes <OPERATOR_USER>@<PI_HOST>` and verify `Permission denied (publickey)`).
    - `eth0` holds its static reserved LAN IP; `wlan0` remains `DOWN`.
-   - `sudo bash deploy/pi/verify-host-readiness.sh` exits **`0`** with 0 failures:
+   - `sudo bash deploy/pi/verify-host-readiness.sh` and
+     `sudo bash deploy/pi/check-drift.sh` both exit **`0`** with 0 failures:
+     - kernel `memory` cgroup controller active in `/sys/fs/cgroup/cgroup.controllers`;
      - `nftables.service` active with `policy drop` and `docker_user_guard`;
-     - `rpcbind`, `cups*`, `bluetooth`, `lightdm`, `ModemManager` all inactive;
+     - `rpcbind*` and `nfs-blkmap` inactive and port `111` closed (with
+       `ModemManager` reviewed and owner-gated units left intact unless opted out);
      - `docker.service` active with `/etc/docker/daemon.json` settings applied;
      - `systemd-timesyncd` synchronized;
-     - `/var/log/journal` persisted across reboot and bounded by `SystemMaxUse=512M`;
-     - `/run/secure-home/secrets` mounted as a dedicated `tmpfs` (`0700`, `noswap,noexec,nosuid,nodev`) and **empty** (proving zero plaintext secrets survived reboot).
+     - effective `journald` `Storage=persistent` (overriding
+       `40-rpi-volatile-storage.conf`) and bounded by `SystemMaxUse=512M`;
+     - `/run/secure-home/secrets` mounted as a dedicated `tmpfs` (`0700`,
+       `noswap,noexec,nosuid,nodev`) and **empty** (proving zero plaintext
+       secrets survived reboot);
+     - `/opt/secure-home/provenance.json` valid and matching
+       `deploy/pi/host-baseline.manifest.json`.
 4. **Execute controlled hard power-loss test (non-production validation window):**
    - Disconnect power cleanly at the PSU/UPS outlet for 15 seconds, then restore
      power.
@@ -811,16 +853,13 @@ Once authorized services are running, extend the power-loss drill to verify:
 ### Read-only repository template checks (run anywhere before copying to Pi)
 
 ```sh
-# 1. Bash syntax check for read-only readiness script
-bash -n deploy/pi/verify-host-readiness.sh
+# 1. Full offline static validation (manifest SHA-256 parity, JSON, Compose, templates, bash -n, sanitization)
+bash deploy/pi/validate-config.sh
 
-# 2. JSON validation for hardened Docker daemon template
-python3 -m json.tool deploy/pi/docker-daemon.json >/dev/null
+# 2. Offline disposable-fixture verification suite (idempotent staging apply, drift detection, readiness, backup/restore)
+uv run pytest tests/test_pi_infrastructure.py
 
-# 3. Compose schema & interpolation parse check (read-only; starts nothing)
-docker compose -f deploy/pi/docker-compose.template.yml config >/dev/null
-
-# 4. Repository formatting, scaffold, and tracked-secret checks
+# 3. Repository formatting, scaffold, and tracked-secret checks
 pnpm run format:check
 bash scripts/validate-scaffold.sh
 bash scripts/scan-secrets.sh
@@ -829,10 +868,12 @@ bash scripts/scan-secrets.sh
 ### Read-only target-host ARM64 verification (run on the Pi)
 
 ```sh
-# Full baseline host-readiness check (strictly read-only; never prints secrets)
+# Full baseline host-readiness and configuration drift checks (strictly read-only; never prints secrets)
 sudo bash deploy/pi/verify-host-readiness.sh
+sudo bash deploy/pi/check-drift.sh
 
-# Verify ARM64 kernel, Debian userspace, and Docker platform alignment
+# Verify kernel memory cgroup controller, ARM64 userspace, and Docker platform alignment
+grep -qw memory /sys/fs/cgroup/cgroup.controllers && echo "memory cgroup OK"
 uname -m && dpkg --print-architecture && docker info --format '{{.Architecture}}'
 
 # Validate installed host configs without mutating state
@@ -897,7 +938,8 @@ sudo systemctl daemon-reload
 - **Runbooks & templates:**
   - [`INDEX.md`](INDEX.md) — Operations runbook index
   - [`pi-bootstrap.md`](pi-bootstrap.md) — Initial Pi checkout and developer toolchain bootstrap
-  - [`deploy/pi/README.md`](../../deploy/pi/README.md) — Reviewable Pi configs, Compose template, and readiness script
+  - [`pi-recovery-and-reproducibility.md`](pi-recovery-and-reproducibility.md) — IaC tool evaluation, APT provenance, Tailscale WAN-down lifecycle, operator entry points, and replacement-NVMe rebuild checklist
+  - [`deploy/pi/README.md`](../../deploy/pi/README.md) — Reviewable Pi configs, Compose template, manifest, and operator scripts
   - [`deploy/README.md`](../../deploy/README.md) & [`deploy/AGENTS.md`](../../deploy/AGENTS.md) — Deployment asset boundaries
 - **Governing architecture & ADRs:**
   - [ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md) (hybrid-home profile & local-first availability)
