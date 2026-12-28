@@ -3,10 +3,14 @@
  * (`household-domain-contracts`, Issue #28: EX-HH-006, PROP-HH-001, PROP-HH-003,
  * ADV-008, ADV-009).
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, expectTypeOf, it } from 'vitest'
 import { z } from 'zod'
 import { ResourceResponse } from '@secure-home/contracts'
-import { describeProjectionMetadata } from '@secure-home/query-model'
+import {
+  describeProjectionMetadata,
+  type AnyProjectionConfig,
+  type ValidatedQueryAst,
+} from '@secure-home/query-model'
 import {
   GarageDoorProjectionConfig,
   GarageDoorStateParams,
@@ -49,6 +53,59 @@ describe('GetGarageDoorState operation contract and runtime validation (EX-HH-00
     expect(validIn.ok).toBe(true)
     if (validIn.ok) {
       expect(validIn.value.params.doorId).toBe('door:garage-main')
+      expect(validIn.value.query).toBeUndefined()
+      expectTypeOf(validIn.value.query).toEqualTypeOf<ValidatedQueryAst | undefined>()
+    }
+
+    // Valid projection-backed query input is validated fail-closed into a ValidatedQueryAst (B1).
+    const validWithQuery = validateOperationInput(GetGarageDoorState, {
+      params: { doorId: 'door:garage-main' },
+      query: {
+        fields: ['position'],
+        filters: [{ field: 'area_id', operator: 'eq', value: 'area:garage' }],
+        sort: [{ field: 'area_id', direction: 'asc' }],
+        includes: [{ name: 'area', depth: 1 }],
+        pageSize: 10,
+      },
+    })
+    expect(validWithQuery.ok).toBe(true)
+    if (validWithQuery.ok) {
+      expect(validWithQuery.value.query).toBeDefined()
+      expect(validWithQuery.value.query?.resource).toBe('garage-door')
+      expect(validWithQuery.value.query?.fields).toEqual(['position', 'id'])
+      expect(validWithQuery.value.query?.sort).toEqual([
+        { field: 'area_id', direction: 'asc' },
+        { field: 'id', direction: 'asc' },
+      ])
+      expect(validWithQuery.value.query?.includes).toEqual([{ name: 'area', depth: 1, cost: 1 }])
+      expect(validWithQuery.value.query?.pageSize).toBe(10)
+    }
+
+    // Hostile projection-backed query inputs fail closed with RFC 9457 ProblemDetails (B1).
+    const hostileQueries: readonly { readonly query: unknown; readonly expectedPath: string }[] = [
+      { query: { fields: ['nonexistent_field'] }, expectedPath: 'query.fields[0]' },
+      {
+        query: { filters: [{ field: 'area_id', operator: 'contains', value: 'garage' }] },
+        expectedPath: 'query.filters[0].operator',
+      },
+      { query: { pageSize: 99999 }, expectedPath: 'query.pageSize' },
+      {
+        query: { includes: [{ name: 'area', depth: 2 }] },
+        expectedPath: 'query.includes[0].depth',
+      },
+      { query: { evilExtra: true }, expectedPath: 'query' },
+    ]
+    for (const { query, expectedPath } of hostileQueries) {
+      const rejected = validateOperationInput(GetGarageDoorState, {
+        params: { doorId: 'door:garage-main' },
+        query,
+      })
+      expect(rejected.ok, `hostile query ${JSON.stringify(query)} must be rejected`).toBe(false)
+      if (!rejected.ok) {
+        expect(rejected.problem.code).toBe('validation.invalid_input')
+        expect(rejected.problem.status).toBe(400)
+        expect(rejected.problem.field_errors?.some((e) => e.path === expectedPath)).toBe(true)
+      }
     }
 
     const badIn = validateOperationInput(
@@ -347,6 +404,31 @@ describe('defineOperation and defineOperationCatalog hostile guards (ADV-008, AD
         params: z.object({}),
       }),
     ).toThrow(OperationContractError)
+
+    // M3: malformed projection input wraps derivation errors in OperationContractError (never raw TypeError).
+    expect(() =>
+      defineOperation({
+        ...baseOp,
+        projection: {
+          resource: 'broken',
+        } as unknown as AnyProjectionConfig,
+      }),
+    ).toThrow(OperationContractError)
+  })
+
+  it('rejects unexpected query parameters on operations declaring neither query nor projection (B1)', () => {
+    const noQueryOp = defineOperation(baseOp)
+    const res = validateOperationInput(noQueryOp, {
+      params: { itemId: 'item-1' },
+      query: { fields: ['id'] },
+    })
+    expect(res.ok).toBe(false)
+    if (!res.ok) {
+      expect(res.problem.code).toBe('validation.invalid_input')
+      expect(res.problem.field_errors).toEqual([
+        expect.objectContaining({ path: 'query', code: 'unexpected_query' }),
+      ])
+    }
   })
 
   it('rejects duplicate operationId and colliding route templates in catalog (ADV-009)', () => {
@@ -429,12 +511,13 @@ describe('deterministic single-source OpenAPI 3.1.0 projection (EX-HH-006, PROP-
     expect(getOp?.['x-sensitivity']).toBe('household-sensitive')
     expect(getOp?.['x-mcp']).toEqual(GetGarageDoorState.mcp)
 
-    // Single-source proof: core and projection-derived schemas projected straight into components.schemas.
+    // Single-source proof: core and projection-derived referenced schemas live in components.schemas
+    // without leaving an unreferenced duplicate composite `garage-door_query_input` definition (M1).
     expect(first.components.schemas['GarageDoorStateOutcome']).toBeDefined()
     expect(first.components.schemas['HouseholdResourceRef']).toBeDefined()
     expect(first.components.schemas['StateFreshness']).toBeDefined()
     expect(first.components.schemas['ProblemDetails']).toBeDefined()
-    expect(first.components.schemas['garage-door_query_input']).toBeDefined()
+    expect(first.components.schemas['garage-door_query_input']).toBeUndefined()
     expect(first.components.schemas['OpaqueCursor']).toBeDefined()
     expect(first.components.schemas['CountMode']).toBeDefined()
 

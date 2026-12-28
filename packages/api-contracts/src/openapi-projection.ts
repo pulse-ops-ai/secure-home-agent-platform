@@ -273,7 +273,6 @@ const projectParameters = (
     op.query ?? (op.projection !== undefined ? createQueryInputSchema(op.projection) : undefined)
 
   if (effectiveQuerySchema !== undefined) {
-    const hoistedQuery = hoistSchema(effectiveQuerySchema, `${prefix}_query`, components)
     if (effectiveQuerySchema instanceof z.ZodObject) {
       for (const paramName of Object.keys(effectiveQuerySchema.shape)) {
         assertSafeDictionaryKey(paramName, 'query parameter name')
@@ -291,6 +290,7 @@ const projectParameters = (
         })
       }
     } else {
+      const hoistedQuery = hoistSchema(effectiveQuerySchema, `${prefix}_query`, components)
       parameters.push({
         name: 'query',
         in: 'query',

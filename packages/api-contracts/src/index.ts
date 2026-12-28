@@ -42,6 +42,7 @@ export type {
   OperationMcpSpec,
   OperationResponseValidationResult,
   RawOperationInput,
+  ResolvedOperationQuery,
   SideEffectClass,
 } from './operation.js'
 export {

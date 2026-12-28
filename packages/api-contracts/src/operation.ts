@@ -19,7 +19,12 @@ import {
 } from '@secure-home/contracts'
 import { createValidationProblem, type ProblemCorrelation } from '@secure-home/errors'
 import { HouseholdEventType, type HouseholdEventTypeT } from '@secure-home/events'
-import { createQueryInputSchema, type AnyProjectionConfig } from '@secure-home/query-model'
+import {
+  createQueryInputSchema,
+  validateQueryAst,
+  type AnyProjectionConfig,
+  type ValidatedQueryAst,
+} from '@secure-home/query-model'
 
 export const HTTP_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'] as const
 export type HttpMethod = (typeof HTTP_METHODS)[number]
@@ -63,6 +68,7 @@ export interface OperationContractInput<
   TQuery extends z.ZodType | undefined = z.ZodType | undefined,
   TBody extends z.ZodType | undefined = z.ZodType | undefined,
   TResponse extends z.ZodType = z.ZodType,
+  TProjection extends AnyProjectionConfig | undefined = AnyProjectionConfig | undefined,
 > {
   readonly operationId: string
   readonly method: HttpMethod
@@ -75,7 +81,7 @@ export interface OperationContractInput<
   readonly response: TResponse
   readonly responseStatus?: number
   readonly errorResponses?: readonly ProblemCodeT[]
-  readonly projection?: AnyProjectionConfig
+  readonly projection?: TProjection
   readonly capability: ActionCapabilityT
   readonly sensitivity: ResourceSensitivityT
   readonly sideEffect: SideEffectClass
@@ -91,6 +97,7 @@ export interface OperationContract<
   TQuery extends z.ZodType | undefined = z.ZodType | undefined,
   TBody extends z.ZodType | undefined = z.ZodType | undefined,
   TResponse extends z.ZodType = z.ZodType,
+  TProjection extends AnyProjectionConfig | undefined = AnyProjectionConfig | undefined,
 > {
   readonly operationId: string
   readonly method: HttpMethod
@@ -105,7 +112,7 @@ export interface OperationContract<
   readonly response: TResponse
   readonly responseStatus: number
   readonly errorResponses: readonly ProblemCodeT[]
-  readonly projection?: AnyProjectionConfig
+  readonly projection?: TProjection
   readonly capability: ActionCapabilityT
   readonly sensitivity: ResourceSensitivityT
   readonly sideEffect: SideEffectClass
@@ -120,7 +127,8 @@ export type AnyOperationContract = OperationContract<
   AnyZodObject | undefined,
   z.ZodType | undefined,
   z.ZodType | undefined,
-  z.ZodType
+  z.ZodType,
+  AnyProjectionConfig | undefined
 >
 
 export class OperationContractError extends Error {
@@ -346,7 +354,12 @@ export const validateOperationContractInput = (
 
   if (input.query !== undefined) assertPublishableSchema('query', input.query, violations)
   if (input.projection !== undefined) {
-    assertPublishableSchema('projection', createQueryInputSchema(input.projection), violations)
+    try {
+      assertPublishableSchema('projection', createQueryInputSchema(input.projection), violations)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      violations.push(`projection schema could not be derived: ${message}`)
+    }
   }
   if (input.body !== undefined) assertPublishableSchema('body', input.body, violations)
   assertPublishableSchema('response', input.response, violations)
@@ -359,9 +372,10 @@ export const defineOperation = <
   TQuery extends z.ZodType | undefined = undefined,
   TBody extends z.ZodType | undefined = undefined,
   TResponse extends z.ZodType = z.ZodType,
+  TProjection extends AnyProjectionConfig | undefined = undefined,
 >(
-  input: OperationContractInput<TParams, TQuery, TBody, TResponse>,
-): OperationContract<TParams, TQuery, TBody, TResponse> => {
+  input: OperationContractInput<TParams, TQuery, TBody, TResponse, TProjection>,
+): OperationContract<TParams, TQuery, TBody, TResponse, TProjection> => {
   const violations = validateOperationContractInput(input)
   if (violations.length > 0) {
     throw new OperationContractError(input.operationId, violations)
@@ -427,6 +441,15 @@ const toFieldErrors = (prefix: string, error: z.ZodError): ProblemFieldErrorT[] 
     message: issue.message,
   }))
 
+export type ResolvedOperationQuery<
+  TQuery extends z.ZodType | undefined,
+  TProjection extends AnyProjectionConfig | undefined,
+> = TQuery extends z.ZodType
+  ? z.infer<TQuery>
+  : TProjection extends AnyProjectionConfig
+    ? ValidatedQueryAst | undefined
+    : undefined
+
 /**
  * Single-source Zod runtime boundary validation (ADR-0012 §7) returning RFC 9457
  * ProblemDetails on any validation failure — zero Ajv or framework dependency.
@@ -436,13 +459,14 @@ export const validateOperationInput = <
   TQuery extends z.ZodType | undefined,
   TBody extends z.ZodType | undefined,
   TResponse extends z.ZodType,
+  TProjection extends AnyProjectionConfig | undefined = undefined,
 >(
-  operation: OperationContract<TParams, TQuery, TBody, TResponse>,
+  operation: OperationContract<TParams, TQuery, TBody, TResponse, TProjection>,
   raw: RawOperationInput,
   correlation?: ProblemCorrelation,
 ): OperationInputValidationResult<
   TParams extends z.ZodType ? z.infer<TParams> : undefined,
-  TQuery extends z.ZodType ? z.infer<TQuery> : undefined,
+  ResolvedOperationQuery<TQuery, TProjection>,
   TBody extends z.ZodType ? z.infer<TBody> : undefined
 > => {
   const fieldErrors: ProblemFieldErrorT[] = []
@@ -459,6 +483,27 @@ export const validateOperationInput = <
     const res = operation.query.safeParse(raw.query)
     if (!res.success) fieldErrors.push(...toFieldErrors('query', res.error))
     else parsedQuery = res.data
+  } else if (operation.projection !== undefined) {
+    if (raw.query !== undefined) {
+      const res = validateQueryAst(operation.projection, raw.query)
+      if (!res.ok) {
+        fieldErrors.push(
+          ...res.errors.map((err) => ({
+            path: err.path === 'query' || err.path.length === 0 ? 'query' : `query.${err.path}`,
+            code: err.code,
+            message: err.message,
+          })),
+        )
+      } else {
+        parsedQuery = res.ast
+      }
+    }
+  } else if (raw.query !== undefined) {
+    fieldErrors.push({
+      path: 'query',
+      code: 'unexpected_query',
+      message: `Operation "${operation.operationId}" (${operation.method}) does not accept query parameters.`,
+    })
   }
   if (operation.body !== undefined) {
     const res = operation.body.safeParse(raw.body)
@@ -487,7 +532,7 @@ export const validateOperationInput = <
     ok: true,
     value: {
       params: parsedParams as TParams extends z.ZodType ? z.infer<TParams> : undefined,
-      query: parsedQuery as TQuery extends z.ZodType ? z.infer<TQuery> : undefined,
+      query: parsedQuery as ResolvedOperationQuery<TQuery, TProjection>,
       body: parsedBody as TBody extends z.ZodType ? z.infer<TBody> : undefined,
     },
   }
