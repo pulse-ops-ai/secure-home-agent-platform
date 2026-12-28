@@ -1,3 +1,5 @@
+import { type IdentityBoundaryStatus } from '../identity/index.js'
+
 export type LifecycleState = 'starting' | 'ready' | 'draining' | 'stopped'
 
 export type CheckStatus = 'ok' | 'unavailable'
@@ -11,7 +13,7 @@ export interface LivenessReport {
 }
 
 export interface BoundaryReadinessSummary {
-  readonly identity: 'unconfigured_placeholder'
+  readonly identity: IdentityBoundaryStatus['mode']
   readonly householdState: 'unconfigured_placeholder' | 'topology_backed_readonly'
   readonly authorization: 'configured' | 'fail_closed_placeholder'
   readonly audit: 'ephemeral_bootstrap_memory'

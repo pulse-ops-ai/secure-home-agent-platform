@@ -5,6 +5,8 @@ import {
   HttpException,
   HttpStatus,
 } from '@nestjs/common'
+import { CorrelationId, type ProblemDetailsT } from '@secure-home/contracts'
+import { isProblemDetails } from '@secure-home/errors'
 import {
   redactSensitiveText,
   type RequestContextStore,
@@ -123,6 +125,44 @@ export class ProblemDetailsFilter implements ExceptionFilter {
     const detail = resolvePublicDetail(exception, status, isHttp)
     const correlationId = resolveCorrelationId(this.contextStore, request)
     const instance = stripQueryString(request.url ?? '/')
+
+    // Preserve canonical @secure-home/contracts RFC 9457 ProblemDetails payloads
+    // thrown by 4xx domain/authentication exceptions without rewriting their
+    // stable URN type, code, or deciding_control fields.
+    if (isHttp && status >= 400 && status < 500) {
+      const rawResponse = exception.getResponse()
+      if (isProblemDetails(rawResponse) && rawResponse.status === status) {
+        const canonical = rawResponse
+        const storeRequestId = this.contextStore.get()?.requestId
+        const resolvedRequestId =
+          canonical.request_id ??
+          (storeRequestId !== undefined && CorrelationId.safeParse(storeRequestId).success
+            ? storeRequestId
+            : undefined)
+        const resolvedCorrelationId =
+          canonical.correlation_id ??
+          (correlationId !== undefined && CorrelationId.safeParse(correlationId).success
+            ? correlationId
+            : undefined)
+
+        const sanitizedCanonical: ProblemDetailsT = {
+          ...canonical,
+          detail: redactSensitiveText(canonical.detail),
+          instance: stripQueryString(canonical.instance ?? instance),
+          ...(resolvedRequestId !== undefined ? { request_id: resolvedRequestId } : {}),
+          ...(resolvedCorrelationId !== undefined ? { correlation_id: resolvedCorrelationId } : {}),
+        }
+
+        const canonicalReply = reply
+          .code(sanitizedCanonical.status)
+          .header('content-type', 'application/problem+json; charset=utf-8')
+        if (sanitizedCanonical.status === 401) {
+          canonicalReply.header('www-authenticate', 'Bearer realm="secure-home"')
+        }
+        canonicalReply.send(sanitizedCanonical)
+        return
+      }
+    }
 
     if (!isHttp || status >= 500) {
       this.logger.error(isHttp ? 'http.request.server_error' : 'http.request.unhandled_error', {

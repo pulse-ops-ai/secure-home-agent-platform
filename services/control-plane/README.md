@@ -42,7 +42,7 @@ Household control plane.
 | Configuration | `src/config/` | Strict Zod validation over `CONTROL_PLANE_*` at boot; rejects unknown namespace keys; no committed secrets |
 | Logging | `src/logging/` | Structured JSON Winston logger via `@secure-home/logging` with `AsyncLocalStorage` request context and key redaction |
 | Health & Readiness | `src/health/` | `GET /health` (liveness) and `GET /ready` (readiness, returns `503` while `starting`/`draining`/`stopped`) |
-| Identity Boundary | `src/identity/` | Fail-closed placeholder (`UnconfiguredIdentityBoundary`); never trusts network position or unverified edge headers |
+| Identity Boundary | `src/identity/` | Fail-closed placeholder by default (`UnconfiguredIdentityBoundary`); explicit `VerifiedIdentityBoundary` & `CallerAuthGuard` for offline asymmetric JWS verification, canonical `HouseholdPrincipal` normalization, and spoofing protection (issue #32) |
 | Household State | `src/household-state/` | Default honest `unavailable` placeholder (`UnconfiguredHouseholdStateBoundary`) plus opt-in topology-backed read-only garage-door state service (`GarageDoorStateService`, `TopologyBackedHouseholdStateBoundary`, `HouseholdStateModule.forLiveAdapter`) and offline executable demo (issues #26, #31) |
 | Home Assistant Read-Only Client (Offline) | `src/home-assistant/` | Strictly isolated offline read-only WebSocket client, opaque `HomeAssistantCredentialBox`, non-admin registry reads (`list_for_display`), and canonical `GarageDoorStateOutcome` normalizer (issue #29); not wired into default bootstrap until U10 / issue #15 |
 | Authorization Port | `src/authorization/` | Separate module; PDP request excludes payloads/commands; `FailClosedAuthorizationPort` denies and audits every denial |
@@ -139,6 +139,47 @@ pnpm --filter @secure-home/control-plane run demo:garage-state
 See [`src/household-state/README.md`](src/household-state/README.md) and
 [`openspec/changes/garage-state-normalization/proposal.md`](../../openspec/changes/garage-state-normalization/proposal.md)
 for details.
+
+### Caller Authentication (`src/identity/`)
+
+The caller authentication module (GitHub issue #32) implements B3 offline
+asymmetric JWS verification, canonical `HouseholdPrincipal` normalization,
+delegation handling, header-spoofing protection, and zero-leak RFC 9457
+authentication failures while keeping default control-plane startup fail-closed
+(`UnconfiguredIdentityBoundary`) and respecting unresolved decisions
+[U2](../../docs/architecture/unresolved-decisions.md#u2) and
+[U3](../../docs/architecture/unresolved-decisions.md#u3) (no L6 internal
+identity envelope minting, no live Keycloak/JWKS fetches, and no authorization
+decisions):
+
+- **Header spoofing guard (`spoofing-guard.ts`):** Rejects untrusted
+  client-supplied internal/edge identity headers (`x-platform-edge-*`,
+  `x-forwarded-user`, `x-auth-request-*`, `x-authenticated-*`, `x-principal-*`,
+  `x-actor-*`, `x-secure-home-*`, etc.) fail-closed even alongside a valid
+  Bearer credential, and enforces strict single-header `Authorization: Bearer`
+  extraction.
+- **Offline asymmetric JWS verifier (`token-verifier.ts`):** Verifies compact
+  JWS credentials with Node's built-in `node:crypto` (`EdDSA`, `RS256` >= 2048
+  bits, `ES256` IEEE P1363) against explicit configured trusted keys (`kid` +
+  algorithm binding), rejecting `alg: "none"`, `HS*` algorithm confusion,
+  embedded key headers (`jwk`/`jku`/`x5u`), prototype keys, duplicate JSON
+  keys, and invalid temporal/audience/issuer claims.
+- **Canonical principal normalization (`principal-normalizer.ts`):** Maps
+  verified claims into `@secure-home/contracts` `HouseholdPrincipal` strictly
+  from configured trusted client rules (`azp`/`client_id`) rather than caller
+  self-assertion or username heuristics, keeping `sub` and RFC 8693 `act.sub`
+  strictly distinct and requiring explicit autonomous attribution for agents
+  ([ADR-0004](../../docs/decisions/ADR-0004-treat-agents-as-clients.md)).
+- **Verified boundary & HTTP guard (`verified-identity.boundary.ts`):**
+  Provides `VerifiedIdentityBoundary`, `CallerAuthGuard`, correlation context
+  extraction, and zero-leak RFC 9457 `ProblemDetails` (`authentication.required`,
+  `authentication.invalid`, `authentication.expired`) via
+  [`@secure-home/errors`](../../packages/errors/), alongside an ephemeral
+  in-memory synthetic issuer (`test-issuer.ts`) for local development and tests.
+
+See [`src/identity/README.md`](src/identity/README.md) for details and
+[`openspec/changes/caller-authentication/`](../../openspec/changes/caller-authentication/proposal.md)
+for the governing specification and assurance plan.
 
 ## What does not belong here
 
