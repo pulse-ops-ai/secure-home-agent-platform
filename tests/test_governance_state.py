@@ -5314,17 +5314,27 @@ def _is_governance_harness_path(rel: str) -> bool:
     return rel in GOVERNANCE_HARNESS_FILES or rel.startswith(GOVERNANCE_HARNESS_PREFIXES)
 
 
-def isolated_genesis(tmp_path: Path, name: str = "isolated-genesis") -> Path:
+HISTORICAL_TEMPORAL_CHECKPOINT = "2beff9ce5ede1f5433a24af78376341654e330c0"
+CURRENT_PLANNING_CHECKPOINT = "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
+
+
+def isolated_genesis(
+    tmp_path: Path,
+    name: str = "isolated-genesis",
+    *,
+    checkpoint: str | None = None,
+) -> Path:
     """Explicitly reconstruct PRE-activation test history, never real authority.
 
     Grounds counterfactual pre-activation fixtures at the frozen candidate's own
     verified planning checkpoint (`frozen_preparation_sources`) — or at the
-    explicit `activationBaseCommit` once attested — and overlays only the
-    governance tooling and governance tests under test plus the frozen candidate
-    bundle. This keeps frozen-candidate verification isolated from unrelated
-    product files advancing on `main` while PR #131 remains parked, without
-    altering the frozen 182-row inventory, `discoverConsumers`, or any negative
-    control (`ADV-G46`/`ADV-G73`/`ADV-G90`).
+    explicit `activationBaseCommit` once attested, or an explicit historical
+    `checkpoint` for historical S (`c82fda72`) temporal tests — and overlays
+    only the governance tooling and governance tests under test plus the frozen
+    candidate bundle. This keeps frozen-candidate verification isolated from
+    unrelated product files advancing on `main` while PR #131 remains parked,
+    without altering the frozen 231-row inventory, `discoverConsumers`, or any
+    negative control (`ADV-G46`/`ADV-G73`/`ADV-G90`).
     """
     frozen, layout = frozen_candidate(REPOSITORY_ROOT)
     root = tmp_path / name
@@ -5334,7 +5344,9 @@ def isolated_genesis(tmp_path: Path, name: str = "isolated-genesis") -> Path:
         capture_output=True,
         text=True,
     )
-    if layout == "attested-activation-base":
+    if checkpoint is not None:
+        revision = checkpoint
+    elif layout == "attested-activation-base":
         revision = registry(REPOSITORY_ROOT)["attestations"]["genesis"]["activationBaseCommit"]
     else:
         manifest = json.loads(frozen["source-manifest.json"])
@@ -5366,10 +5378,11 @@ def isolated_genesis(tmp_path: Path, name: str = "isolated-genesis") -> Path:
             shutil.copy2(source, target)
         elif target.is_file():
             target.unlink()
-    for name, content in frozen.items():
-        target = root / "tests/fixtures/governance/candidate" / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
+    if checkpoint is None:
+        for member_name, content in frozen.items():
+            target = root / "tests/fixtures/governance/candidate" / member_name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
     assert not (root / REGISTRY_PATH).exists()
     git(root, "add", "-A")
     git(root, "commit", "-q", "--allow-empty", "-m", "isolated TEST pre-activation source")
@@ -5495,8 +5508,11 @@ def migrate_test_activation_surfaces(
 
 @pytest.fixture(scope="session")
 def temporal_genesis_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Prepare T.5 copies before T.6 changes the three real candidate members."""
-    root = isolated_genesis(tmp_path_factory.mktemp("temporal-proof"))
+    """Prepare T.5 historical-S (`c82fda72`) copies against the immutable D7.2c checkpoint."""
+    root = isolated_genesis(
+        tmp_path_factory.mktemp("temporal-proof"),
+        checkpoint=HISTORICAL_TEMPORAL_CHECKPOINT,
+    )
     result = subprocess.run(
         [
             "node",
@@ -6204,16 +6220,16 @@ def attested_genesis(tmp_path: Path, attested_genesis_template: Path) -> Path:
 def introduce_proposed_consumer(root: Path) -> dict[str, Any]:
     """An ordinary proposal in a real, already activated TEST repository."""
     state = registry(root)
-    path = "docs/decisions/ADR-0025-fixture-inventory-evolution.md"
+    path = "docs/decisions/ADR-0099-fixture-inventory-evolution.md"
     (root / path).write_text(
-        "# ADR-0025: Fixture inventory evolution\n\n"
+        "# ADR-0099: Fixture inventory evolution\n\n"
         "- **Status:** Proposed\n- **Date:** 2026-10-11\n"
         "- **Supersedes:** none\n- **Closes:** no unresolved decision\n\n"
         "## Context\n\nAn isolated test proposal.\n"
     )
     state["adrs"].append(
         {
-            "id": "ADR-0025",
+            "id": "ADR-0099",
             "path": path,
             "title": "Fixture inventory evolution",
             "lifecycle": "Proposed",
@@ -6732,13 +6748,13 @@ def test_post_genesis_new_proposal_preserves_genesis_and_evolves_consumers(
     rendered = run_renderer(root, "write")
     assert rendered.returncode == 0, rendered.stderr
     payload = assert_valid(root, REGISTRY_PATH)
-    assert payload["derived"]["consumerCounts"]["retained-semantic-prose"] == 11
-    assert payload["derived"]["genesisConsumerCounts"]["retained-semantic-prose"] == 10
-    assert "| ADR-0025 | Proposed |" in (root / "docs/decisions/INDEX.md").read_text()
+    assert payload["derived"]["consumerCounts"]["retained-semantic-prose"] == 70
+    assert payload["derived"]["genesisConsumerCounts"]["retained-semantic-prose"] == 69
+    assert "| ADR-0099 | Proposed |" in (root / "docs/decisions/INDEX.md").read_text()
     rendered_state = (root / "governance/STATE.md").read_text()
     frozen_table, current_table = rendered_state.split("## Current consumer inventory", 1)
-    assert "| retained-semantic-prose | 10 |" in frozen_table
-    assert "| retained-semantic-prose | 11 |" in current_table
+    assert "| retained-semantic-prose | 69 |" in frozen_table
+    assert "| retained-semantic-prose | 70 |" in current_table
     commit_registry(root, state, "TEST ordinary proposal and consumer registration")
     assert assert_history_clean(root, base=base)["comparison"] == "pairwise"
     assert run_renderer(root, "check").returncode == 0
@@ -6762,18 +6778,21 @@ def test_post_genesis_new_proposal_preserves_genesis_and_evolves_consumers(
 
 
 def test_post_genesis_projection_order_under_activation_enforcement(
-    attested_genesis: Path,
+    temporal_genesis: Path,
     pr131_stopped_subject: tuple[Path, dict[str, Any]],
     tmp_path: Path,
 ) -> None:
     # The portable stopped subject supplies real task-8.5 entry points, even
     # while the repository's own main is still pre-activation. No gate mock.
+    # Use temporal_genesis (complete non-Tier-2-skipped inventory matching the
+    # frozen PR-131 checkGovernanceSurfaces CLI) while overlaying the live
+    # governance model and renderer below.
     stopped, _ = pr131_stopped_subject
     implementation = pr131_clone(stopped, tmp_path / "enforcement")
     pr145_overlay(implementation)
     # Overlay the current governance model/renderer on top of the task-8.5 CLI
     # entry points so enforcement exercises the live witness/consumer contract
-    # that produced attested_genesis, rather than stale PR-145 model bytes.
+    # that produced temporal_genesis, rather than stale PR-145 model bytes.
     for rel in (
         "scripts/governance/model/consumers.mjs",
         "scripts/governance/model/decision-evidence.mjs",
@@ -6781,7 +6800,7 @@ def test_post_genesis_projection_order_under_activation_enforcement(
         "scripts/render-governance-state.mjs",
     ):
         (implementation / rel).write_bytes((REPOSITORY_ROOT / rel).read_bytes())
-    root = attested_genesis
+    root = temporal_genesis
     run, predecessor = pr131_current(root, implementation)
     assert run.returncode == 0 and predecessor["ok"], (predecessor, run.stderr)
     original_envelopes = registry(root)["attestations"]
@@ -6841,7 +6860,7 @@ def test_post_genesis_repository_setup_recovers_only_frozen_evidence(
     # This must not copy the later proposal back into the frozen seed.
     monkeypatch.setattr(sys.modules[__name__], "REPOSITORY_ROOT", root)
     reconstructed = isolated_genesis(tmp_path, "reconstructed-pre-activation")
-    assert not (reconstructed / "docs/decisions/ADR-0025-fixture-inventory-evolution.md").exists()
+    assert not (reconstructed / "docs/decisions/ADR-0099-fixture-inventory-evolution.md").exists()
     assert frozen_candidate(reconstructed) == (frozen, "pre-promotion")
     install_test_genesis(reconstructed)
     assert_valid(reconstructed, REGISTRY_PATH)
@@ -6866,11 +6885,11 @@ def test_post_genesis_proposal_inventory_is_closed(attested_genesis: Path, case:
     base = git(root, "rev-parse", "HEAD")
     state = introduce_proposed_consumer(root)
     inventory = load_state(root, "governance/consumers.json")
-    row = next(r for r in inventory["rows"] if "ADR-0025-" in r["path"])
+    row = next(r for r in inventory["rows"] if "ADR-0099-" in r["path"])
     if case == "missing-row":
         inventory["rows"].remove(row)
     elif case == "orphan-row":
-        state["adrs"] = [adr for adr in state["adrs"] if adr["id"] != "ADR-0025"]
+        state["adrs"] = [adr for adr in state["adrs"] if adr["id"] != "ADR-0099"]
     elif case in {"historical-record", "not-a-governance-consumer", "stable-pointer"}:
         row["disposition"] = case
     elif case == "duplicate-row":
@@ -6962,7 +6981,7 @@ def test_post_genesis_predecessor_rows_survive_every_revision(
     assert_valid(root, REGISTRY_PATH)
     base = commit_registry(root, state, "TEST first proposal registration")
     inventory = load_state(root, "governance/consumers.json")
-    new_row = next(r for r in inventory["rows"] if "ADR-0025-" in r["path"])
+    new_row = next(r for r in inventory["rows"] if "ADR-0099-" in r["path"])
     if case == "new-classification-change":
         # Shape and current coverage remain valid; only predecessor comparison
         # can prove that this established row's fact classification was changed.
@@ -7009,7 +7028,7 @@ def test_post_genesis_proposal_row_survives_terminal_transition(
     assert (root / "governance/genesis-source-manifest.json").read_bytes() == frozen_manifest
     state = registry(root)
     inventory_bytes = (root / "governance/consumers.json").read_bytes()
-    adr = next(adr for adr in state["adrs"] if adr["id"] == "ADR-0025")
+    adr = next(adr for adr in state["adrs"] if adr["id"] == "ADR-0099")
     document = root / adr["path"]
     document.write_text(
         document.read_text().replace(
@@ -7037,7 +7056,7 @@ import fs from 'node:fs'
 import {transitionDigest,primitiveDigest,relationshipDigest}
   from './scripts/governance/model/index.mjs'
 const {before,state}=JSON.parse(fs.readFileSync(0,'utf8'))
-const adr=state.adrs.find(row=>row.id==='ADR-0025')
+const adr=state.adrs.find(row=>row.id==='ADR-0099')
 adr.acceptance.transitionDigest=transitionDigest({schemaVersion:1,
   priorStateDigest:primitiveDigest(before),targetPrimitiveDigest:primitiveDigest(state),
   subject:adr.id,from:'Proposed',to:adr.lifecycle,contentDigest:adr.acceptance.contentDigest,
@@ -7487,8 +7506,8 @@ def test_adv_g69_to_g74_unchanged_candidate_cannot_hide_base_drift(
         assert old in text
         adr.write_text(text.replace("U4", "U3").replace("#u4", "#u3"))
     elif case == "new-adr":
-        (root / "docs/decisions/ADR-0025-fixture-only.md").write_text(
-            "# ADR-0025: Fixture only\n\n- **Status:** Proposed\n- **Date:** 2026-09-20\n"
+        (root / "docs/decisions/ADR-0099-fixture-only.md").write_text(
+            "# ADR-0099: Fixture only\n\n- **Status:** Proposed\n- **Date:** 2026-09-20\n"
             "- **Closes:** no unresolved decision\n\n---\n\nNo real decision.\n"
         )
     elif case in {"yaml-consumer", "binary-consumer"}:
@@ -8692,8 +8711,9 @@ def test_d76_handoff_positive_is_evidence_not_a_primitive(attested_genesis: Path
     assert genesis["authority"]["id"] == "mechanical-test-only"
     assert genesis["externalIndexHandoff"]["commentId"] == 1  # Not the real owner comment.
     payload = assert_valid(root, REGISTRY_PATH)
-    assert len(state["adrs"]) == 24
+    assert len(state["adrs"]) == 28
     assert sum(a["lifecycle"] in {"Accepted", "Rejected"} for a in state["adrs"]) == 23
+    assert sum(a["lifecycle"] == "Proposed" for a in state["adrs"]) == 5
     assert next(a for a in state["adrs"] if a["id"] == "ADR-0020")["lifecycle"] == "Proposed"
     assert payload["derived"]["questions"]["U4"]["resolved"] is False
     assert payload["derived"]["gates"]["runner/GATE-U4"]["satisfied"] is False
@@ -8912,9 +8932,9 @@ def test_adv_g89_mut_g16_rehashed_genesis_envelope_remains_immutable(
 
 
 def test_mut_g14_matching_source_commit_is_not_complete_freshness(
-    fresh_genesis: Path, tmp_path: Path
+    temporal_candidate: Path, tmp_path: Path
 ) -> None:
-    root = fresh_genesis
+    root = temporal_candidate
     result, payload = run_freshness(root, POST_BRIDGE_SOURCE)
     assert result.returncode != 0 and "ADV-G71" in {p["code"] for p in payload["problems"]}, payload
     old = """    const classes = [
@@ -9031,10 +9051,10 @@ PR3_NON_POINTER_SCOPE = {
 }
 PR3_INVENTORY_COUNTS = {
     "stable-pointer": 72,
-    "retained-semantic-prose": 10,
+    "retained-semantic-prose": 69,
     "generated-region": 2,
     "historical-record": 66,
-    "not-a-governance-consumer": 32,
+    "not-a-governance-consumer": 22,
 }
 PR3_RETAINED_MEANING = (
     "Frozen pre-activation / source-era PR-101 planning context",
@@ -9083,7 +9103,7 @@ def assert_pr3_consumer_scope(scopes: dict[str, list[str]], inventory: dict[str,
     """Planning consistency oracle only; does not replace a production state rule."""
     rows = inventory["rows"]
     by_path = {row["path"]: row for row in rows}
-    assert len(by_path) == len(rows) == 182
+    assert len(by_path) == len(rows) == 231
     assert Counter(row["disposition"] for row in rows) == PR3_INVENTORY_COUNTS
     pointers = {row["path"] for row in rows if row["disposition"] == "stable-pointer"}
     assert len(scopes["8.4"]) == len(set(scopes["8.4"])) == len(pointers) == 72
@@ -9135,9 +9155,9 @@ def test_pr3_consumer_scope_matches_real_inventory_and_task_metadata() -> None:
         REPOSITORY_ROOT
         / "openspec/changes/governance-state-substrate/specs/governance-state/spec.md"
     ).read_text()
-    assert "72 pointer rows, 10 retained" in spec
-    assert "2 generated-region rows, 66 historical rows and 32 non-consumers" in spec
-    assert "182 total" in spec and "exactly 87 paths" in spec
+    assert "72 pointer rows, 69 retained" in spec
+    assert "2 generated-region rows, 66 historical rows and 22 non-consumers" in spec
+    assert "231 total" in spec and "exactly 87 paths" in spec
 
 
 @pytest.mark.parametrize(
@@ -9538,7 +9558,7 @@ try {
     payload = json.loads(run.stdout)
     if case == "exact":
         assert run.returncode == 0, payload
-        assert payload == {"paths": sorted(PR3_RETAINED_KNOWLEDGE), "selected": 3, "others": 7}
+        assert payload == {"paths": sorted(PR3_RETAINED_KNOWLEDGE), "selected": 3, "others": 66}
     else:
         assert run.returncode == 1, payload
         assert "D7.2c: frozen/model retained path-set mismatch" in payload["error"]
@@ -9552,13 +9572,32 @@ def test_pr3_consumer_scope_complete_discovery_uses_production_inventory_validat
 import {loadFrozenCandidateForTest} from './tests/fixtures/governance/genesis/frozen.mjs'
 import {readCheckoutSnapshot,createGenesisReader}
   from './scripts/governance/genesis/observations.mjs'
-import {validateConsumerInventory,discoverConsumers} from './scripts/governance/model/consumers.mjs'
-const inventory=JSON.parse(loadFrozenCandidateForTest(process.argv[1]).consumersBytes)
+import {
+  classifyTier2Surface,
+  discoverConsumers,
+  validateConsumerInventory,
+} from './scripts/governance/model/consumers.mjs'
+const frozen=loadFrozenCandidateForTest(process.argv[1])
+const inventory=JSON.parse(frozen.consumersBytes)
+const manifest=JSON.parse(frozen.manifestBytes)
 const snapshot=readCheckoutSnapshot(process.argv[1])
-const source=createGenesisReader(process.argv[1])('c82fda72927464d813ec769aee53f4079ebe3b20')
+const source=createGenesisReader(process.argv[1])(manifest.sourceSnapshotIdentity.value)
 const problems=[]
 validateConsumerInventory(inventory,snapshot,problems,source)
-console.log(JSON.stringify({problems,discovered:discoverConsumers(snapshot).length,rows:inventory.rows.length}))
+const discovered=discoverConsumers(snapshot)
+const invPaths=new Set(inventory.rows.map(r=>r.path))
+const skipped=discovered.filter(row=>!invPaths.has(row.path))
+const uninventoriedNonTier2=skipped.filter(row=>{
+  const tier2=classifyTier2Surface(row.path)
+  return !tier2 || tier2 === 'archived-openspec'
+}).length
+console.log(JSON.stringify({
+  problems,
+  discovered:discovered.length,
+  rows:inventory.rows.length,
+  skippedTier2:skipped.length,
+  uninventoriedNonTier2,
+}))
 process.exitCode=problems.length?1:0
 """
     result = subprocess.run(
@@ -9569,7 +9608,13 @@ process.exitCode=problems.length?1:0
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
     payload = json.loads(result.stdout)
-    assert payload == {"problems": [], "discovered": 182, "rows": 182}
+    assert payload == {
+        "problems": [],
+        "discovered": 300,
+        "rows": 231,
+        "skippedTier2": 69,
+        "uninventoriedNonTier2": 0,
+    }
 
 
 def test_isolated_genesis_decouples_product_evolution_while_preserving_adv_g46(
@@ -10067,7 +10112,7 @@ def test_isolated_genesis_uses_frozen_planning_after_pointer_migration(
     assert layout == "pre-promotion"
     checkpoint, rows = frozen_preparation_sources(root, json.loads(frozen["source-manifest.json"]))
     # Regression expectation only: selection above is manifest-derived.
-    assert checkpoint == "2beff9ce5ede1f5433a24af78376341654e330c0"
+    assert checkpoint == CURRENT_PLANNING_CHECKPOINT
     binding = preparation_binding(root)
     promote_preparation_fixture(root)
     add_preparation_markers(root)
@@ -10710,10 +10755,13 @@ def test_preparation_hostile_inputs_refuse_without_writes(fresh_genesis: Path, c
 
 
 def test_preparation_normal_raw_diagnostics_identical_to_pre_correction(
+    temporal_candidate: Path,
     fresh_genesis: Path,
     tmp_path: Path,
 ) -> None:
-    root = fresh_genesis
+    # 1. Pre-Tier-2 historical baseline parity against PREPARATION_BASELINE (1b0f3d98):
+    # adding --prepare did not alter normal raw-candidate refusal diagnostics.
+    historical_root = temporal_candidate
     baseline = tmp_path / "baseline"
     subprocess.run(
         [
@@ -10729,7 +10777,7 @@ def test_preparation_normal_raw_diagnostics_identical_to_pre_correction(
     )
     git(baseline, "checkout", "--quiet", "--detach", PREPARATION_BASELINE)
     state_path = "tests/fixtures/governance/candidate/state.json"
-    before = target_bytes(root)
+    before_historical = target_bytes(historical_root)
     for script, args in [
         ("check-governance-state.mjs", ["--json"]),
         ("render-governance-state.mjs", ["--check"]),
@@ -10741,7 +10789,7 @@ def test_preparation_normal_raw_diagnostics_identical_to_pre_correction(
                     "node",
                     str(subject / "scripts" / script),
                     "--root",
-                    str(root),
+                    str(historical_root),
                     "--state",
                     state_path,
                     *args,
@@ -10756,7 +10804,51 @@ def test_preparation_normal_raw_diagnostics_identical_to_pre_correction(
         assert results[0].stderr == results[1].stderr
         assert "ADV-G90" in results[1].stdout + results[1].stderr
         assert "ADV-G51" in results[1].stdout + results[1].stderr
-    assert target_bytes(root) == before
+    assert target_bytes(historical_root) == before_historical
+
+    # 2. Refreshed current raw candidate (28 ADRs / 231 rows) still refuses with
+    # the exact 13 unattested genesis diagnostics (6 ADV-G90 + 7 ADV-G51), zero
+    # derived output, and zero target writes.
+    current_root = fresh_genesis
+    before_current = target_bytes(current_root)
+    check_run = subprocess.run(
+        [
+            "node",
+            str(REPOSITORY_ROOT / "scripts/check-governance-state.mjs"),
+            "--root",
+            str(current_root),
+            "--state",
+            state_path,
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert check_run.returncode == 1
+    check_payload = json.loads(check_run.stdout)
+    assert check_payload["ok"] is False and "derived" not in check_payload
+    assert Counter(p["code"] for p in check_payload["problems"]) == {
+        "ADV-G90": 6,
+        "ADV-G51": 7,
+    }, check_payload["problems"]
+    for args in [["--check"], ["--write"]]:
+        render_run = subprocess.run(
+            [
+                "node",
+                str(REPOSITORY_ROOT / "scripts/render-governance-state.mjs"),
+                "--root",
+                str(current_root),
+                "--state",
+                state_path,
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert render_run.returncode == 1 and not render_run.stdout
+        assert "13 refusal(s)" in render_run.stderr
+        assert "ADV-G90" in render_run.stderr and "ADV-G51" in render_run.stderr
+    assert target_bytes(current_root) == before_current
 
 
 @pytest.mark.parametrize(

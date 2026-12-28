@@ -23,7 +23,7 @@
           "class": "local-git-commit",
           "value": "3bb454d5efc0ff9a7a4be834993863eff9fd2978"
         },
-        "transitionDigest": "510a791f0250f75cde707b886fdbb746888a6b9cb7befe69530232be5c8c6ab4"
+        "transitionDigest": "4474c16506127ceb39a07c78169f587bc4b761de22aa8e6175e3de3ad93baa8c"
       }
     },
     {
@@ -48,7 +48,7 @@
           "class": "local-git-commit",
           "value": "3bb454d5efc0ff9a7a4be834993863eff9fd2978"
         },
-        "transitionDigest": "7117d9b65bed10d8819d23f27c62b62406734228a6897bb99f215e41cd45d8ee"
+        "transitionDigest": "f532b24e102d9cb3750d3a3f348d3104dd9b8a5b10fd91f0e85a515e10b3cbeb"
       }
     },
     {
@@ -73,7 +73,7 @@
           "class": "local-git-commit",
           "value": "3bb454d5efc0ff9a7a4be834993863eff9fd2978"
         },
-        "transitionDigest": "fc7df8cbf041e659e1412cfd3da30eabcbdf4e7297c545b99060265d5e7f2313"
+        "transitionDigest": "e79b92118316f9b95a772eb07a5b121c395ab8a67e9a731d9322823bea875ac6"
       }
     },
     {
@@ -98,7 +98,7 @@
           "class": "local-git-commit",
           "value": "3bb454d5efc0ff9a7a4be834993863eff9fd2978"
         },
-        "transitionDigest": "a49f71d0a9beb3bedc8f9d0dbe98f50d803d8eb5b47a30357da63388af38213d"
+        "transitionDigest": "a60556e58d3b8a77f3c2a6d32eaa28a1d98fd217716acc7f78b8eb26023c2b19"
       }
     },
     {
@@ -123,7 +123,7 @@
           "class": "local-git-commit",
           "value": "3bb454d5efc0ff9a7a4be834993863eff9fd2978"
         },
-        "transitionDigest": "c713e0d95ceb271a3f67ea71953ac269d681b036b2f2620f2d9fbcfbf17e90df"
+        "transitionDigest": "a62d881f958d97810fb8bdd05f9d40a397f0dd3a948140aa6c1166fe49c9029a"
       }
     },
     {
@@ -148,7 +148,7 @@
           "class": "local-git-commit",
           "value": "3bb454d5efc0ff9a7a4be834993863eff9fd2978"
         },
-        "transitionDigest": "b3241eedf81f287d64ac0cb35565ae94c1d6679259e3981e5a79c4b202893a0c"
+        "transitionDigest": "56f5025826162d4b3958d975993beb460cbc80511258f00d020ed4e89a1bc5be"
       }
     },
     {
@@ -173,7 +173,7 @@
           "class": "local-git-commit",
           "value": "3bb454d5efc0ff9a7a4be834993863eff9fd2978"
         },
-        "transitionDigest": "3f683a85e6a7f961199b930b9f547774048c0db8bcbd2f79d1d72a1c3c83f587"
+        "transitionDigest": "14e82dc33065b40a8c292f7d3a8c3b8fd3f6fa7d110bb9b22a482dc6e2fe2768"
       }
     },
     {
@@ -198,7 +198,7 @@
           "class": "local-git-commit",
           "value": "3bb454d5efc0ff9a7a4be834993863eff9fd2978"
         },
-        "transitionDigest": "851a3dd438d40dadef3e117f6167dc74b9f5515c7566c63b024974a48f844ce4"
+        "transitionDigest": "e12ceb8ee0c57f673a2fed7ef31a18db0c1815c1ddaac93fe7bc8b4cfae4350c"
       }
     },
     {
@@ -223,7 +223,7 @@
           "class": "local-git-commit",
           "value": "3bb454d5efc0ff9a7a4be834993863eff9fd2978"
         },
-        "transitionDigest": "c1270bf372b5fa8830b52168d5f47ec94b34c821784deea18bec16c081682dfd"
+        "transitionDigest": "62a3d2f3663a66646ada4f82defea6475fd1b3291b75348a20abe467bd644abe"
       }
     },
     {
@@ -248,7 +248,7 @@
           "class": "local-git-commit",
           "value": "3bb454d5efc0ff9a7a4be834993863eff9fd2978"
         },
-        "transitionDigest": "36418dfb37cb611ebb24e5b0776031846d34f59bad08e36adacf8f24eb6193a8"
+        "transitionDigest": "e7ff1d47194903f47fb478232a56fa2b09b39de2461623f4d4727bf6766b61ea"
       }
     },
     {
@@ -273,7 +273,7 @@
           "class": "local-git-commit",
           "value": "3bb454d5efc0ff9a7a4be834993863eff9fd2978"
         },
-        "transitionDigest": "e434426a4f6257374d0aff67f71147d5cdaf680d8409b0ffe92ea54277955cd8"
+        "transitionDigest": "bcbe602d4465a291b8bceb1f04f2507ea138259b1773386f9af0b7ded86e7d42"
       }
     },
     {
@@ -298,7 +298,7 @@
           "class": "local-git-commit",
           "value": "05e88a4dfbfcf0e2c09ac3d2790cb62c6ff7d522"
         },
-        "transitionDigest": "6fda27623790e087cb179eeaa3d99725e5ef962e356b458b29115ee025567b4d"
+        "transitionDigest": "fe486d06686e453a41df4e59c1c4f77b41d84a62b70a96037a5368666d82fda2"
       }
     },
     {
@@ -323,7 +323,7 @@
           "class": "local-git-commit",
           "value": "d18a1e2e4ff06383a34daf9ffafc961770299b55"
         },
-        "transitionDigest": "b5234eb4fbcbc8d7a27cbbef64be28339fe285cfea4ceaabd95a756f6dfe1ef2"
+        "transitionDigest": "65b0cb8c33e9eefdffe459363ea89b1c42685bd87fd5fcba55adf889cba97f56"
       }
     },
     {
@@ -348,7 +348,7 @@
           "class": "local-git-commit",
           "value": "f8eb78412fe0ae01442b0ba05696e01cb869222d"
         },
-        "transitionDigest": "e21a14fc674b6e2774a41875b82ce85d560e9a8459c9691ca2e8105954415c3b"
+        "transitionDigest": "4fbe19a7243167dc4b3c22248259a6e294a1baaed798a8e82243fcde4e7ff811"
       }
     },
     {
@@ -373,7 +373,7 @@
           "class": "local-git-commit",
           "value": "a5cc2a739bd9602e30376400a46ebf7b5bab10f1"
         },
-        "transitionDigest": "7eb0e32768581fd150d7433b7f4604f70223ab8a91e1f01494bda9f6e4e6d7ca"
+        "transitionDigest": "437b339939fe497bf456c872dd02ad59f6d226a6962f08e127bb3e9b932c0376"
       }
     },
     {
@@ -398,7 +398,7 @@
           "class": "local-git-commit",
           "value": "308177b84081be9afb7760b66ec1955db2558535"
         },
-        "transitionDigest": "923217816f8f3257e36761c4c9c4ef355aac96614d2fa00162de37ab8ee38d94"
+        "transitionDigest": "b1e7a849bba26d67b5c7a320724f5d2e02b8ad5b1ad217a1114ee131e7fc8c6b"
       }
     },
     {
@@ -423,7 +423,7 @@
           "class": "local-git-commit",
           "value": "0b2be16b7d5b8c852f33375cd4bd90329fa405a4"
         },
-        "transitionDigest": "28d1df289636fe12a4f0c40fe94f60afb98958dceab9ca0b15ffe8cfea7590c5"
+        "transitionDigest": "fa1f6c534575b8f2292ff1397b92ba086b6afadf49e7dc031d0a3a1c6f8704a3"
       }
     },
     {
@@ -448,7 +448,7 @@
           "class": "local-git-commit",
           "value": "4c3c421a8d0731a7b333c06ed7c99d5c6b1fa0bd"
         },
-        "transitionDigest": "c913fe24f5a708574248eebb9f0ce418381f578750d6d827c9dabdcbc05e52cf"
+        "transitionDigest": "e969b3c1a43811c9ae90ad86e4b556c5c301b0b09b5c5b5aa775a36bcf980ad4"
       }
     },
     {
@@ -473,7 +473,7 @@
           "class": "local-git-commit",
           "value": "f18c8797952ebb046211cebefad01b4f18b1b631"
         },
-        "transitionDigest": "04f443a3a4043c5fff9061697ad066e918de70bd9f2acf1e4f4a2aaf8cec36c0"
+        "transitionDigest": "2cff654f2a8ee7c5949215d28bdbf8ed7ee1d1aec0d7880d8f8c181975bdd579"
       }
     },
     {
@@ -508,7 +508,7 @@
           "class": "local-git-commit",
           "value": "7d7ac5488bfe390434958b4fd18525d4b13efafd"
         },
-        "transitionDigest": "5f1aeabb0956bad36e456d5ae192b5b6e906e73c7f7591b80bc7e30a42b9defe"
+        "transitionDigest": "66a5485fc25c0356ed520b7d54ff50ce2bcf6d308bdea6cd346aecfe91976bcd"
       }
     },
     {
@@ -533,7 +533,7 @@
           "class": "local-git-commit",
           "value": "4334a7b040b14911b7b0894aeb14717b0418ee84"
         },
-        "transitionDigest": "28c8187f12e8dc5a62cc69a65fe9fd3d761f78a8e6c29a346dc37c3c0fe6cfde"
+        "transitionDigest": "e33c1dd2aadce73387ac704926ec9c889026b1621dc1f2f26897eed7f137062b"
       }
     },
     {
@@ -558,7 +558,7 @@
           "class": "local-git-commit",
           "value": "fc7d44ff48de015afd14faa7836fe11c58c457aa"
         },
-        "transitionDigest": "2f3058fa803f13ca2d10c9c0e51c505d907f9d37178fe8d7a14ea340378830c1"
+        "transitionDigest": "0a16123c00f44490c8a8a61602478ff9a2039065c238288660e326fe07464cda"
       }
     },
     {
@@ -583,8 +583,48 @@
           "class": "local-git-commit",
           "value": "fc7d44ff48de015afd14faa7836fe11c58c457aa"
         },
-        "transitionDigest": "5127b772a0a714be9f8e87acef82c13695c4940b531c09599788f1c25b0ab1db"
+        "transitionDigest": "0f853a06110bd8ee64009ed3ea83959ef5abf444bd9efade648b1a80ed87f4b9"
       }
+    },
+    {
+      "id": "ADR-0025",
+      "path": "docs/decisions/ADR-0025-select-home-assistant-credential-strategy.md",
+      "title": "Select Home Assistant credential strategy",
+      "lifecycle": "Proposed",
+      "proposedOn": "2026-12-28",
+      "resolves": ["U10"],
+      "supersedes": [],
+      "acceptance": null
+    },
+    {
+      "id": "ADR-0026",
+      "path": "docs/decisions/ADR-0026-choose-household-openfga-topology.md",
+      "title": "Choose a dedicated local-first Pi OpenFGA runtime and store for household authorization",
+      "lifecycle": "Proposed",
+      "proposedOn": "2026-12-28",
+      "resolves": ["U8"],
+      "supersedes": [],
+      "acceptance": null
+    },
+    {
+      "id": "ADR-0027",
+      "path": "docs/decisions/ADR-0027-select-agent-run-workload-identity.md",
+      "title": "Select short-lived, run-scoped workload identity for agent runs",
+      "lifecycle": "Proposed",
+      "proposedOn": "2026-12-28",
+      "resolves": ["U2"],
+      "supersedes": [],
+      "acceptance": null
+    },
+    {
+      "id": "ADR-0028",
+      "path": "docs/decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md",
+      "title": "Manage Home Assistant Container lifecycle on `home-agent-pi` under a two-stage governance boundary",
+      "lifecycle": "Proposed",
+      "proposedOn": "2026-12-28",
+      "resolves": [],
+      "supersedes": [],
+      "acceptance": null
     }
   ],
   "questions": [
@@ -724,7 +764,7 @@
         "completionPolicy": "reviewed-delivery-v1",
         "completion": {
           "type": "genesis-historical-completion-v1",
-          "digest": "fdfe5155ba49c9c51b41ff3f9021fa6214aa0881c89ea1758bb36862682df056",
+          "digest": "fa71b85f9475400a0a81989884edd2dc4f7d7b0687c51ec30d24d903fb23eacf",
           "evidence": {
             "archivedOpenSpec": {
               "activeRoot": "openspec/changes/runner-domain-contracts",
@@ -809,7 +849,7 @@
         "completionPolicy": "reviewed-delivery-v1",
         "completion": {
           "type": "genesis-historical-completion-v1",
-          "digest": "fd2bea05429b014d6cded3891bc9f3c67630a173f0ea5ad43167afbc038c8734",
+          "digest": "dda94d269199f15b9a7f7d85e45bc950c4914827b88991c0da6ac1c83040eb46",
           "evidence": {
             "archivedOpenSpec": {
               "activeRoot": "openspec/changes/runner-core",
@@ -894,7 +934,7 @@
         "completionPolicy": "reviewed-delivery-v1",
         "completion": {
           "type": "genesis-historical-completion-v1",
-          "digest": "ba4d8b66687c2bfedced138e33c5940688e604d8d90bf43d46d0fe81c1163f8a",
+          "digest": "8441fad96049914ebb39888f091588c9840f12f3dc64444c6f96e622bb1f717d",
           "evidence": {
             "archivedOpenSpec": {
               "activeRoot": "openspec/changes/runner-control-orchestration",
@@ -979,7 +1019,7 @@
         "completionPolicy": "reviewed-delivery-v1",
         "completion": {
           "type": "genesis-historical-completion-v1",
-          "digest": "6e681b4f0a70d490cc636e15b6849a50af2a308933179cea8100987ff81a54ea",
+          "digest": "17c58ee7d0c6422d4a534d5c1ea7b814a3b427cd6d82181491ad0368ffca239a",
           "evidence": {
             "archivedOpenSpec": {
               "activeRoot": "openspec/changes/runner-image-lineage",
@@ -1048,7 +1088,7 @@
         "completionPolicy": "reviewed-spike-evidence-v1",
         "completion": {
           "type": "genesis-historical-completion-v1",
-          "digest": "22dba55b26b860dea9a9c74aae9ef2a7771fc509ba92300b9bec9a9629cca2ee",
+          "digest": "38e1caee1e3e4c8c89f9c6289140c525ac77821238f3b887950ab49d7ff55305",
           "evidence": {
             "evidenceManifestIdentity": {
               "class": "content-sha256",
@@ -1106,7 +1146,7 @@
         "completionPolicy": "reviewed-delivery-v1",
         "completion": {
           "type": "genesis-historical-completion-v1",
-          "digest": "63f41c41daf6752d7920fe13b941269cc8c47aa44fae8acd4e7632d8173f81d8",
+          "digest": "8d98a619b9d495d9cca985c30e546555bf9201440b435bb23a7ab4021cecfd64",
           "evidence": {
             "archivedOpenSpec": {
               "activeRoot": "openspec/changes/runner-platform-adapters",
