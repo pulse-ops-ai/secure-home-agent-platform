@@ -88,6 +88,11 @@ import { CountingGarageDoorSubstrateReader } from './tokens.js'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '../../../..')
 const WEB_DIST_ENTRY = resolve(REPO_ROOT, 'apps/web/dist/index.js')
+const AGENT_SDK_DIST_ENTRY = resolve(REPO_ROOT, 'packages/agent-sdk/dist/index.js')
+const HOME_STATUS_DIST_ENTRY = resolve(
+  REPO_ROOT,
+  'agents/implementations/typescript/home-status/dist/index.js',
+)
 
 const READ_ONLY_HA_COMMAND_SET: ReadonlySet<string> = new Set(READ_ONLY_HA_COMMAND_TYPES)
 const OBSERVED_RUNTIME_HA_ALLOWLIST: ReadonlySet<string> = new Set([
@@ -97,6 +102,7 @@ const OBSERVED_RUNTIME_HA_ALLOWLIST: ReadonlySet<string> = new Set([
   'ping',
 ])
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', '::1', '[::1]', 'localhost'])
+const PERMITTED_LOOPBACK_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:'])
 
 const RAW_SUBSTRATE_SENTINELS: readonly string[] = Object.freeze([
   'cover.main_garage_door',
@@ -177,6 +183,11 @@ interface WebClientBridgeReply {
   readonly blockedExternalUrls?: readonly string[]
   readonly probeBlocked?: boolean
   readonly probeError?: string
+  readonly probeMethod?: string
+  readonly probeBlockedUrls?: readonly string[]
+  readonly targetAllowed?: boolean
+  readonly targetHostname?: string
+  readonly targetProtocol?: string
 }
 
 /**
@@ -195,20 +206,38 @@ function buildWebClientBridgeSource(webModuleUrl: string): string {
     'import { createInterface } from "node:readline";',
     `import { createInteractiveHomeStatusSession, processReplLine } from ${JSON.stringify(webModuleUrl)};`,
     'const LOOPBACK = new Set(["127.0.0.1", "::1", "[::1]", "localhost"]);',
+    'const PERMITTED_PROTOCOLS = new Set(["http:", "https:"]);',
     'const originalFetch = globalThis.fetch.bind(globalThis);',
     'const exchanges = [];',
     'const blockedExternalUrls = [];',
-    'globalThis.fetch = async (input, init) => {',
+    'const probeBlockedUrls = [];',
+    'let inExplicitProbe = false;',
+    'const inspectTarget = (input, init) => {',
     '  const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;',
-    '  const parsed = new URL(rawUrl);',
-    '  const hostname = parsed.hostname.toLowerCase();',
-    '  if (!LOOPBACK.has(hostname)) {',
-    '    blockedExternalUrls.push(rawUrl);',
-    '    throw new TypeError(`WAN_DOWN_EGRESS_BLOCKED: non-loopback host "${hostname}"`);',
+    '  const method = (init && init.method) || (typeof Request !== "undefined" && input instanceof Request ? input.method : "GET");',
+    '  try {',
+    '    const parsed = new URL(rawUrl);',
+    '    const hostname = parsed.hostname.toLowerCase();',
+    '    const protocol = parsed.protocol.toLowerCase();',
+    '    const allowed = PERMITTED_PROTOCOLS.has(protocol) && LOOPBACK.has(hostname);',
+    '    return { rawUrl, method, hostname, protocol, allowed };',
+    '  } catch {',
+    '    return { rawUrl, method, hostname: "invalid", protocol: "invalid", allowed: false };',
+    '  }',
+    '};',
+    'globalThis.fetch = async (input, init) => {',
+    '  const target = inspectTarget(input, init);',
+    '  if (!target.allowed) {',
+    '    if (inExplicitProbe) {',
+    '      probeBlockedUrls.push(target.rawUrl);',
+    '    } else {',
+    '      blockedExternalUrls.push(target.rawUrl);',
+    '    }',
+    '    throw new TypeError(`WAN_DOWN_EGRESS_BLOCKED: disallowed target ${target.protocol}//${target.hostname} (${target.method})`);',
     '  }',
     '  const res = await originalFetch(input, init);',
     '  const bodyText = await res.clone().text();',
-    '  exchanges.push({ method: (init && init.method) || "GET", url: rawUrl, hostname, status: res.status, bodyText });',
+    '  exchanges.push({ method: target.method, url: target.rawUrl, hostname: target.hostname, status: res.status, bodyText });',
     '  return res;',
     '};',
     'let session = undefined;',
@@ -245,6 +274,7 @@ function buildWebClientBridgeSource(webModuleUrl: string): string {
     '    } else if (req.cmd === "reset_observer") {',
     '      exchanges.length = 0;',
     '      blockedExternalUrls.length = 0;',
+    '      probeBlockedUrls.length = 0;',
     '      send({ id, ok: true });',
     '    } else if (req.cmd === "repl") {',
     '      const beforeExchanges = exchanges.length;',
@@ -258,12 +288,23 @@ function buildWebClientBridgeSource(webModuleUrl: string): string {
     '        blockedExternalUrls: blockedExternalUrls.slice(beforeBlocked),',
     '      });',
     '    } else if (req.cmd === "probe_external_fetch") {',
+    '      const beforeProbe = probeBlockedUrls.length;',
+    '      const inputKind = req.inputKind || "string";',
+    '      const probeInput = inputKind === "url" ? new URL(req.url) : inputKind === "request" ? new Request(req.url, { method: req.method || "POST" }) : req.url;',
+    '      const inspected = inspectTarget(probeInput, undefined);',
+    '      inExplicitProbe = true;',
     '      try {',
-    '        await globalThis.fetch(req.url);',
-    '        send({ id, ok: true, probeBlocked: false, blockedExternalUrls: [...blockedExternalUrls] });',
+    '        await globalThis.fetch(probeInput);',
+    '        send({ id, ok: true, probeBlocked: false, probeMethod: inspected.method, probeBlockedUrls: probeBlockedUrls.slice(beforeProbe) });',
     '      } catch (err) {',
-    '        send({ id, ok: true, probeBlocked: true, probeError: String(err instanceof Error ? err.message : err), blockedExternalUrls: [...blockedExternalUrls] });',
+    '        const message = String(err instanceof Error ? err.message : err);',
+    '        send({ id, ok: true, probeBlocked: message.includes("WAN_DOWN_EGRESS_BLOCKED"), probeError: message, probeMethod: inspected.method, probeBlockedUrls: probeBlockedUrls.slice(beforeProbe) });',
+    '      } finally {',
+    '        inExplicitProbe = false;',
     '      }',
+    '    } else if (req.cmd === "inspect_fetch_target") {',
+    '      const inspected = inspectTarget(req.url, req.method ? { method: req.method } : undefined);',
+    '      send({ id, ok: true, targetAllowed: inspected.allowed, targetHostname: inspected.hostname, targetProtocol: inspected.protocol, probeMethod: inspected.method });',
     '    } else if (req.cmd === "get_observer") {',
     '      send({ id, ok: true, exchanges: [...exchanges], blockedExternalUrls: [...blockedExternalUrls] });',
     '    } else if (req.cmd === "close") {',
@@ -278,6 +319,11 @@ function buildWebClientBridgeSource(webModuleUrl: string): string {
     '  }',
     '}',
   ].join('\n')
+}
+
+interface ClientObserverTotals {
+  readonly exchanges: readonly ObservedHttpExchange[]
+  readonly blockedExternalUrls: readonly string[]
 }
 
 interface WebClientSessionHandle {
@@ -297,15 +343,28 @@ interface WebClientSessionHandle {
     readonly credential?: string
   }): Promise<void>
   resetObserver(): Promise<void>
-  probeExternalFetch(url: string): Promise<{
+  probeExternalFetch(
+    url: string,
+    options?: {
+      readonly inputKind?: 'string' | 'url' | 'request'
+      readonly method?: string
+    },
+  ): Promise<{
     readonly blocked: boolean
     readonly error?: string
-    readonly blockedExternalUrls: readonly string[]
+    readonly method?: string
+    readonly probeBlockedUrls: readonly string[]
   }>
-  getObserverTotals(): Promise<{
-    readonly exchanges: readonly ObservedHttpExchange[]
-    readonly blockedExternalUrls: readonly string[]
+  inspectFetchTarget(
+    url: string,
+    method?: string,
+  ): Promise<{
+    readonly allowed: boolean
+    readonly hostname: string
+    readonly protocol: string
+    readonly method: string
   }>
+  getObserverTotals(): Promise<ClientObserverTotals>
   close(): Promise<void>
 }
 
@@ -344,11 +403,62 @@ async function spawnWebClientSession(options: {
     }
   >()
   let seq = 0
+  let childSettled = false
+  let bridgeError: Error | undefined
+
+  const rejectAllPending = (err: Error): void => {
+    for (const waiter of pending.values()) {
+      waiter.reject(err)
+    }
+    pending.clear()
+  }
+
+  let resolveExitPromise!: () => void
+  const exitPromise = new Promise<void>((resolveExit) => {
+    resolveExitPromise = resolveExit
+  })
+
+  const settleChild = (reason: Error): void => {
+    if (childSettled) return
+    childSettled = true
+    bridgeError = reason
+    rejectAllPending(reason)
+    resolveExitPromise()
+  }
+
+  child.once('error', (error: Error) => {
+    settleChild(new Error(`Web client bridge process error: ${error.message}`, { cause: error }))
+  })
+
+  child.once('exit', (code, signal) => {
+    settleChild(
+      new Error(
+        `Web client bridge exited unexpectedly (code=${String(code)}, signal=${String(signal)}): ${stderrChunks.join('')}`,
+      ),
+    )
+  })
 
   rl.on('line', (rawLine: string) => {
     const trimmed = rawLine.trim()
     if (trimmed.length === 0) return
-    const reply = JSON.parse(trimmed) as WebClientBridgeReply
+    let reply: WebClientBridgeReply
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw new TypeError('Bridge stdout frame was not a JSON object.')
+      }
+      reply = parsed as WebClientBridgeReply
+    } catch (parseErr: unknown) {
+      const detail = parseErr instanceof Error ? parseErr.message : String(parseErr)
+      const protocolError = new Error(
+        `Web client bridge emitted malformed non-JSON stdout line (${detail}): ${trimmed.slice(0, 200)}`,
+        { cause: parseErr },
+      )
+      bridgeError = protocolError
+      rejectAllPending(protocolError)
+      return
+    }
+
     if (reply.id !== undefined) {
       const waiter = pending.get(reply.id)
       if (waiter !== undefined) {
@@ -362,20 +472,15 @@ async function spawnWebClientSession(options: {
     }
   })
 
-  const exitPromise = new Promise<void>((resolveExit) => {
-    child.once('exit', () => {
-      for (const waiter of pending.values()) {
-        waiter.reject(new Error(`Web client bridge exited unexpectedly: ${stderrChunks.join('')}`))
-      }
-      pending.clear()
-      resolveExit()
-    })
-  })
-
   const send = (
     cmd: string,
     payload: Record<string, unknown> = {},
   ): Promise<WebClientBridgeReply> => {
+    if (childSettled || child.exitCode !== null || child.signalCode !== null) {
+      return Promise.reject(
+        bridgeError ?? new Error(`Web client bridge is not running; cannot send "${cmd}".`),
+      )
+    }
     seq += 1
     const id = String(seq)
     return new Promise<WebClientBridgeReply>((resolveCmd, rejectCmd) => {
@@ -393,35 +498,67 @@ async function spawnWebClientSession(options: {
           rejectCmd(err)
         },
       })
-      child.stdin.write(`${JSON.stringify({ id, cmd, ...payload })}\n`)
+      try {
+        child.stdin.write(`${JSON.stringify({ id, cmd, ...payload })}\n`, (writeErr) => {
+          if (writeErr !== null && writeErr !== undefined) {
+            const waiter = pending.get(id)
+            if (waiter !== undefined) {
+              pending.delete(id)
+              waiter.reject(writeErr)
+            }
+          }
+        })
+      } catch (writeErr: unknown) {
+        const waiter = pending.get(id)
+        if (waiter !== undefined) {
+          pending.delete(id)
+          waiter.reject(writeErr instanceof Error ? writeErr : new Error(String(writeErr)))
+        }
+      }
     })
   }
-
-  await send('init', {
-    baseUrl: options.baseUrl,
-    scenario: options.scenario,
-    credential: options.credential,
-  })
 
   let closed = false
   const close = async (): Promise<void> => {
     if (closed) return
     closed = true
     try {
-      if (child.exitCode === null && child.signalCode === null && child.stdin.writable) {
+      if (
+        !childSettled &&
+        child.exitCode === null &&
+        child.signalCode === null &&
+        child.stdin.writable
+      ) {
         await send('close').catch(() => undefined)
         child.stdin.end()
       }
     } finally {
-      const killTimer = setTimeout(() => {
-        if (child.exitCode === null) {
-          child.kill('SIGKILL')
-        }
-      }, 2_000)
+      let killTimer: ReturnType<typeof setTimeout> | undefined
+      if (!childSettled && child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGTERM')
+        killTimer = setTimeout(() => {
+          if (!childSettled && child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGKILL')
+          }
+        }, 2_000)
+      }
       await exitPromise
-      clearTimeout(killTimer)
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer)
+      }
       rl.close()
     }
+  }
+
+  try {
+    await send('init', {
+      baseUrl: options.baseUrl,
+      scenario: options.scenario,
+      credential: options.credential,
+    })
+  } catch (initError: unknown) {
+    await close().catch(() => undefined)
+    throw initError
   }
 
   const repl = async (line: string) => {
@@ -461,12 +598,29 @@ async function spawnWebClientSession(options: {
     resetObserver: async () => {
       await send('reset_observer')
     },
-    probeExternalFetch: async (url: string) => {
-      const reply = await send('probe_external_fetch', { url })
+    probeExternalFetch: async (url: string, probeOptions = {}) => {
+      const reply = await send('probe_external_fetch', {
+        url,
+        ...(probeOptions.inputKind !== undefined ? { inputKind: probeOptions.inputKind } : {}),
+        ...(probeOptions.method !== undefined ? { method: probeOptions.method } : {}),
+      })
       return Object.freeze({
         blocked: reply.probeBlocked === true,
         ...(reply.probeError !== undefined ? { error: reply.probeError } : {}),
-        blockedExternalUrls: reply.blockedExternalUrls ?? [],
+        ...(reply.probeMethod !== undefined ? { method: reply.probeMethod } : {}),
+        probeBlockedUrls: reply.probeBlockedUrls ?? [],
+      })
+    },
+    inspectFetchTarget: async (url: string, method?: string) => {
+      const reply = await send('inspect_fetch_target', {
+        url,
+        ...(method !== undefined ? { method } : {}),
+      })
+      return Object.freeze({
+        allowed: reply.targetAllowed === true,
+        hostname: reply.targetHostname ?? 'unknown',
+        protocol: reply.targetProtocol ?? 'unknown',
+        method: reply.probeMethod ?? 'GET',
       })
     },
     getObserverTotals: async () => {
@@ -482,12 +636,14 @@ async function spawnWebClientSession(options: {
 
 beforeAll(() => {
   if (!existsSync(WEB_DIST_ENTRY)) {
-    execFileSync('pnpm', ['--filter', '@secure-home/web...', 'run', 'build'], {
+    const hasUpstreamDist = existsSync(AGENT_SDK_DIST_ENTRY) && existsSync(HOME_STATUS_DIST_ENTRY)
+    const filterTarget = hasUpstreamDist ? '@secure-home/web' : '@secure-home/web...'
+    execFileSync('pnpm', ['--filter', filterTarget, 'run', 'build'], {
       cwd: REPO_ROOT,
       stdio: 'pipe',
     })
   }
-})
+}, 30_000)
 
 interface LogCapture {
   readonly stream: Writable
@@ -513,48 +669,82 @@ function createLogCapture(): LogCapture {
   }
 }
 
-interface LoopbackHttpObserver {
-  readonly fetchImpl: FetchLike
-  getRequestCount(): number
-  getExchanges(): readonly ObservedHttpExchange[]
-  getBlockedExternalUrls(): readonly string[]
-  reset(): void
+interface InspectedFetchTarget {
+  readonly rawUrl: string
+  readonly method: string
+  readonly hostname: string
+  readonly protocol: string
+  readonly allowed: boolean
 }
 
-function isLoopbackUrl(rawUrl: string): { readonly loopback: boolean; readonly hostname: string } {
-  const parsed = new URL(rawUrl)
-  const hostname = parsed.hostname.toLowerCase()
-  return {
-    loopback: LOOPBACK_HOSTS.has(hostname),
-    hostname,
+function inspectLoopbackFetchTarget(
+  input: string | URL | Request,
+  init?: RequestInit,
+): InspectedFetchTarget {
+  const rawUrl =
+    typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+  const method = init?.method ?? (input instanceof Request ? input.method : 'GET')
+  try {
+    const parsed = new URL(rawUrl)
+    const hostname = parsed.hostname.toLowerCase()
+    const protocol = parsed.protocol.toLowerCase()
+    const allowed = PERMITTED_LOOPBACK_PROTOCOLS.has(protocol) && LOOPBACK_HOSTS.has(hostname)
+    return Object.freeze({ rawUrl, method, hostname, protocol, allowed })
+  } catch {
+    return Object.freeze({
+      rawUrl,
+      method,
+      hostname: 'invalid',
+      protocol: 'invalid',
+      allowed: false,
+    })
   }
 }
 
+interface LoopbackHttpObserver {
+  readonly fetchImpl: FetchLike
+  readonly globalFetchImpl: typeof globalThis.fetch
+  runExplicitProbe<T>(fn: () => Promise<T>): Promise<T>
+  getRequestCount(): number
+  getExchanges(): readonly ObservedHttpExchange[]
+  getBlockedExternalUrls(): readonly string[]
+  getProbeBlockedUrls(): readonly string[]
+  reset(): void
+}
+
 /**
- * Wraps real `globalThis.fetch` (never mocks HTTP) for direct HTTP boundary
- * and profile-denial proofs so any non-loopback host fails closed.
+ * Wraps real `globalThis.fetch` (never mocks HTTP) for direct HTTP boundary,
+ * profile-denial, and Process-B WAN-down egress proofs so any non-loopback
+ * host or non-HTTP(S) scheme fails closed.
  */
 function createLoopbackEnforcingHttpObserver(
-  baseFetch: FetchLike = (input: string, init?: RequestInit): Promise<Response> =>
-    globalThis.fetch(input, init),
+  baseFetch: typeof globalThis.fetch = globalThis.fetch.bind(globalThis),
 ): LoopbackHttpObserver {
   const exchanges: ObservedHttpExchange[] = []
   const blockedExternalUrls: string[] = []
+  const probeBlockedUrls: string[] = []
+  let inExplicitProbe = false
 
-  const fetchImpl: FetchLike = async (input: string, init?: RequestInit): Promise<Response> => {
-    const check = isLoopbackUrl(input)
-    if (!check.loopback) {
-      blockedExternalUrls.push(input)
-      throw new TypeError(`WAN_DOWN_EGRESS_BLOCKED: non-loopback host "${check.hostname}"`)
+  const execute = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const target = inspectLoopbackFetchTarget(input, init)
+    if (!target.allowed) {
+      if (inExplicitProbe) {
+        probeBlockedUrls.push(target.rawUrl)
+      } else {
+        blockedExternalUrls.push(target.rawUrl)
+      }
+      throw new TypeError(
+        `WAN_DOWN_EGRESS_BLOCKED: disallowed target ${target.protocol}//${target.hostname} (${target.method})`,
+      )
     }
     const response = await baseFetch(input, init)
     const cloned = response.clone()
     const bodyText = await cloned.text()
     exchanges.push(
       Object.freeze({
-        method: init?.method ?? 'GET',
-        url: input,
-        hostname: check.hostname,
+        method: target.method,
+        url: target.rawUrl,
+        hostname: target.hostname,
         status: response.status,
         bodyText,
       }),
@@ -562,14 +752,31 @@ function createLoopbackEnforcingHttpObserver(
     return response
   }
 
+  const fetchImpl: FetchLike = (input: string, init?: RequestInit): Promise<Response> =>
+    execute(input, init)
+
+  const globalFetchImpl = ((input: string | URL | Request, init?: RequestInit): Promise<Response> =>
+    execute(input, init)) as typeof globalThis.fetch
+
   return {
     fetchImpl,
+    globalFetchImpl,
+    runExplicitProbe: async <T>(fn: () => Promise<T>): Promise<T> => {
+      inExplicitProbe = true
+      try {
+        return await fn()
+      } finally {
+        inExplicitProbe = false
+      }
+    },
     getRequestCount: () => exchanges.length,
     getExchanges: () => Object.freeze([...exchanges]),
     getBlockedExternalUrls: () => Object.freeze([...blockedExternalUrls]),
+    getProbeBlockedUrls: () => Object.freeze([...probeBlockedUrls]),
     reset: () => {
       exchanges.length = 0
       blockedExternalUrls.length = 0
+      probeBlockedUrls.length = 0
     },
   }
 }
@@ -736,6 +943,11 @@ function assertReadOnlyHaCommandsOnly(haServer: FakeHomeAssistantServer): void {
   expect(received).toContain('get_states')
 }
 
+interface HarnessCloseSummary {
+  readonly clientObserverTotals: readonly ClientObserverTotals[]
+  readonly teardownErrors: readonly unknown[]
+}
+
 interface QualificationHarness {
   readonly topology: HouseholdTopology
   readonly haServer: FakeHomeAssistantServer
@@ -762,22 +974,60 @@ interface QualificationHarness {
     readonly sessionMode?: WebScenarioSnapshot['sessionMode']
     readonly scenarioId?: string
   }): Promise<WebClientSessionHandle>
-  close(): Promise<void>
+  close(): Promise<HarnessCloseSummary>
 }
 
 const activeHarnesses: QualificationHarness[] = []
 
 afterEach(async () => {
-  while (activeHarnesses.length > 0) {
-    const h = activeHarnesses.pop()
-    if (h !== undefined) {
+  const harnessesToClean = activeHarnesses.splice(0, activeHarnesses.length).reverse()
+  const closedSummaries: Array<{
+    readonly harness: QualificationHarness
+    readonly summary: HarnessCloseSummary
+  }> = []
+  let firstError: unknown
+
+  // Phase 1 — Unconditionally tear down EVERY harness (child processes,
+  // Fastify control plane, HA client, and FakeHomeAssistantServer) BEFORE
+  // running post-teardown invariant assertions so no failure can leak resources.
+  for (const h of harnessesToClean) {
+    try {
+      const summary = await h.close()
+      closedSummaries.push({ harness: h, summary })
+      if (firstError === undefined && summary.teardownErrors.length > 0) {
+        firstError = summary.teardownErrors[0]
+      }
+    } catch (teardownErr: unknown) {
+      if (firstError === undefined) {
+        firstError = teardownErr
+      }
+    }
+  }
+
+  // Phase 2 — Run global read-only HA & loopback-only egress invariants after
+  // all resources have been cleanly released.
+  for (const { harness: h, summary } of closedSummaries) {
+    try {
       assertReadOnlyHaCommandsOnly(h.haServer)
       expect(h.httpObserver.getBlockedExternalUrls()).toEqual([])
       for (const exchange of h.httpObserver.getExchanges()) {
         expect(LOOPBACK_HOSTS.has(exchange.hostname)).toBe(true)
       }
-      await h.close()
+      for (const totals of summary.clientObserverTotals) {
+        expect(totals.blockedExternalUrls).toEqual([])
+        for (const exchange of totals.exchanges) {
+          expect(LOOPBACK_HOSTS.has(exchange.hostname)).toBe(true)
+        }
+      }
+    } catch (assertionErr: unknown) {
+      if (firstError === undefined) {
+        firstError = assertionErr
+      }
     }
+  }
+
+  if (firstError !== undefined) {
+    throw firstError
   }
 })
 
@@ -832,135 +1082,179 @@ async function startQualificationHarness(
     ],
   })
 
-  const { url: haUrl } = await haServer.start()
-  const haClient = new ReadOnlyHomeAssistantClient({
-    config: {
-      url: haUrl,
-      credential: new HomeAssistantCredentialBox(haAuth),
-      maxAgeSeconds: 60,
-      maxFutureSkewSeconds: 5,
-      autoReconnect: true,
-      reconnectBaseDelayMs: 25,
-      reconnectMaxDelayMs: 50,
-      heartbeatIntervalMs: 30_000,
-      heartbeatTimeoutMs: 5_000,
-    },
-    now,
-  })
-  await haClient.connect()
+  let haServerStarted = false
+  let haClient: ReadOnlyHomeAssistantClient | undefined
+  let controlPlane: RunningGovernedControlPlane | undefined
 
-  const topology = createGovernedDemoTopology()
-  const reader = new CountingGarageDoorSubstrateReader(haClient)
-  const issuer = createSyntheticTokenIssuer({
-    algorithm: 'EdDSA',
-    now,
-    defaultTtlSeconds: 28_800,
-  })
-  const logCapture = createLogCapture()
-  const httpObserver = createLoopbackEnforcingHttpObserver()
+  try {
+    const { url: haUrl } = await haServer.start()
+    haServerStarted = true
 
-  const credentials = Object.freeze({
-    delegatedForHomeowner: issuer.issueDelegatedAgentToken({
-      sub: HOME_STATUS_PRINCIPAL_SUB,
-      actorSub: 'user:homeowner',
-      ttlSeconds: 28_800,
-    }),
-    delegatedForNeighbor: issuer.issueDelegatedAgentToken({
-      sub: HOME_STATUS_PRINCIPAL_SUB,
-      actorSub: 'user:neighbor',
-      ttlSeconds: 28_800,
-    }),
-    autonomousAgent: issuer.issueAutonomousAgentToken({
-      sub: HOME_STATUS_PRINCIPAL_SUB,
-      ttlSeconds: 28_800,
-    }),
-    expiredDelegatedAgent: issuer.issueDelegatedAgentToken({
-      sub: HOME_STATUS_PRINCIPAL_SUB,
-      actorSub: 'user:homeowner',
-      ttlSeconds: -120,
-    }),
-  })
+    haClient = new ReadOnlyHomeAssistantClient({
+      config: {
+        url: haUrl,
+        credential: new HomeAssistantCredentialBox(haAuth),
+        maxAgeSeconds: 60,
+        maxFutureSkewSeconds: 5,
+        autoReconnect: true,
+        reconnectBaseDelayMs: 25,
+        reconnectMaxDelayMs: 50,
+        heartbeatIntervalMs: 30_000,
+        heartbeatTimeoutMs: 5_000,
+      },
+      now,
+    })
+    await haClient.connect()
 
-  const tuples = [
-    ...createGovernedDemoAuthorizationTuples(),
-    ...(options.extraTuples ?? []),
-  ] as const
+    const topology = createGovernedDemoTopology()
+    const reader = new CountingGarageDoorSubstrateReader(haClient)
+    const issuer = createSyntheticTokenIssuer({
+      algorithm: 'EdDSA',
+      now,
+      defaultTtlSeconds: 28_800,
+    })
+    const logCapture = createLogCapture()
+    const httpObserver = createLoopbackEnforcingHttpObserver()
 
-  const controlPlane = await startGovernedControlPlane({
-    logDestination: logCapture.stream,
-    identity: {
-      verifier: issuer.verifierConfig,
-      normalization: issuer.defaultNormalizationPolicy,
-    },
-    topology,
-    reader,
-    authorization: {
-      kind: 'openfga_reference',
-      tuples,
-    },
-    audit: {
-      ...(options.bufferCapacity !== undefined ? { bufferCapacity: options.bufferCapacity } : {}),
-    },
-    clock: now,
-  })
+    const credentials = Object.freeze({
+      delegatedForHomeowner: issuer.issueDelegatedAgentToken({
+        sub: HOME_STATUS_PRINCIPAL_SUB,
+        actorSub: 'user:homeowner',
+        ttlSeconds: 28_800,
+      }),
+      delegatedForNeighbor: issuer.issueDelegatedAgentToken({
+        sub: HOME_STATUS_PRINCIPAL_SUB,
+        actorSub: 'user:neighbor',
+        ttlSeconds: 28_800,
+      }),
+      autonomousAgent: issuer.issueAutonomousAgentToken({
+        sub: HOME_STATUS_PRINCIPAL_SUB,
+        ttlSeconds: 28_800,
+      }),
+      expiredDelegatedAgent: issuer.issueDelegatedAgentToken({
+        sub: HOME_STATUS_PRINCIPAL_SUB,
+        actorSub: 'user:homeowner',
+        ttlSeconds: -120,
+      }),
+    })
 
-  const profile = loadHomeStatusExecutionProfile()
-  const profileDigest = computeExecutionProfileDigest(profile)
-  const defaultSingleDoor = buildDoorCatalogFromTopology(topology, ['door:garage-main'])
-  const spawnedClients: WebClientSessionHandle[] = []
+    const tuples = [
+      ...createGovernedDemoAuthorizationTuples(),
+      ...(options.extraTuples ?? []),
+    ] as const
 
-  const harness: QualificationHarness = {
-    topology,
-    haServer,
-    haClient,
-    reader,
-    issuer,
-    controlPlane,
-    logCapture,
-    httpObserver,
-    profile,
-    profileDigest,
-    credentials,
-    allSecrets: Object.freeze([haAuth, ...Object.values(credentials)]),
-    setNow,
-    openWebSession: async (sessionOpts = {}) => {
-      const scenario: WebScenarioSnapshot = Object.freeze({
-        scenarioId: sessionOpts.scenarioId ?? 'closed',
-        title: 'Qualification scenario',
-        description: 'Offline qualification scenario fixture.',
-        delegatedActorSub: sessionOpts.delegatedActorSub ?? 'user:homeowner',
-        sessionMode: sessionOpts.sessionMode ?? 'delegated_homeowner',
-        doors: sessionOpts.doors ?? defaultSingleDoor,
-      })
-      const client = await spawnWebClientSession({
-        baseUrl: controlPlane.url,
-        scenario,
-        credential: sessionOpts.credential ?? credentials.delegatedForHomeowner,
-      })
-      spawnedClients.push(client)
-      return client
-    },
-    close: async () => {
-      while (spawnedClients.length > 0) {
-        const client = spawnedClients.pop()
-        if (client !== undefined) {
-          const totals = await client.getObserverTotals().catch(() => undefined)
-          if (totals !== undefined) {
-            expect(totals.blockedExternalUrls).toEqual([])
-            for (const exchange of totals.exchanges) {
-              expect(LOOPBACK_HOSTS.has(exchange.hostname)).toBe(true)
-            }
+    controlPlane = await startGovernedControlPlane({
+      logDestination: logCapture.stream,
+      identity: {
+        verifier: issuer.verifierConfig,
+        normalization: issuer.defaultNormalizationPolicy,
+      },
+      topology,
+      reader,
+      authorization: {
+        kind: 'openfga_reference',
+        tuples,
+      },
+      audit: {
+        ...(options.bufferCapacity !== undefined ? { bufferCapacity: options.bufferCapacity } : {}),
+      },
+      clock: now,
+    })
+
+    const startedHaClient = haClient
+    const startedControlPlane = controlPlane
+    const profile = loadHomeStatusExecutionProfile()
+    const profileDigest = computeExecutionProfileDigest(profile)
+    const defaultSingleDoor = buildDoorCatalogFromTopology(topology, ['door:garage-main'])
+    const spawnedClients: WebClientSessionHandle[] = []
+
+    const harness: QualificationHarness = {
+      topology,
+      haServer,
+      haClient: startedHaClient,
+      reader,
+      issuer,
+      controlPlane: startedControlPlane,
+      logCapture,
+      httpObserver,
+      profile,
+      profileDigest,
+      credentials,
+      allSecrets: Object.freeze([haAuth, ...Object.values(credentials)]),
+      setNow,
+      openWebSession: async (sessionOpts = {}) => {
+        const scenario: WebScenarioSnapshot = Object.freeze({
+          scenarioId: sessionOpts.scenarioId ?? 'closed',
+          title: 'Qualification scenario',
+          description: 'Offline qualification scenario fixture.',
+          delegatedActorSub: sessionOpts.delegatedActorSub ?? 'user:homeowner',
+          sessionMode: sessionOpts.sessionMode ?? 'delegated_homeowner',
+          doors: sessionOpts.doors ?? defaultSingleDoor,
+        })
+        const client = await spawnWebClientSession({
+          baseUrl: startedControlPlane.url,
+          scenario,
+          credential: sessionOpts.credential ?? credentials.delegatedForHomeowner,
+        })
+        spawnedClients.push(client)
+        return client
+      },
+      close: async (): Promise<HarnessCloseSummary> => {
+        const clientObserverTotals: ClientObserverTotals[] = []
+        const teardownErrors: unknown[] = []
+
+        while (spawnedClients.length > 0) {
+          const client = spawnedClients.pop()
+          if (client === undefined) continue
+          try {
+            const totals = await client.getObserverTotals()
+            clientObserverTotals.push(totals)
+          } catch {
+            // Best-effort snapshot before unconditional close.
           }
-          await client.close()
+          try {
+            await client.close()
+          } catch (err: unknown) {
+            teardownErrors.push(err)
+          }
         }
-      }
-      await controlPlane.close('offline_qualification_cleanup')
-      await haClient.close()
-      await haServer.stop()
-    },
+
+        try {
+          await startedControlPlane.close('offline_qualification_cleanup')
+        } catch (err: unknown) {
+          teardownErrors.push(err)
+        }
+        try {
+          await startedHaClient.close()
+        } catch (err: unknown) {
+          teardownErrors.push(err)
+        }
+        try {
+          await haServer.stop()
+        } catch (err: unknown) {
+          teardownErrors.push(err)
+        }
+
+        return Object.freeze({
+          clientObserverTotals: Object.freeze(clientObserverTotals),
+          teardownErrors: Object.freeze(teardownErrors),
+        })
+      },
+    }
+    activeHarnesses.push(harness)
+    return harness
+  } catch (startupError: unknown) {
+    if (controlPlane !== undefined) {
+      await controlPlane.close('offline_qualification_init_failed').catch(() => undefined)
+    }
+    if (haClient !== undefined) {
+      await haClient.close().catch(() => undefined)
+    }
+    if (haServerStarted) {
+      await haServer.stop().catch(() => undefined)
+    }
+    throw startupError
   }
-  activeHarnesses.push(harness)
-  return harness
 }
 
 interface ExpectedAuthorizedAuditJoin {
@@ -1502,6 +1796,10 @@ describe('Issue #39 — Offline Vertical-Slice Qualification (Tier 1 Offline Gat
     if (undelegatedTurn.turn.result.kind === 'unauthorized') {
       expect(undelegatedTurn.turn.result.status).toBe(403)
     }
+    expect(undelegatedTurn.turn.evidence.profileVersion).toBe(HOME_STATUS_PROFILE_VERSION)
+    expect(undelegatedTurn.turn.evidence.profileDigest).toBe(h.profileDigest)
+    expect(undelegatedTurn.turn.evidence.authorizedResourceId).toBeUndefined()
+    expect(undelegatedTurn.turn.evidence.canonicalSourceEntityIds).toEqual([])
     expect(h.reader.getMetrics().totalStateReadCalls).toBe(0)
     const undelegatedAudit = await h.controlPlane.auditSink.queryByCorrelationId(
       undelegatedTurn.turn.evidence.correlationId,
@@ -1841,7 +2139,7 @@ describe('Issue #39 — Offline Vertical-Slice Qualification (Tier 1 Offline Gat
     assertNoLeaksInText(postOverflow.outcome.lines.join('\n'), hPost.allSecrets)
   })
 
-  it('proves simulated WAN-down local operation (loopback-only global fetch firewall, primary audit unreachable, R0 model_route=none, fallback=refuse) answers accurately with audit.buffered and replays on WAN recovery', async () => {
+  it('proves simulated WAN-down local operation (loopback-only global fetch firewall in both client and control-plane processes, primary audit unreachable, R0 model_route=none, fallback=refuse) answers accurately with audit.buffered and replays on WAN recovery', async () => {
     const h = await startQualificationHarness({ bufferCapacity: 16 })
 
     // Verify ADR-0007 / ADR-0009 R0 zero-egress profile invariants
@@ -1854,48 +2152,120 @@ describe('Issue #39 — Offline Vertical-Slice Qualification (Tier 1 Offline Gat
     const web = await h.openWebSession()
     expect((await web.repl('/agent home-status')).outcome.kind).toBe('agent_selected')
 
-    // Prove the WAN-down globalThis.fetch firewall inside the client process genuinely blocks non-loopback hosts
-    const probe = await web.probeExternalFetch('https://api.example.com/v1/responses')
-    expect(probe.blocked).toBe(true)
-    expect(probe.error).toContain('WAN_DOWN_EGRESS_BLOCKED')
-    expect(probe.blockedExternalUrls).toEqual(['https://api.example.com/v1/responses'])
-    await web.resetObserver()
-
-    // Simulate WAN down: VPS primary audit collector unreachable; local Pi
-    // authn (offline-verifiable Ed25519 token), local OpenFGA (ADR-0026),
-    // local topology, local HA, and local audit buffer stay available.
-    h.controlPlane.primaryAuditSink?.simulateOutage(
-      'WAN down: remote VPS collector unreachable',
-      'wan_down',
+    // Guard Process B (control-plane process) globalThis.fetch unconditionally
+    // inside try ... finally alongside Process A's already-wrapped globalThis.fetch
+    // so neither process can perform non-loopback or non-HTTP(S) egress during WAN-down.
+    const originalGlobalFetch = globalThis.fetch
+    const processBFetchFirewall = createLoopbackEnforcingHttpObserver(
+      originalGlobalFetch.bind(globalThis),
     )
+    globalThis.fetch = processBFetchFirewall.globalFetchImpl
 
-    h.reader.reset()
-    const wanDownTurn = await web.ask('Is my garage closed?')
+    try {
+      // 1. Prove Process A (client) globalThis.fetch firewall blocks string, URL,
+      //    Request (preserving method), and non-HTTP(S) schemes on loopback,
+      //    while admitting IPv6 [::1] loopback and keeping probe telemetry
+      //    separate from the runtime blockedExternalUrls invariant array.
+      const probeStringA = await web.probeExternalFetch('https://api.example.com/v1/responses', {
+        inputKind: 'string',
+      })
+      expect(probeStringA.blocked).toBe(true)
+      expect(probeStringA.error).toContain('WAN_DOWN_EGRESS_BLOCKED')
+      expect(probeStringA.probeBlockedUrls).toEqual(['https://api.example.com/v1/responses'])
 
-    expect(wanDownTurn.blockedExternalUrls).toEqual([])
-    expect(wanDownTurn.exchanges).toHaveLength(1)
-    expect(wanDownTurn.exchanges[0]?.hostname).toBe('127.0.0.1')
-    expect(wanDownTurn.turn.warnings.map((w) => w.code)).toContain('audit.buffered')
+      const probeUrlA = await web.probeExternalFetch('https://api.example.com/v1/url', {
+        inputKind: 'url',
+      })
+      expect(probeUrlA.blocked).toBe(true)
+      expect(probeUrlA.error).toContain('WAN_DOWN_EGRESS_BLOCKED')
 
-    await assertAuthorizedVerticalSliceAuditJoin({
-      turn: wanDownTurn.turn,
-      harness: h,
-      expectedOutcomeKind: 'fresh_closed',
-      expectedConfirmedClosed: true,
-      expectedResourceId: 'door:garage-main',
-      expectedCanonicalEntities: ['entity:garage-main-cover', 'entity:garage-main-contact'],
-      expectedStateOutcome: 'known',
-      expectedFreshnessStatus: 'fresh',
-    })
-    assertNoLeaksInText(wanDownTurn.outcome.lines.join('\n'), h.allSecrets)
+      const probeReqA = await web.probeExternalFetch('https://api.example.com/v1/req', {
+        inputKind: 'request',
+        method: 'POST',
+      })
+      expect(probeReqA.blocked).toBe(true)
+      expect(probeReqA.method).toBe('POST')
+      expect(probeReqA.error).toContain('WAN_DOWN_EGRESS_BLOCKED')
+      expect(probeReqA.error).toContain('(POST)')
 
-    // Prove local buffer replays cleanly in FIFO order once WAN recovers
-    expect(h.controlPlane.primaryAuditSink?.listAll()).toHaveLength(0)
-    h.controlPlane.primaryAuditSink?.restore()
-    const replay = await h.controlPlane.bufferedAuditSink?.flushBuffer()
-    expect(replay?.flushedCount).toBe(3)
-    expect(replay?.remainingCount).toBe(0)
-    expect(h.controlPlane.primaryAuditSink?.listAll()).toHaveLength(3)
+      const probeNonHttpA = await web.probeExternalFetch('ftp://127.0.0.1/status', {
+        inputKind: 'string',
+      })
+      expect(probeNonHttpA.blocked).toBe(true)
+      expect(probeNonHttpA.error).toContain('WAN_DOWN_EGRESS_BLOCKED')
+
+      const ipv6LoopbackA = await web.inspectFetchTarget('http://[::1]:8080/health')
+      expect(ipv6LoopbackA.allowed).toBe(true)
+      expect(ipv6LoopbackA.hostname).toBe('[::1]')
+      expect(ipv6LoopbackA.protocol).toBe('http:')
+
+      // 2. Prove Process B (control-plane) globalThis.fetch firewall enforces the
+      //    exact same protocol + loopback rules across string, URL, Request,
+      //    non-HTTP schemes, and IPv6 [::1] loopback.
+      await processBFetchFirewall.runExplicitProbe(async () => {
+        await expect(globalThis.fetch('https://api.example.com/v1/responses')).rejects.toThrow(
+          'WAN_DOWN_EGRESS_BLOCKED',
+        )
+        await expect(globalThis.fetch(new URL('https://api.example.com/v1/url'))).rejects.toThrow(
+          'WAN_DOWN_EGRESS_BLOCKED',
+        )
+        await expect(
+          globalThis.fetch(new Request('https://api.example.com/v1/req', { method: 'POST' })),
+        ).rejects.toThrow('(POST)')
+        await expect(globalThis.fetch('ftp://127.0.0.1/status')).rejects.toThrow(
+          'WAN_DOWN_EGRESS_BLOCKED',
+        )
+      })
+      expect(processBFetchFirewall.getProbeBlockedUrls()).toHaveLength(4)
+      expect(processBFetchFirewall.getBlockedExternalUrls()).toEqual([])
+      expect(inspectLoopbackFetchTarget('http://[::1]:8080/health').allowed).toBe(true)
+
+      // Confirm explicit Process-A probes did NOT pollute runtime blockedExternalUrls
+      // even without calling resetObserver().
+      const preRunClientTotals = await web.getObserverTotals()
+      expect(preRunClientTotals.blockedExternalUrls).toEqual([])
+
+      // Simulate WAN down: VPS primary audit collector unreachable; local Pi
+      // authn (offline-verifiable Ed25519 token), local OpenFGA (ADR-0026),
+      // local topology, local HA, and local audit buffer stay available.
+      h.controlPlane.primaryAuditSink?.simulateOutage(
+        'WAN down: remote VPS collector unreachable',
+        'wan_down',
+      )
+
+      h.reader.reset()
+      const wanDownTurn = await web.ask('Is my garage closed?')
+
+      expect(wanDownTurn.blockedExternalUrls).toEqual([])
+      expect(processBFetchFirewall.getBlockedExternalUrls()).toEqual([])
+      expect(wanDownTurn.exchanges).toHaveLength(1)
+      expect(wanDownTurn.exchanges[0]?.hostname).toBe('127.0.0.1')
+      expect(wanDownTurn.turn.warnings.map((w) => w.code)).toContain('audit.buffered')
+
+      await assertAuthorizedVerticalSliceAuditJoin({
+        turn: wanDownTurn.turn,
+        harness: h,
+        expectedOutcomeKind: 'fresh_closed',
+        expectedConfirmedClosed: true,
+        expectedResourceId: 'door:garage-main',
+        expectedCanonicalEntities: ['entity:garage-main-cover', 'entity:garage-main-contact'],
+        expectedStateOutcome: 'known',
+        expectedFreshnessStatus: 'fresh',
+      })
+      assertNoLeaksInText(wanDownTurn.outcome.lines.join('\n'), h.allSecrets)
+
+      // Prove local buffer replays cleanly in FIFO order once WAN recovers with
+      // zero external fetch egress from either Process A or Process B.
+      expect(h.controlPlane.primaryAuditSink?.listAll()).toHaveLength(0)
+      h.controlPlane.primaryAuditSink?.restore()
+      const replay = await h.controlPlane.bufferedAuditSink?.flushBuffer()
+      expect(replay?.flushedCount).toBe(3)
+      expect(replay?.remainingCount).toBe(0)
+      expect(h.controlPlane.primaryAuditSink?.listAll()).toHaveLength(3)
+      expect(processBFetchFirewall.getBlockedExternalUrls()).toEqual([])
+    } finally {
+      globalThis.fetch = originalGlobalFetch
+    }
   })
 
   it('handles missing and ambiguous entities/topology without guessing or disclosing candidates (multi-door clarification, unknown canonical door, unconfigured HTTP door 403/404, ambiguous topology 409/403)', async () => {
@@ -1937,11 +2307,14 @@ describe('Issue #39 — Offline Vertical-Slice Qualification (Tier 1 Offline Gat
     expect(clarifyTurn.exchanges).toHaveLength(0)
     expect(h.reader.getMetrics().totalStateReadCalls).toBe(0)
 
-    // Named left door reads strictly door:garage-left
+    // Named left door reads strictly door:garage-left (and zero right/main entities)
     h.reader.reset()
     const leftTurn = await multiWeb.ask('Is the left garage door closed?')
     expect(leftTurn.exchanges).toHaveLength(1)
     expect(leftTurn.exchanges[0]?.url).toContain('/v1/garage/doors/door%3Agarage-left/state')
+    expect(new Set(h.reader.getMetrics().readSubstrateEntityIds)).toEqual(
+      new Set(['cover.left_garage_door', 'binary_sensor.left_garage_door_contact']),
+    )
     await assertAuthorizedVerticalSliceAuditJoin({
       turn: leftTurn.turn,
       harness: h,

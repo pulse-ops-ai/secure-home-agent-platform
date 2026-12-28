@@ -78,15 +78,18 @@ Inside each qualification test:
   (`checkCompatibilitySeam`), while executing the genuine client session and
   REPL across a true OS process boundary.
 
-### D2: Loopback-enforcing real `fetch` wrapper (never mocked HTTP)
+### D2: Dual-process loopback-enforcing real `fetch` firewall (never mocked HTTP)
 
-- **Decision:** Wrap real `globalThis.fetch` (and temporarily replace
-  `globalThis.fetch` inside `try ... finally` during the WAN-down test) to
-  inspect every URL hostname, block any non-loopback host with
-  `WAN_DOWN_EGRESS_BLOCKED`, and capture raw HTTP status codes and response
-  bodies while forwarding loopback traffic to real `fetch`.
+- **Decision:** Wrap real `globalThis.fetch` in both OS Process A (the
+  isolated `@secure-home/web` client process) and OS Process B (the control
+  plane process, inside `try ... finally` during the WAN-down test) to require
+  `http:`/`https:` protocol plus loopback hostname (`127.0.0.1`, `::1`,
+  `[::1]`, `localhost`), fail closed with `WAN_DOWN_EGRESS_BLOCKED` on any
+  disallowed target, preserve `Request.method`, keep explicit probe telemetry
+  separate from runtime violation tracking, and capture raw HTTP status codes
+  and response bodies while forwarding loopback traffic to real `fetch`.
 - **Rationale:** Guarantees zero mocked HTTP shortcuts, enforces zero external
-  or model-inference egress across the entire suite, and allows direct
+  or model-inference egress across both processes, and allows direct
   verification that `401`, `403`, `409`, and post-read `503` audit-overflow
   responses contain zero household state or raw HA entity IDs.
 
