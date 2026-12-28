@@ -1,0 +1,27 @@
+// Security-only unattended-upgrades policy for Debian 13 (trixie) Pi 5 host.
+//
+// Target host path (operator-applied):
+//   /etc/apt/apt.conf.d/51secure-home-unattended
+//
+// Clears any inherited Origins-Pattern / Allowed-Origins entries from earlier
+// fragments (such as 50unattended-upgrades) BEFORE declaring the security-only
+// origin pattern, restricting automatic upgrades strictly to Debian-Security
+// (`trixie-security`) and disabling automatic reboots so kernel patches never
+// cause an unplanned mid-day household outage. Operators monitor
+// `/var/run/reboot-required` during scheduled maintenance windows.
+//
+// Verify effective APT configuration with:
+//   apt-config dump Unattended-Upgrade::Origins-Pattern Unattended-Upgrade::Allowed-Origins
+//   sudo unattended-upgrade --dry-run --debug | tail -n 30
+//
+// Governed by docs/operations/pi-deployment-baseline.md and
+// docs/operations/pi-recovery-and-reproducibility.md.
+
+#clear Unattended-Upgrade::Origins-Pattern;
+#clear Unattended-Upgrade::Allowed-Origins;
+
+Unattended-Upgrade::Origins-Pattern {
+  "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+};
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Automatic-Reboot "false";

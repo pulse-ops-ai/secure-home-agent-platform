@@ -4,9 +4,13 @@ Reviewable Raspberry Pi 5 (`linux/arm64`, Debian 13 `trixie`) host-hardening
 configurations, bounded logging templates, read-only host-readiness verification
 script, and an inert control-plane / Household OpenFGA Compose template.
 
-> **Status: templates and read-only verification ONLY — NOT YET AUTHORIZED FOR
-> LIVE LAUNCH.** Nothing in this directory is deployed, started, or applied to
-> any host. Live service deployment remains strictly gated on:
+> **Status: templates, offline-fixture verification, and read-only checks ONLY
+> — NOT YET AUTHORIZED FOR LIVE LAUNCH.** Nothing in this directory is deployed,
+> started, or applied to any live host by coding agents. Offline disposable-fixture
+> tests verify script idempotency, drift detection, readiness checks, and encrypted
+> SQLite backup/restore mechanics, while live Pi execution and hardware recovery
+> drills remain pending explicit authorization. Live service deployment remains
+> strictly gated on:
 >
 > 1. Formal acceptance of Proposed
 >    [ADR-0025](../../docs/decisions/ADR-0025-select-home-assistant-credential-strategy.md)
@@ -20,18 +24,37 @@ script, and an inert control-plane / Household OpenFGA Compose template.
 
 ## Contents
 
+### Declarative host configuration templates & manifest
+
 | Asset | Purpose | Host target (operator-applied) |
 |---|---|---|
-| [`docker-daemon.json`](docker-daemon.json) | Hardened Docker Engine daemon baseline: `json-file` log rotation caps (`10m` × `5`, compressed), `live-restore`, `no-new-privileges`, `icc: false`, `userland-proxy: false` (IPv4 `127.0.0.1` loopback via `route_localnet=1`), bounded `nofile` ulimits | `/etc/docker/daemon.json` |
-| [`journald-secure-home.conf`](journald-secure-home.conf) | Bounded persistent `systemd-journald` drop-in (`SystemMaxUse=512M`, `SystemKeepFree=10G`, `MaxRetentionSec=30day`) | `/etc/systemd/journald.conf.d/99-secure-home.conf` |
-| [`nftables-home-pi.conf`](nftables-home-pi.conf) | Commented default-deny inbound `nftables` firewall template allowing SSH only on Tailscale CGNAT and the household LAN CIDR placeholder, plus pre-Docker forward guardrails (`docker_user_guard`) | `/etc/nftables.conf` |
+| [`host-baseline.manifest.json`](host-baseline.manifest.json) | Declarative baseline manifest pinning every template's SHA-256, target path, owner, octal mode, kernel `memory` cgroup requirement, APT repo provenance, and 3-tier service safety policy | Referenced by `validate-config.sh`, `prepare-host.sh`, and `check-drift.sh` |
+| [`docker-daemon.json`](docker-daemon.json) | Hardened Docker Engine daemon baseline: `json-file` log rotation caps (`10m` × `5`, compressed), `live-restore`, `no-new-privileges`, `icc: false`, `userland-proxy: false` (IPv4 `127.0.0.1` loopback via `route_localnet=1`), bounded `nofile` ulimits | `/etc/docker/daemon.json` (`0644`) |
+| [`journald-secure-home.conf`](journald-secure-home.conf) | Bounded persistent `systemd-journald` drop-in explicitly setting `Storage=persistent` (overriding Raspberry Pi OS `40-rpi-volatile-storage.conf`), `SystemMaxUse=512M`, `SystemKeepFree=10G`, `MaxRetentionSec=30day` | `/etc/systemd/journald.conf.d/99-secure-home.conf` (`0644`) |
+| [`nftables-home-pi.conf`](nftables-home-pi.conf) | Commented default-deny inbound `nftables` firewall template allowing SSH only on Tailscale CGNAT and parameterized `<LAN_SUBNET_CIDR>` (RFC 5737 `192.0.2.0/24` placeholder), pre-Docker `docker_user_guard` forward hook, and commented-out future HA discovery block | `/etc/nftables.conf` (`0640`) |
+| [`sshd-00-secure-home-hardening.conf`](sshd-00-secure-home-hardening.conf) | **Optional / deferred by default** OpenSSH first-match-wins (`00-*`) hardening drop-in: `PermitRootLogin no`, pubkey-only authentication, no X11/agent forwarding (installed ONLY with `--harden-ssh --confirm-ssh-pubkey-verified`, preserving existing SSH/`sudo`/`tmux` by default) | `/etc/ssh/sshd_config.d/00-secure-home-hardening.conf` (`0644`, opt-in) |
+| [`apt-20auto-upgrades`](apt-20auto-upgrades) | Periodic APT package-list refresh and daily unattended security upgrade schedule | `/etc/apt/apt.conf.d/20auto-upgrades` (`0644`) |
+| [`apt-51secure-home-unattended`](apt-51secure-home-unattended) | Clears inherited `Origins-Pattern`/`Allowed-Origins` lists before restricting `unattended-upgrades` to `trixie-security` (`Debian-Security`) with `Automatic-Reboot "false"` | `/etc/apt/apt.conf.d/51secure-home-unattended` (`0644`) |
+| [`tmpfiles-secure-home.conf`](tmpfiles-secure-home.conf) | Recreates `/run/secure-home` (`0750`) and `/run/secure-home/secrets` (`0700`) mountpoint on boot | `/etc/tmpfiles.d/secure-home.conf` (`0644`) |
+| [`run-secure-home-secrets.mount`](run-secure-home-secrets.mount) | Dedicated `4m` `noswap,noexec,nosuid,nodev` `tmpfs` systemd mount unit isolating runtime `0400` secrets from `zram0` / `/var/swap` NVMe writeback (`@SECURE_HOME_UID@` / `@SECURE_HOME_GID@` parameterized) | `/etc/systemd/system/run-secure\x2dhome-secrets.mount` (`0644`) |
 | [`docker-compose.template.yml`](docker-compose.template.yml) | Inert, non-authorized Compose skeleton for `household-openfga` (internal-only, SQLite WAL, `openfga migrate` prerequisite, native `/etc/openfga/config.yaml` Viper preshared-key mount, zero host ports, Playground disabled) and `control-plane` (IPv4 loopback-only `127.0.0.1:3000`, `read_only`, `cap_drop: [ALL]`, non-blocking `depends_on` (`required: false`), `tmpfs` `0400` secret mounts, placeholder digest pins) | Reviewed template only (not installed until authorized) |
-| [`verify-host-readiness.sh`](verify-host-readiness.sh) | Strictly read-only, idempotent Bash check verifying Debian 13 ARM64, storage/mount hygiene, clock sync, Docker/Compose & `daemon.json`, effective journald caps, `nftables` (`docker_user_guard`), SSH pubkey-only, disabled unused services, `unattended-upgrades`, `bws` boundary hygiene, service user/dirs & exact `noswap` `tmpfs` mountpoint, and network determinism | Run read-only on target host (`sudo bash deploy/pi/verify-host-readiness.sh`) |
 
-Full operational procedures, observed reference-host gaps, Bitwarden Secrets
-Manager (`bws`) operator retrieval steps, RPO/RTO targets, and power-loss
+### Operator entry points
+
+| Script | Safety posture | Purpose |
+|---|---|---|
+| [`validate-config.sh`](validate-config.sh) | Read-only, offline | Validates manifest SHA-256 parity, JSON/Compose/template invariants, `bash -n` syntax, and zero secrets/real IPs/MACs/tailnets |
+| [`prepare-host.sh`](prepare-host.sh) | Requires `--check` or `--apply`; supports `--root <dir>` staging | Idempotently installs canonical dirs, non-deferred managed templates, and `/opt/secure-home/provenance.json`; keeps SSH hardening **disabled by default** (opt-in `--harden-ssh --confirm-ssh-pubkey-verified`), snapshots prior persistent `nftables`/`sshd` configs into `/var/lib/secure-home/rollback/` with `restore-remote-access.sh`, arms rollback BEFORE mutating remote-access files, rolls back automatically on `ERR`/`INT`/`TERM`, and verifies post-disable service state |
+| [`verify-host-readiness.sh`](verify-host-readiness.sh) | Strictly read-only; supports `--root <dir>` & `--fixture-env` | Verifies Debian 13 ARM64, kernel `memory` cgroup controller, effective `journald` `Storage=persistent` + bounds, Docker/`daemon.json`, `nftables`, optional/deferred SSH posture (`--require-ssh-hardening` to enforce), tiered services (Bluetooth & Avahi retained), `unattended-upgrades`, 1Password (`op`) / `bws` ambient-token hygiene, `noswap` `tmpfs`, `provenance.json`, and network determinism |
+| [`check-drift.sh`](check-drift.sh) | Strictly read-only; supports `--root <dir>`, `--require-ssh-hardening`, & `--json` | Detects `DRIFTED`, `MISSING`, or `UNREADABLE` managed files, directories, modes, digests, or incomplete apply markers against `host-baseline.manifest.json` (treats deferred `ssh_hardening` as `SKIPPED_OPTIONAL` by default) |
+| [`backup-verify.sh`](backup-verify.sh) | Explicit `--mode create\|verify`; refuses `--restore-dir /` | Creates & verifies encrypted WAL-safe SQLite + config backup archives (excluding `/run/secure-home/secrets`) with SHA-256 manifests and staging `PRAGMA integrity_check`; uses **public-key-only** `age` (`--recipient-file`, refusing private `AGE-SECRET-KEY-` on Pi) for `create` and off-host `--key-file` for `verify` |
+
+Full operational procedures, IaC rationale, APT keyring provenance, Tailscale
+WAN-down lifecycle, replacement-NVMe rebuild checklists, RPO/RTO targets, and
 recovery drills live in
-[`docs/operations/pi-deployment-baseline.md`](../../docs/operations/pi-deployment-baseline.md).
+[`docs/operations/pi-deployment-baseline.md`](../../docs/operations/pi-deployment-baseline.md)
+and
+[`docs/operations/pi-recovery-and-reproducibility.md`](../../docs/operations/pi-recovery-and-reproducibility.md).
 
 ## What this directory deliberately does NOT deploy or contain
 
@@ -48,8 +71,11 @@ recovery drills live in
 - **No execution-runtime selection or agent runner launcher.** Execution-runtime
   configuration stays reserved for [`../runtime/`](../runtime/) behind
   [U4](../../docs/architecture/unresolved-decisions.md#u4) and L9.
-- **No `BWS_ACCESS_TOKEN` or runtime Bitwarden dependency.** Bitwarden Secrets
-  Manager (`bws`) is strictly operator-side.
+- **No `BWS_ACCESS_TOKEN`, `OP_SERVICE_ACCOUNT_TOKEN`, or runtime vault
+  dependency.** 1Password (`op`, preferred operator vault aligned with
+  `solar-pi`) and Bitwarden Secrets Manager (`bws`, compatible ADR-0025 option)
+  are strictly operator-side; neither vault nor SSH hardening is required for
+  standalone Home Assistant deployment.
 
 ## Resource limits and sizing rationale
 
@@ -79,20 +105,21 @@ Disk-growth bounds:
 | Asset / control | Failure mode | Expected behavior & mitigation |
 |---|---|---|
 | [`docker-daemon.json`](docker-daemon.json) | Malformed JSON, unsupported option, or IPv6 loopback expectation with `userland-proxy: false` | Validate with `python3 -m json.tool` before applying; keep `overlayfs` default untouched on Docker 29+; connect via IPv4 `127.0.0.1` (`route_localnet=1`, not `[::1]`) |
-| [`journald-secure-home.conf`](journald-secure-home.conf) | High log volume hits `512M` cap | `journald` rotates oldest sealed files rather than exhausting NVMe; rate limit prevents log storms |
-| [`nftables-home-pi.conf`](nftables-home-pi.conf) | Wrong `LAN_SUBNET` or interface name could drop operator SSH | Validate with `nft -c -f`, keep an active session open, and arm a temporary rollback timer before applying remotely |
+| [`journald-secure-home.conf`](journald-secure-home.conf) | Raspberry Pi OS `40-rpi-volatile-storage.conf` forces `Storage=volatile` (RAM-only) if `99-*` is absent; or high log volume hits `512M` cap | `99-secure-home.conf` explicitly sets `Storage=persistent` to override `40-*` and rotates oldest sealed files rather than exhausting NVMe; `verify-host-readiness.sh` checks effective `Storage=persistent` |
+| [`nftables-home-pi.conf`](nftables-home-pi.conf) | Wrong `LAN_SUBNET` or interface name could drop operator SSH | `prepare-host.sh` refuses RFC 5737 TEST-NET CIDRs on live `/`, validates with `nft -c -f` before replacing, snapshots prior persistent `/etc/nftables.conf` into `/var/lib/secure-home/rollback/`, arms a 120s `restore-remote-access.sh` rollback timer BEFORE mutating remote-access files, and rolls back automatically on interruption |
+| [`sshd-00-secure-home-hardening.conf`](sshd-00-secure-home-hardening.conf) | Disabling password auth prematurely or without verified workstation pubkey login causes SSH lockout | **Disabled / deferred by default** (preserves existing SSH, `sudo`, and `tmux`). Opting in via `--harden-ssh` requires BOTH valid `authorized_keys` AND `--confirm-ssh-pubkey-verified`, snapshots prior drop-in state, and restores it automatically via `restore-remote-access.sh` on timeout or interruption |
+| Kernel memory cgroup disabled (`/boot/firmware/cmdline.txt`) | Raspberry Pi OS omits `memory` from `/sys/fs/cgroup/cgroup.controllers`, silently ignoring Compose `256M`/`512M` memory caps | `verify-host-readiness.sh` fails closed if `memory` is absent; `prepare-host.sh --enable-memory-cgroup` safely updates `cmdline.txt` (reboot required) |
 | [`docker-compose.template.yml`](docker-compose.template.yml) — `tmpfs` secrets & rotation | Cold reboot clears `/run/secure-home/secrets`; standalone Compose bind-mounts single files (ignoring Compose `mode:` and pinning the original inode) | Enforce `0400` and `SECURE_HOME_UID:SECURE_HOME_GID` on the host `noswap` `tmpfs` files; recreate/restart the container after atomic `mv -f` rotation; services fail closed (`/ready` `HTTP 503`) until secrets are restored |
 | [`docker-compose.template.yml`](docker-compose.template.yml) — OpenFGA unavailable | SQLite lock/corruption, missing `openfga migrate`, or container stop | `control-plane` uses non-blocking `depends_on` (`required: false`) so it boots and enforces ADR-0009 fail-closed `authz_unreachable` (`BOUNDED` behaves as `FAIL CLOSED`); bounded `on-failure:5` restart surfaces crash loops loudly |
 
 ## Verification
 
-Run locally in the repository (read-only static validation — never starts
-containers or touches a live host):
+Run locally in the repository (offline static validation & disposable-fixture
+tests — never starts containers or touches a live host):
 
 ```sh
-bash -n deploy/pi/verify-host-readiness.sh
-python3 -m json.tool deploy/pi/docker-daemon.json >/dev/null
-docker compose -f deploy/pi/docker-compose.template.yml config >/dev/null
+bash deploy/pi/validate-config.sh
+uv run pytest tests/test_pi_infrastructure.py
 pnpm run format:check
 bash scripts/validate-scaffold.sh
 bash scripts/scan-secrets.sh
@@ -102,12 +129,14 @@ Run on the target Raspberry Pi 5 host (strictly read-only):
 
 ```sh
 sudo bash deploy/pi/verify-host-readiness.sh
+sudo bash deploy/pi/check-drift.sh
 ```
 
 ## Governed by
 
 [`../README.md`](../README.md) → [`../AGENTS.md`](../AGENTS.md) ·
 [`../../docs/operations/pi-deployment-baseline.md`](../../docs/operations/pi-deployment-baseline.md) ·
+[`../../docs/operations/pi-recovery-and-reproducibility.md`](../../docs/operations/pi-recovery-and-reproducibility.md) ·
 ADRs [0002](../../docs/decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md),
 [0004](../../docs/decisions/ADR-0004-treat-agents-as-clients.md),
 [0008](../../docs/decisions/ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md),

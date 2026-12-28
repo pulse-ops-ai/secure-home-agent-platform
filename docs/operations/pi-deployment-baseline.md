@@ -1,10 +1,10 @@
 # Runbook: Raspberry Pi 5 deployment, secrets, logging, and recovery baseline
 
 Defines the deterministic Debian 13 (`trixie`) ARM64 host-hardening baseline,
-service-account and filesystem layout, operator-side Bitwarden Secrets Manager
-(`bws`) credential boundary, bounded Docker/journald logging limits,
-configuration provenance, backup/rebuild procedures, RPO/RTO targets, and
-power-loss recovery drills for the household control-plane host.
+service-account and filesystem layout, operator-side 1Password (preferred) /
+Bitwarden Secrets Manager (`bws`) credential boundary, bounded Docker/journald
+logging limits, configuration provenance, backup/rebuild procedures, RPO/RTO
+targets, and power-loss recovery drills for the household control-plane host.
 
 > **Status: baseline documentation and reviewable templates ONLY — NOT YET
 > AUTHORIZED FOR LIVE DEPLOYMENT.**
@@ -32,11 +32,19 @@ power-loss recovery drills for the household control-plane host.
 
 - **Audience:** A human operator with local console or SSH access to the
   Raspberry Pi 5.
-- **Prerequisite runbook:** [`pi-bootstrap.md`](pi-bootstrap.md) covers initial
-  repository checkout and developer toolchain verification (`uv`, Node/Corepack).
-  This runbook builds on that foundation with the operational host-hardening,
-  secret-delivery, bounded-storage, and recovery baseline paired with reviewable
-  templates in [`deploy/pi/`](../../deploy/pi/README.md).
+- **Companion runbooks:**
+  - [`pi-bootstrap.md`](pi-bootstrap.md) covers initial repository checkout and
+    developer toolchain verification (`uv`, Node/Corepack) on development
+    machines.
+  - [`pi-recovery-and-reproducibility.md`](pi-recovery-and-reproducibility.md)
+    covers the IaC tool evaluation, official APT keyring provenance, Tailscale
+    WAN-down lifecycle, idempotent operator scripts (`prepare-host.sh`,
+    `validate-config.sh`, `check-drift.sh`, `backup-verify.sh`), and the
+    replacement-NVMe rebuild checklist.
+  - This runbook owns the host-hardening baseline, operator-side 1Password
+    (preferred) / `bws` secret boundary, bounded logging limits, RPO/RTO
+    targets, and power-loss recovery drills paired with
+    [`deploy/pi/`](../../deploy/pi/README.md).
 
 ---
 
@@ -59,31 +67,45 @@ verified with [`deploy/pi/verify-host-readiness.sh`](../../deploy/pi/verify-host
 | **Memory & swap** | `7.9 GiB` RAM (`~7.3 GiB` available at idle); `zram0` (`2 GiB`) + `loop0` (`2 GiB`) swap | Container memory limits must preserve `>= 2 GiB` OS/page-cache headroom; active `loop0` NVMe swap makes `noswap` mandatory on `/run/secure-home/secrets` (`tmpfs`, supported by Linux `6.12`) |
 | **Storage** | `238.5 GiB` Samsung NVMe (`MZ9LQ256HBJD-00BVL`), `ext4`, `noatime`, `~212 GiB` free | Single consumer NVMe — authoritative durable history stays on the VPS ([ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md)) |
 | **OS & kernel** | Debian GNU/Linux 13.2 (`trixie`), Linux `6.12.47+rpt-rpi-2712` (`aarch64`) | Matches repository ARM64 target |
-| **Logging & clock** | Persistent `/var/log/journal`; `systemd-timesyncd` active & synced | Persistent logs require explicit disk caps (`SystemMaxUse`) |
-| **Container runtime** | Docker `29.7.1`, Docker Compose `v5.3.1` (`overlayfs`, `systemd` cgroups, `seccomp`, `cgroupns`); `/etc/docker/daemon.json` absent | Leave Docker 29 `overlayfs` snapshotter untouched; install hardened `/etc/docker/daemon.json` |
+| **Logging & clock** | `/var/log/journal` directory present (empty) but `/usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf` forces `Storage=volatile` (8M RAM-only, lost on reboot); `systemd-timesyncd` active & synced | Must install `/etc/systemd/journald.conf.d/99-secure-home.conf` setting `Storage=persistent` + explicit `SystemMaxUse` to override `40-*` |
+| **Container runtime** | Docker `29.7.1`, Docker Compose `v5.3.1` (`overlayfs`, `systemd` cgroups, `seccomp`, `cgroupns`); `/etc/docker/daemon.json` absent; kernel `memory` cgroup controller disabled (`cpuset cpu io pids` only) | Leave Docker 29 `overlayfs` snapshotter untouched; install hardened `/etc/docker/daemon.json`; add `cgroup_enable=memory cgroup_memory=1` to `/boot/firmware/cmdline.txt` and reboot so container memory limits are enforced |
 | **Tooling present** | Node `v24.18.1` + `pnpm 11.18.0` (`~/.nvm`), Python `3.13.5` + `uv 0.12.1`, Git `2.47.3`, Bitwarden Secrets Manager CLI `bws 2.1.0` (`aarch64` at `/usr/local/bin/bws`) | `bws` is strictly for operator-side retrieval — never runtime Pi automation |
 | **Networking posture** | Wired `eth0` via DHCP (needs static router reservation); `wlan0` DOWN; Tailscale `tailscale0` active with MagicDNS managing `/etc/resolv.conf` | Local Path B resolution must **not** depend on WAN or Tailscale MagicDNS |
 
 ### Observed host gaps remediated by this baseline
 
-Read-only inspection of `home-agent-pi` identified eight concrete gaps that
-this runbook remediates deterministically before any future deployment:
+Read-only inspection of `home-agent-pi` identified ten concrete gaps that this
+runbook and [`pi-recovery-and-reproducibility.md`](pi-recovery-and-reproducibility.md)
+remediate deterministically before any future deployment:
 
-1. **No active host firewall:** `INPUT` policy is `accept`, `ufw` is absent,
+1. **Kernel memory cgroup controller disabled by default:**
+   `/boot/firmware/cmdline.txt` lacks `cgroup_enable=memory cgroup_memory=1`,
+   leaving `/sys/fs/cgroup/cgroup.controllers` without `memory` and rendering
+   Docker Compose memory limits (`256M`, `512M`) silently unenforced.
+2. **Volatile `systemd-journald` override:** Raspberry Pi OS ships
+   `/usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf` forcing
+   `Storage=volatile` (RAM-only, lost on reboot) even when `/var/log/journal`
+   exists, with no `/etc/systemd/journald.conf.d/99-secure-home.conf` override.
+3. **No active host firewall:** `INPUT` policy is `accept`, `ufw` is absent,
    and `nftables.service` is inactive.
-2. **SSH password authentication enabled:** `sshd` permits
+4. **SSH password authentication enabled:** `sshd` permits
    `PasswordAuthentication yes` on `0.0.0.0:22` and `[::]:22`.
-3. **Unnecessary services running/listening:** `rpcbind` listening on
-   `0.0.0.0:111` and `[::]:111`, plus `nfs-blkmap`, `cups*`, `bluetooth`,
-   `lightdm`, and `ModemManager`.
-4. **Unconfigured Docker daemon:** `/etc/docker/daemon.json` is absent, leaving
+5. **Unneeded RPC exposure & service safety nuances:** `rpcbind` listening on
+   `0.0.0.0:111` / `[::]:111` and `nfs-blkmap` have zero need and must be
+   disabled/masked; `ModemManager.service` is a known hazard for future USB
+   Zigbee/Z-Wave/Thread serial dongles (recommended opt-in disable); while
+   `bluetooth`, `avahi-daemon`, `lightdm`, and `cups` are explicitly kept
+   **owner-gated opt-in** rather than blindly disabled.
+6. **Unconfigured Docker daemon:** `/etc/docker/daemon.json` is absent, leaving
    container JSON logs unbounded and `live-restore` / `no-new-privileges` unset.
-5. **Unbounded persistent journald:** `/var/log/journal` has no
-   `/etc/systemd/journald.conf.d/` size cap.
-6. **No automatic security patching:** `unattended-upgrades` is not installed.
-7. **Missing operational inspection utilities:** `sqlite3` and `jq` are absent.
-8. **Dynamic LAN lease & MagicDNS dependency risk:** `eth0` lacks a static
+7. **No automatic security patching:** `unattended-upgrades` is not installed.
+8. **Missing operational inspection utilities:** `sqlite3` and `jq` are absent
+   (while clean production rebuilds exclude developer tooling such as `nvm`,
+   `pnpm`, `uv`, `vscode-server`, and coding CLIs).
+9. **Dynamic LAN lease & MagicDNS dependency risk:** `eth0` lacks a static
    router DHCP reservation, and Tailscale MagicDNS manages `/etc/resolv.conf`.
+10. **No host configuration provenance / drift check:** No `/opt/secure-home/provenance.json`
+    manifest tying installed host configs to reviewed Git SHA-256 templates.
 
 ---
 
@@ -169,7 +191,8 @@ id -g secure-home
 | `/var/lib/secure-home` | NVMe (`ext4`) | `secure-home:secure-home` | `0750` | Persistent local operational state root |
 | `/var/lib/secure-home/openfga` | NVMe (`ext4`) | `secure-home:secure-home` | `0700` | Dedicated Household OpenFGA SQLite DB & WAL (pending Proposed ADR-0026 acceptance) |
 | `/var/lib/secure-home/audit-buffer` | NVMe (`ext4`) | `secure-home:secure-home` | `0700` | Local bounded audit spool during `vps_down` / `wan_down` ([ADR-0009](../decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md)) |
-| `/var/lib/secure-home/backups` | NVMe (`ext4`) | `root:root` | `0700` | Short-lived staging directory for encrypted off-Pi export archives prior to VPS transfer |
+| `/var/lib/secure-home/backups` | NVMe (`ext4`) | `root:root` | `0700` | Short-lived staging directory for encrypted off-Pi export archives prior to off-Pi transfer |
+| `/var/lib/secure-home/rollback` | NVMe (`ext4`) | `root:root` | `0700` | Persistent remote-access rollback snapshots (`nftables.conf.orig`, opt-in `sshd` snapshot, and self-contained `restore-remote-access.sh`) |
 | `/run/secure-home` | `tmpfs` (`/run`) | `root:secure-home` | `0750` | Ephemeral runtime parent directory |
 | `/run/secure-home/secrets` | Dedicated `tmpfs` | `secure-home:secure-home` | `0700` | RAM-backed secret mount holding individual `0400` credential files (`noswap,noexec,nosuid,nodev,size=4m`) |
 
@@ -306,17 +329,26 @@ Inspect Docker's complementary `DOCKER-USER` chain whenever Docker is running:
 sudo nft list chain ip filter DOCKER-USER 2>/dev/null || true
 ```
 
-### 4.2 SSH hardening (pubkey-only, OpenSSH first-match-wins)
+### 4.2 SSH hardening (OPTIONAL / DEFERRED by default; OpenSSH first-match-wins)
+
+> **Infrastructure Clarification — Deferred by Default:** Existing SSH
+> authentication methods, `authorized_keys`, user accounts, `sudo` configuration
+> (`010_pi-nopasswd`), and `tmux` workflows are **preserved by default**.
+> `deploy/pi/prepare-host.sh` does **not** install
+> `/etc/ssh/sshd_config.d/00-secure-home-hardening.conf` unless explicitly
+> opted in with `--harden-ssh --confirm-ssh-pubkey-verified`, and standalone
+> Home Assistant deployment does **not** require SSH hardening.
+
+When you later choose to opt into pubkey-only SSH hardening:
 
 OpenSSH evaluates `Include /etc/ssh/sshd_config.d/*.conf` using
 **first-match-wins** precedence: the *first* matching directive wins, so a late
 file such as `99-*` can be silently overridden by an earlier drop-in (for
 example, `50-cloud-init.conf` setting `PasswordAuthentication yes`). Always name
-the hardening drop-in `00-secure-home-hardening.conf` and inspect existing
-drop-ins for conflicting directives before reloading.
-
-Confirm your SSH public key works in a fresh session **before** disabling
-password authentication:
+the hardening drop-in `00-secure-home-hardening.conf`, inspect existing
+drop-ins for conflicting directives, and **empirically verify workstation
+public-key login first** (`ssh -o PubkeyAuthentication=yes -o PasswordAuthentication=no <OPERATOR_USER>@<PI_HOST> true`)
+before applying `--harden-ssh --confirm-ssh-pubkey-verified`:
 
 ```sh
 # Inspect existing drop-ins for conflicting PasswordAuthentication / PermitRootLogin entries:
@@ -350,33 +382,49 @@ sudo sshd -T | grep -E '^(passwordauthentication|kbdinteractiveauthentication|pe
 Test a brand-new SSH connection in a separate terminal before closing your
 existing session.
 
-### 4.3 Disable and mask unnecessary host services
+### 4.3 Disable and mask unnecessary host services (tiered safety policy)
 
-Remediates the unneeded services and open RPC port (`111`) observed on
-`home-agent-pi`, and sets the headless `multi-user.target` boot target:
+Follow a three-tier safety policy instead of blindly disabling every daemon:
+
+1. **Mandatory disabled (applied by default in `prepare-host.sh`):**
+   `rpcbind.socket`, `rpcbind.service`, and `nfs-blkmap.service` have zero need
+   on the Pi and expose RPC port `111`:
+
+   ```sh
+   for unit in rpcbind.socket rpcbind.service nfs-blkmap.service; do
+     if systemctl list-unit-files "$unit" --no-legend 2>/dev/null | grep -q .; then
+       sudo systemctl disable --now "$unit" || true
+       sudo systemctl mask "$unit" || true
+     fi
+   done
+   ```
+
+2. **Recommended opt-in hardening (`--disable-modem-manager`):**
+   `ModemManager.service` probes USB serial devices and is a known hazard for
+   future Zigbee/Z-Wave/Thread USB coordinators. Disable and mask it **only via
+   opt-in after confirming zero operational dependencies**:
+
+   ```sh
+   sudo systemctl disable --now ModemManager.service && sudo systemctl mask ModemManager.service
+   ```
+
+3. **Owner-gated optional units (Bluetooth & Avahi retained by default):**
+   - **Retained by default:** Keep `bluetooth.service` and `avahi-daemon`
+     enabled so future Home Assistant Bluetooth and mDNS integrations work
+     without host-level surprises.
+   - **Opt-in printing disable (`--disable-printing` / `--disable-cups`):**
+     Disable `cups.socket`, `cups.service`, and `cups-browsed.service` **only
+     via opt-in after confirming zero printing dependencies**.
+   - **Opt-in headless & autologin disable (`--disable-desktop`,
+     `--disable-autologin`):** Headless operation with local console recovery
+     capability and disabling automatic login are opt-in steps during future
+     authorized host preparation (available in
+     [`deploy/pi/prepare-host.sh`](../../deploy/pi/prepare-host.sh)).
+   - **Post-disable verification:** `prepare-host.sh` verifies every targeted
+     disabled/masked unit reports inactive and `masked`/`disabled` (and port
+     `111` closed for `rpcbind`) before reporting success.
 
 ```sh
-UNWANTED_UNITS=(
-  rpcbind.socket
-  rpcbind.service
-  nfs-blkmap.service
-  cups.socket
-  cups.service
-  cups-browsed.service
-  bluetooth.service
-  lightdm.service
-  ModemManager.service
-)
-
-for unit in "${UNWANTED_UNITS[@]}"; do
-  if systemctl list-unit-files "$unit" --no-legend 2>/dev/null | grep -q .; then
-    sudo systemctl disable --now "$unit" || true
-    sudo systemctl mask "$unit" || true
-  fi
-done
-
-sudo systemctl set-default multi-user.target
-
 # Confirm port 111 is no longer listening and only expected sockets remain:
 sudo ss -tulnp
 ```
@@ -385,7 +433,11 @@ sudo ss -tulnp
 
 Configure Debian 13 `trixie-security` unattended patches with automatic reboots
 disabled so kernel updates never cause an unexpected mid-day household outage
-(monitor `/var/run/reboot-required` during maintenance windows):
+(monitor `/var/run/reboot-required` during maintenance windows). Explicitly
+`#clear` both inherited `Unattended-Upgrade::Origins-Pattern` and
+`Unattended-Upgrade::Allowed-Origins` lists before declaring the security-only
+origin pattern so earlier APT fragments (such as `50unattended-upgrades`) cannot
+append non-security origins:
 
 ```sh
 sudo tee /etc/apt/apt.conf.d/20auto-upgrades >/dev/null <<'EOF'
@@ -395,6 +447,9 @@ APT::Periodic::AutocleanInterval "7";
 EOF
 
 sudo tee /etc/apt/apt.conf.d/51secure-home-unattended >/dev/null <<'EOF'
+#clear Unattended-Upgrade::Origins-Pattern;
+#clear Unattended-Upgrade::Allowed-Origins;
+
 Unattended-Upgrade::Origins-Pattern {
   "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
 };
@@ -402,15 +457,20 @@ Unattended-Upgrade::Remove-Unused-Dependencies "true";
 Unattended-Upgrade::Automatic-Reboot "false";
 EOF
 
+apt-config dump Unattended-Upgrade::Origins-Pattern Unattended-Upgrade::Allowed-Origins
 sudo unattended-upgrade --dry-run --debug | tail -n 30
 ```
 
-### 4.5 Network determinism: static LAN reservation & zero-WAN local resolution
+### 4.5 Network determinism, UniFi external dependencies & zero-WAN local resolution
 
-1. **Static router DHCP reservation for `eth0`:** Bind the Pi's wired Ethernet
-   MAC address (`cat /sys/class/net/eth0/address`) to a fixed RFC 1918 LAN
-   reservation on the household router so the Pi's local IP never shifts after
-   router or power restarts.
+1. **External UniFi network dependencies:** Household LAN VLAN/firewall
+   isolation policies and the wired `eth0` static DHCP reservation are managed
+   externally on the household **UniFi** gateway/controller (not authored in
+   this repository; zero real private IPs, MACs, or personal tailnet names are
+   committed here). Bind `eth0`'s MAC address to a static DHCP reservation in
+   UniFi so the Pi's local IP never shifts after router or power restarts.
+   UniFi firewall rules remain reachability controls only and never substitute
+   for platform identity or authorization ([ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md)).
 2. **Keep `wlan0` disabled:** Prevent dual-homed routing asymmetry and remove
    unnecessary wireless exposure:
 
@@ -435,7 +495,17 @@ sudo unattended-upgrade --dry-run --debug | tail -n 30
 
 ---
 
-## 5. Bitwarden Secrets Manager (`bws`) operator retrieval boundary
+## 5. Operator credential vault boundary (1Password preferred; `bws` compatible)
+
+> **Infrastructure Clarification — Vault Preference & Standalone HA Boundary:**
+> **1Password** (`op` CLI, aligned with the `solar-pi` operating model) is the
+> **preferred operator credential vault** for owner credentials, off-host
+> backup recovery keys (`AGE-SECRET-KEY-...`), and operator-side secret
+> retrieval. Bitwarden Secrets Manager (`bws`) remains a supported/compatible
+> machine-secret option for future Proposed
+> [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md)
+> workflows. **Neither Bitwarden (`bws`) nor SSH hardening is required for
+> standalone Home Assistant deployment.**
 
 Aligned with Proposed
 [ADR-0025 §3 & §6](../decisions/ADR-0025-select-home-assistant-credential-strategy.md).
@@ -447,15 +517,16 @@ ADR-0026 are accepted and live deployment is authorized.
 1. **Zero secrets in tracked or built artifacts:** Never place credentials in
    Git, `.env` files, Compose `environment:` blocks, CLI arguments (`argv`),
    Docker image layers, VPS PostgreSQL/TimescaleDB, or OKF `knowledge/`.
-2. **Zero runtime `bws` or WAN startup dependency:** `services/control-plane`,
+2. **Zero runtime vault or WAN startup dependency:** `services/control-plane`,
    `household-openfga`, and every container on the Pi **never** receive
-   `BWS_ACCESS_TOKEN`, **never** import a Bitwarden SDK, and **never** call
-   Bitwarden APIs at boot or runtime.
-3. **Zero ambient `BWS_ACCESS_TOKEN` persistence on the Pi:** Although
-   `/usr/local/bin/bws` (`bws 2.1.0`, `aarch64`) is present on `home-agent-pi`
-   for optional operator-initiated interactive sync over SSH, `BWS_ACCESS_TOKEN`
-   must **never** be saved in `~/.bashrc`, `~/.profile`, `/etc/environment`,
-   systemd units, or shell history.
+   `OP_SERVICE_ACCOUNT_TOKEN` or `BWS_ACCESS_TOKEN`, **never** import a vault
+   SDK, and **never** call 1Password or Bitwarden APIs at boot or runtime.
+3. **Zero ambient vault-token persistence on the Pi:** Neither
+   `OP_SERVICE_ACCOUNT_TOKEN` nor `BWS_ACCESS_TOKEN` may **ever** be saved in
+   `~/.bashrc`, `~/.profile`, `/etc/environment`, systemd units, or shell
+   history. Retrieve secrets on the operator workstation via 1Password (`op read`
+   — preferred) or `bws` (optional ADR-0025 compatible path) and stream raw
+   bytes over SSH stdin directly into `/run/secure-home/secrets` (`tmpfs`).
 4. **Zero secret stdout output:** Every retrieval writes directly to a
    `0600` → `0400` sibling temporary file inside `/run/secure-home/secrets`
    (`tmpfs`), flushes (`sync`), and atomically renames (`mv -f`) without ever
@@ -468,34 +539,36 @@ ADR-0026 are accepted and live deployment is authorized.
 ```mermaid
 flowchart LR
     OP["Human operator (online workstation or ephemeral SSH session)"]
-    BWS["Bitwarden Secrets Manager (bws vault of record)"]
+    VAULT["Operator Vault: 1Password (preferred, op CLI) or Bitwarden (bws compatible)"]
 
-    subgraph PI["Raspberry Pi 5 (zero runtime WAN or bws dependency)"]
+    subgraph PI["Raspberry Pi 5 (zero runtime WAN or vault CLI dependency)"]
         TMPFS["/run/secure-home/secrets (tmpfs, mode 0700, noswap/noexec/nosuid/nodev)"]
         FILE["0400 file owned by secure-home UID/GID (atomic temp + rename)"]
         SVC["Future credential-holding container (read-only mount /run/secrets/*)"]
         RUN["Future B4 household agent sandboxes and runner-control"]
     end
 
-    OP -->|"1. Short-lived bws session (zero stdout, unset token after)"| BWS
+    OP -->|"1. Short-lived op / bws session (zero stdout, unset token after)"| VAULT
     OP -->|"2. Atomic 0400 write into tmpfs (never .env or Compose env)"| TMPFS
     TMPFS --> FILE
     FILE -->|"3. Docker Compose secrets: read-only mount"| SVC
-    RUN -.->|"BLOCKED: zero secret mount, zero BWS_ACCESS_TOKEN"| TMPFS
+    RUN -.->|"BLOCKED: zero secret mount, zero vault tokens"| TMPFS
 ```
 
 ### 5.1 Atomic operator-side materialization pattern (zero stdout, atomic swap)
 
-The preferred path runs `bws` on the operator's trusted workstation and streams
-raw secret bytes over SSH stdin into a remote `sudo bash -c '...'` atomic writer
-on the Pi so `BWS_ACCESS_TOKEN` never enters the Pi's memory.
+The preferred path runs **1Password (`op read`)** (aligned with `solar-pi`;
+Bitwarden `bws` remains supported as an optional ADR-0025 compatible path) on
+the operator's trusted workstation and streams raw secret bytes over SSH stdin
+into a remote `sudo bash -c '...'` atomic writer on the Pi so neither
+`OP_SERVICE_ACCOUNT_TOKEN` nor `BWS_ACCESS_TOKEN` ever enters the Pi's memory.
 
-> **Important stdin rule:** Never combine a pipe (`bws | jq | ssh ...`) with a
-> heredoc (`<<'REMOTE'`) on the same `ssh` command — the heredoc replaces the
-> pipe as `ssh`'s stdin and writes zero secret bytes. Pass the remote writer
-> command via `-c '...'` so `ssh` stdin carries **only** the secret bytes, and
-> use `jq -j` (not `jq -r`) for raw bearer credentials so no trailing newline is
-> appended.
+> **Important stdin rule:** Never combine a pipe (`op read ... | ssh ...` or
+> `bws | jq | ssh ...`) with a heredoc (`<<'REMOTE'`) on the same `ssh` command
+> — the heredoc replaces the pipe as `ssh`'s stdin and writes zero secret bytes.
+> Pass the remote writer command via `-c '...'` so `ssh` stdin carries **only**
+> the secret bytes, and use `op read --no-newline` / `jq -j` for raw bearer
+> credentials so no trailing newline is appended.
 
 Allowed target filenames in `/run/secure-home/secrets`:
 
@@ -510,12 +583,6 @@ Allowed target filenames in `/run/secure-home/secrets`:
 set -euo pipefail
 set +x
 umask 077
-
-# Read BWS_ACCESS_TOKEN interactively without terminal echo (never in shell history):
-read -r -s -p "BWS machine access token: " BWS_ACCESS_TOKEN
-printf '\n'
-export BWS_ACCESS_TOKEN
-trap 'unset BWS_ACCESS_TOKEN' EXIT
 
 # Portable helper: validates target filename locally and passes the remote atomic
 # writer via `sudo bash -ceu "..." _ <name>` (POSIX /bin/sh-safe, zero stdin
@@ -551,17 +618,23 @@ push_secret() {
   " _ '"$target_name"
 }
 
-# 1. Raw bearer credential (ha_read_token or openfga_client_key) — jq -j avoids trailing newline:
-bws secret get "<BWS_HA_READ_UUID>" | jq -j '.value' | push_secret "ha_read_token"
-bws secret get "<BWS_OPENFGA_KEY_UUID>" | jq -j '.value' | push_secret "openfga_client_key"
-
-# 2. Native OpenFGA Viper config (/etc/openfga/config.yaml) — JSON is valid YAML 1.2
-#    and jq safely escapes key material without echoing secret bytes to argv or stdout:
-bws secret get "<BWS_OPENFGA_KEY_UUID>" \
-  | jq '{authn: {method: "preshared", preshared: {keys: [.value]}}}' \
+# Option A (PREFERRED — 1Password CLI `op`, aligned with solar-pi):
+# Sign in interactively on your operator workstation (`eval "$(op signin)"`), never on the Pi.
+op read --no-newline "op://<VAULT>/<HA_READ_ITEM>/credential" | push_secret "ha_read_token"
+op read --no-newline "op://<VAULT>/<OPENFGA_KEY_ITEM>/credential" | push_secret "openfga_client_key"
+op read --no-newline "op://<VAULT>/<OPENFGA_KEY_ITEM>/credential" \
+  | jq -Rs '{authn: {method: "preshared", preshared: {keys: [.]}}}' \
   | push_secret "openfga_authn_config.yaml"
 
-unset BWS_ACCESS_TOKEN
+# Option B (COMPATIBLE ADR-0025 OPTION — Bitwarden Secrets Manager `bws`):
+# read -r -s -p "BWS machine access token: " BWS_ACCESS_TOKEN; printf '\n'
+# export BWS_ACCESS_TOKEN; trap 'unset BWS_ACCESS_TOKEN' EXIT
+# bws secret get "<BWS_HA_READ_UUID>" | jq -j '.value' | push_secret "ha_read_token"
+# bws secret get "<BWS_OPENFGA_KEY_UUID>" | jq -j '.value' | push_secret "openfga_client_key"
+# bws secret get "<BWS_OPENFGA_KEY_UUID>" \
+#   | jq '{authn: {method: "preshared", preshared: {keys: [.value]}}}' \
+#   | push_secret "openfga_authn_config.yaml"
+# unset BWS_ACCESS_TOKEN
 ```
 
 Verify permissions on the Pi without ever printing file contents:
@@ -629,10 +702,14 @@ docker info --format 'Logging={{.LoggingDriver}} LiveRestore={{.LiveRestoreEnabl
 
 ### 6.2 Persistent `systemd-journald` drop-in
 
-Install [`deploy/pi/journald-secure-home.conf`](../../deploy/pi/journald-secure-home.conf)
-(`Storage=persistent`, `Compress=yes`, `SystemMaxUse=512M`,
-`SystemKeepFree=10G`, `SystemMaxFileSize=64M`, `MaxRetentionSec=30day`,
-`RuntimeMaxUse=128M`):
+Raspberry Pi OS ships `/usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf`
+forcing `Storage=volatile` (RAM-only, lost on reboot) even when
+`/var/log/journal` exists. Install
+[`deploy/pi/journald-secure-home.conf`](../../deploy/pi/journald-secure-home.conf)
+at `99-secure-home.conf` so it sorts lexically after `40-*` and explicitly
+restores `Storage=persistent` alongside `Compress=yes`, `SystemMaxUse=512M`,
+`SystemKeepFree=10G`, `SystemMaxFileSize=64M`, `MaxRetentionSec=30day`, and
+`RuntimeMaxUse=128M`:
 
 ```sh
 sudo install -d -o root -g root -m 0755 /etc/systemd/journald.conf.d
@@ -640,6 +717,7 @@ sudo install -o root -g root -m 0644 \
   deploy/pi/journald-secure-home.conf \
   /etc/systemd/journald.conf.d/99-secure-home.conf
 sudo systemctl restart systemd-journald
+systemd-analyze cat-config systemd/journald.conf | grep -E '^(Storage|SystemMaxUse|SystemKeepFree|MaxRetentionSec)='
 journalctl --disk-usage
 ```
 
@@ -693,8 +771,8 @@ Pi is a rebuildable operational node — never the sole authoritative vault:
 |---|---|---|---|
 | Host hardening templates, Compose definitions, `.fga` household authorization model, canonical topology config | **Git** (`secure-home-agent-platform`) | Standard Git remote + reviewed commit SHAs | Public/internal repo (zero secrets) |
 | Telemetry, durable audit history, run evidence | **VPS PostgreSQL/TimescaleDB** (B7) | VPS database backup policy | Transport encrypted over Tailscale |
-| Service credentials & rotation metadata | **Bitwarden Secrets Manager (`bws`)** | Bitwarden encrypted vault (operator-side only) | Always encrypted in vault; never placed in Pi/VPS data backups |
-| Pi-local Household OpenFGA SQLite tuples (post-ADR-0026) | Pi operational SQLite (direct local write) + **encrypted async off-Pi export on VPS** | Periodic (every 15 min) + post-mutation `fga store export` / paginated tuple snapshot encrypted with `age` or GPG prior to shipping to VPS | **Mandatory** (Proposed ADR-0026 S8 — relationship graph exposes occupancy & guest windows) |
+| Service credentials, `age` recovery keys, & rotation metadata | **1Password** (preferred operator vault, aligned with `solar-pi`); **Bitwarden (`bws`)** compatible ADR-0025 option | Encrypted owner vault (operator-side only; private `age` recovery keys NEVER stored on Pi) | Always encrypted in vault; never placed in Pi/VPS data backups |
+| Pi-local Household OpenFGA SQLite tuples (post-ADR-0026) | Pi operational SQLite (direct local write) + **encrypted async off-Pi export on VPS** | Periodic (every 15 min) + post-mutation `fga store export` / paginated tuple snapshot encrypted with **public-key-only `age`** (`--recipient-file` containing `age1...` public key; private key stays off-Pi in 1Password) prior to shipping off-Pi | **Mandatory** (Proposed ADR-0026 S8 — relationship graph exposes occupancy & guest windows) |
 | Local SQLite integrity check before backup | `/var/lib/secure-home/openfga/openfga.db` | Offline read-only snapshot via `sqlite3 ... ".backup ..."` + `PRAGMA integrity_check;` (never raw `cp` of active WAL files) | Encrypted before transfer |
 
 ### 7.3 Explicit RPO and RTO expectations
@@ -764,13 +842,21 @@ any household service is ever authorized to launch:
 3. **Verify post-reboot invariants (expected within 90 seconds of power-on):**
    - SSH succeeds **only** with public key (test `ssh -o PubkeyAuthentication=no -o PasswordAuthentication=yes <OPERATOR_USER>@<PI_HOST>` and verify `Permission denied (publickey)`).
    - `eth0` holds its static reserved LAN IP; `wlan0` remains `DOWN`.
-   - `sudo bash deploy/pi/verify-host-readiness.sh` exits **`0`** with 0 failures:
+   - `sudo bash deploy/pi/verify-host-readiness.sh` and
+     `sudo bash deploy/pi/check-drift.sh` both exit **`0`** with 0 failures:
+     - kernel `memory` cgroup controller active in `/sys/fs/cgroup/cgroup.controllers`;
      - `nftables.service` active with `policy drop` and `docker_user_guard`;
-     - `rpcbind`, `cups*`, `bluetooth`, `lightdm`, `ModemManager` all inactive;
+     - `rpcbind*` and `nfs-blkmap` inactive and port `111` closed (with
+       `ModemManager` reviewed and owner-gated units left intact unless opted out);
      - `docker.service` active with `/etc/docker/daemon.json` settings applied;
      - `systemd-timesyncd` synchronized;
-     - `/var/log/journal` persisted across reboot and bounded by `SystemMaxUse=512M`;
-     - `/run/secure-home/secrets` mounted as a dedicated `tmpfs` (`0700`, `noswap,noexec,nosuid,nodev`) and **empty** (proving zero plaintext secrets survived reboot).
+     - effective `journald` `Storage=persistent` (overriding
+       `40-rpi-volatile-storage.conf`) and bounded by `SystemMaxUse=512M`;
+     - `/run/secure-home/secrets` mounted as a dedicated `tmpfs` (`0700`,
+       `noswap,noexec,nosuid,nodev`) and **empty** (proving zero plaintext
+       secrets survived reboot);
+     - `/opt/secure-home/provenance.json` valid and matching
+       `deploy/pi/host-baseline.manifest.json`.
 4. **Execute controlled hard power-loss test (non-production validation window):**
    - Disconnect power cleanly at the PSU/UPS outlet for 15 seconds, then restore
      power.
@@ -811,16 +897,13 @@ Once authorized services are running, extend the power-loss drill to verify:
 ### Read-only repository template checks (run anywhere before copying to Pi)
 
 ```sh
-# 1. Bash syntax check for read-only readiness script
-bash -n deploy/pi/verify-host-readiness.sh
+# 1. Full offline static validation (manifest SHA-256 parity, JSON, Compose, templates, bash -n, sanitization)
+bash deploy/pi/validate-config.sh
 
-# 2. JSON validation for hardened Docker daemon template
-python3 -m json.tool deploy/pi/docker-daemon.json >/dev/null
+# 2. Offline disposable-fixture verification suite (idempotent staging apply, drift detection, readiness, backup/restore)
+uv run pytest tests/test_pi_infrastructure.py
 
-# 3. Compose schema & interpolation parse check (read-only; starts nothing)
-docker compose -f deploy/pi/docker-compose.template.yml config >/dev/null
-
-# 4. Repository formatting, scaffold, and tracked-secret checks
+# 3. Repository formatting, scaffold, and tracked-secret checks
 pnpm run format:check
 bash scripts/validate-scaffold.sh
 bash scripts/scan-secrets.sh
@@ -829,10 +912,12 @@ bash scripts/scan-secrets.sh
 ### Read-only target-host ARM64 verification (run on the Pi)
 
 ```sh
-# Full baseline host-readiness check (strictly read-only; never prints secrets)
+# Full baseline host-readiness and configuration drift checks (strictly read-only; never prints secrets)
 sudo bash deploy/pi/verify-host-readiness.sh
+sudo bash deploy/pi/check-drift.sh
 
-# Verify ARM64 kernel, Debian userspace, and Docker platform alignment
+# Verify kernel memory cgroup controller, ARM64 userspace, and Docker platform alignment
+grep -qw memory /sys/fs/cgroup/cgroup.controllers && echo "memory cgroup OK"
 uname -m && dpkg --print-architecture && docker info --format '{{.Architecture}}'
 
 # Validate installed host configs without mutating state
@@ -897,7 +982,8 @@ sudo systemctl daemon-reload
 - **Runbooks & templates:**
   - [`INDEX.md`](INDEX.md) — Operations runbook index
   - [`pi-bootstrap.md`](pi-bootstrap.md) — Initial Pi checkout and developer toolchain bootstrap
-  - [`deploy/pi/README.md`](../../deploy/pi/README.md) — Reviewable Pi configs, Compose template, and readiness script
+  - [`pi-recovery-and-reproducibility.md`](pi-recovery-and-reproducibility.md) — IaC tool evaluation, APT provenance, Tailscale WAN-down lifecycle, operator entry points, and replacement-NVMe rebuild checklist
+  - [`deploy/pi/README.md`](../../deploy/pi/README.md) — Reviewable Pi configs, Compose template, manifest, and operator scripts
   - [`deploy/README.md`](../../deploy/README.md) & [`deploy/AGENTS.md`](../../deploy/AGENTS.md) — Deployment asset boundaries
 - **Governing architecture & ADRs:**
   - [ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md) (hybrid-home profile & local-first availability)
