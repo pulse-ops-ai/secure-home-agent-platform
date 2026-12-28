@@ -65,18 +65,21 @@ unmodified and zero Home Assistant deployment files SHALL be created inside
 
 The lifecycle governance model SHALL enforce a strict two-stage authorization
 boundary separating **Stage A (Standalone Home Assistant Container installation
-and private owner onboarding)** from **Stage B (Secure Home control-plane
-read-only integration)**, documenting an explicit four-tier Authorization
-Matrix and proving that Stage A does NOT depend on Proposed ADR-0025 live
-read-token creation, Proposed ADR-0026 OpenFGA deployment, `#131` governance
-activation, or agent runner execution.
+and private owner onboarding under Path 1B)** from **Stage B (Secure Home
+control-plane read-only integration)**, documenting an explicit four-tier
+Authorization Matrix and proving that Stage A does NOT depend on Proposed
+ADR-0025 live read-token creation or Bitwarden Secrets Manager, Proposed
+ADR-0026 OpenFGA deployment, `#131` governance activation, agent runner
+execution or workload identity (`ADR-0020`/`ADR-0027`), Gridwise, or SSH
+hardening (which remains optional and explicitly deferred for Stage A).
 
 #### Scenario: Stage A standalone authorization remains independent of Stage B gates
 
-- **GIVEN** owner acceptance of ADR-0028, Stage A authoring authorization for `deploy/home-assistant/`, and explicit operator execution authorization on `home-agent-pi`
-- **WHEN** Stage A readiness prerequisites are evaluated while ADR-0025 (`U10`), ADR-0026 (`U8`), `#131`, and agent runners (`U2`/`U3`/`U4`) remain inactive
+- **GIVEN** owner acceptance of ADR-0028, Stage A authoring authorization for `deploy/home-assistant/` (Path 1B), and explicit operator execution authorization on `home-agent-pi`
+- **WHEN** Stage A readiness prerequisites are evaluated while ADR-0025 (`U10` / Bitwarden), ADR-0026 (`U8` / OpenFGA), `#131`, agent runners / workload identity (`U2`/`U3`/`U4`), Gridwise, and optional SSH hardening remain inactive or deferred
 - **THEN** Stage A standalone Home Assistant Container deployment and private owner onboarding have zero unsatisfied technical dependencies on Stage B gates
-- **AND** zero Secure Home service users, LLATs, `/run/secure-home/secrets/` files, or OpenFGA tuples are created during Stage A
+- **AND** zero Secure Home service users, LLATs, `/run/secure-home/secrets/` files, OpenFGA tuples, or Gridwise couplings are created during Stage A
+- **AND** existing SSH auth, `authorized_keys`, `sudo`, and `tmux` configuration on `home-agent-pi` are preserved intact
 
 #### Scenario: Stage B control-plane integration attempted without Stage B governance gates is refused
 
@@ -109,52 +112,64 @@ credential-free health check.
 - **THEN** the attempt fails closed as a prerequisite failure
 - **AND** container launch is blocked until an immutable `linux/arm64` digest is pinned and kernel memory cgroups are active after reboot
 
-### Requirement: LAN-Scoped Host Networking, Minimal Privileges, and Optional Radio Isolation
+### Requirement: Two-Phase Host Networking, Minimal Privileges, Retained Host Daemons, and Conditional Radio Isolation
 
 The Home Assistant Container operational posture SHALL document the
-`network_mode: host` versus bridge networking trade-off for household LAN
-device discovery, enforce host `nftables` rules scoping `:8123` strictly to the
-household LAN subnet and private Tailscale CGNAT (with zero WAN port-forwarding
-and zero Tailscale Funnel) and discovery UDP (`5353`, `1900`) strictly to the
-wired LAN interface, prohibit `privileged: true` and `/var/run/docker.sock`,
+`network_mode: host` versus bridge networking trade-off (explicitly stating
+that Docker's `DOCKER-USER` `forward` chain does NOT filter `network_mode: host`
+traffic and that the host `nftables` `inet secure_home_host input` chain
+governs `8123/tcp`, `5353/udp`, and `1900/udp`), SHALL enforce a **Two-Phase
+Network Policy** during Stage A — **Phase 1** explicitly dropping TCP `8123` on
+ALL non-loopback interfaces so unclaimed first-owner onboarding occurs
+exclusively via an explicitly authorized operator SSH local port-forward
+(`ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi` → `http://127.0.0.1:8123`,
+with owner credentials + TOTP MFA saved in **1Password**), and **Phase 2**
+opening LAN/Tailscale `:8123` (aligned with external UniFi VLAN/DHCP controls)
+and LAN-only discovery UDP (`5353`, `1900`) ONLY AFTER owner account + MFA +
+first encrypted backup are confirmed, with zero WAN port-forwarding and zero
+Tailscale Funnel — SHALL prohibit `privileged: true` and `/var/run/docker.sock`,
 minimize Linux capabilities via `cap_drop: [ALL]` + `no-new-privileges:true`,
-prefer ESPHome Bluetooth Proxies over mounting `/run/dbus:ro`, and require
-`ModemManager.service` masking plus deterministic `/dev/serial/by-id/...`
-mapping for any future USB Zigbee/Z-Wave/Thread coordinator.
+retain host `bluez` and `avahi-daemon` (with container `/run/dbus:ro` opt-in),
+and classify `ModemManager.service` (and `cups*`) disabling as **conditional**
+(after confirming no operational dependencies, matching PR #181's opt-in
+`--disable-modem-manager`, and strictly required before attaching any future
+USB `/dev/serial/by-id/...` radio coordinator).
 
-#### Scenario: Stage A LAN discovery and private onboarding operate with zero WAN or privileged exposure
+#### Scenario: Phase 1 onboarding locks down unclaimed `:8123` to operator SSH loopback tunnel before Phase 2 opens LAN discovery
 
-- **GIVEN** Home Assistant Container running with `network_mode: host` under Track 3 + Stage A `nftables` rules
-- **WHEN** a household owner connects over the local LAN or private Tailscale CGNAT to `:8123`
-- **THEN** LAN/Tailscale `:8123` access and LAN-only mDNS/SSDP discovery are permitted while WAN ingress and Tailscale Funnel remain dropped/disabled
-- **AND** `privileged: true`, `/var/run/docker.sock`, and dangerous capabilities (`SYS_ADMIN`, `SYS_MODULE`, `SYS_PTRACE`, `SYS_RAWIO`) are absent
-- **AND** `bluetooth.service` remains masked unless the owner explicitly opts into onboard Pi BLE with read-only `/run/dbus:ro`, and `ModemManager.service` is masked before any USB radio attachment
+- **GIVEN** an unclaimed Home Assistant Container starting in `network_mode: host` under Phase 1 host `nftables` `input` rules
+- **WHEN** the operator initiates first-owner onboarding
+- **THEN** host `nftables` `input` explicitly drops TCP `8123` on ALL non-loopback interfaces (`eth0`, `tailscale0`, `wlan0`, WAN) so unclaimed `:8123` is unreachable from both household LAN and Tailscale
+- **AND** the owner completes account creation and TOTP MFA exclusively via `ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi` (`http://127.0.0.1:8123`), storing credentials and MFA in **1Password**, and captures the first `age -e -R` backup BEFORE enabling Phase 2 LAN/Tailscale `:8123` and LAN-only mDNS/SSDP rules
+- **AND** `privileged: true`, `/var/run/docker.sock`, and dangerous capabilities (`SYS_ADMIN`, `SYS_MODULE`, `SYS_PTRACE`, `SYS_RAWIO`) are absent, host `bluez` and `avahi-daemon` are retained, and `ModemManager.service` is disabled conditionally only after confirming no modem dependency (and strictly before attaching a USB radio stick)
 
-#### Scenario: Privileged mode, volatile `/dev/ttyUSB0` mapping, or WAN/Funnel exposure is rejected
+#### Scenario: Exposing unclaimed `:8123` to LAN/tailnet, privileged mode, volatile `/dev/ttyUSB0` mapping, or WAN/Funnel exposure is rejected
 
-- **GIVEN** a container configuration requesting `privileged: true`, mapping `/dev/ttyUSB0` or `/dev:/dev`, mounting `/run/dbus` read-write, or enabling Tailscale Funnel / WAN forwarding to `:8123`
+- **GIVEN** a Stage A onboarding procedure exposing unclaimed `:8123` on `$LAN_IFACE` or `$TAILSCALE_IFACE`, or a container configuration requesting `privileged: true`, mapping `/dev/ttyUSB0` or `/dev:/dev`, mounting `/run/dbus` read-write, or enabling Tailscale Funnel / WAN forwarding to `:8123`
 - **WHEN** reviewed against the lifecycle specification
 - **THEN** the configuration is rejected as a security boundary violation
 
-### Requirement: Encrypted Off-Host Backup, Schema-Safe Rollback, and Verified-Status Hardware Restore
+### Requirement: Public-Key-Only `age` Off-Host Backup, Schema-Safe Rollback, and Verified-Status Hardware Restore
 
-The operational lifecycle SHALL mandate consistent SQLite capture before
-archiving, asymmetric public-key encryption (`age` or GPG) on-host with private
-decryption key custody strictly off `home-agent-pi`, documented off-host
-retention, schema-safe upgrade rollback requiring pre-upgrade snapshot
+The operational lifecycle SHALL mandate consistent SQLite capture with
+fail-closed `PRAGMA integrity_check;` (`= "ok"`) before archiving,
+**public-key-only `age`** encryption on-host (`age -e -R <pub.txt>`) with
+private decryption key custody strictly off `home-agent-pi` in **1Password** +
+offline recovery sheet, documented off-host retention and basename `sha256sum`
+verification, schema-safe upgrade rollback requiring pre-upgrade snapshot
 restoration alongside previous digest reversion, and an explicit bare-metal
 hardware restore procedure marked **UNVERIFIED** until an authorized live
 recovery drill succeeds.
 
 #### Scenario: Upgrade failure rolls back safely without SQLite schema corruption
 
-- **GIVEN** a controlled Home Assistant digest upgrade preceded by an encrypted cold snapshot and recorded pre-upgrade `linux/arm64` digest
+- **GIVEN** a controlled Home Assistant digest upgrade preceded by a cold `age -e -R` snapshot, fail-closed `PRAGMA integrity_check;` (`= "ok"`), and fail-closed container/image `repo_digest` manifest
 - **WHEN** the upgraded release fails health verification or breaks integrations after running SQLite recorder migrations
-- **THEN** the rollback procedure stops the container gracefully (`stop_grace_period: 60s`), preserves the failed config directory for forensics, restores the matching pre-upgrade snapshot, verifies `PRAGMA integrity_check;`, and reverts to the exact pre-upgrade `linux/arm64` digest
+- **THEN** the rollback procedure stops the container gracefully (`stop_grace_period: 60s`), preserves the failed config directory for forensics, restores the matching pre-upgrade snapshot, enforces `[ "$INTEGRITY" = "ok" ]`, and reverts to the exact pre-upgrade `linux/arm64` digest
 
 #### Scenario: Image-only downgrade without snapshot restore or plaintext off-host backup is refused
 
-- **GIVEN** an attempt to ship unencrypted `/var/lib/home-assistant/config` archives off-host, store the `age`/GPG private decryption key on `home-agent-pi`, or downgrade the HA image digest across recorder schema migrations without restoring the pre-upgrade snapshot
+- **GIVEN** an attempt to ship unencrypted `/var/lib/home-assistant/config` archives off-host, store the `age` private decryption key on `home-agent-pi`, or downgrade the HA image digest across recorder schema migrations without restoring the pre-upgrade snapshot
 - **WHEN** evaluated against the lifecycle contract
 - **THEN** the procedure is rejected as a data-integrity or confidentiality violation
 - **AND** bare-metal hardware restore status remains explicitly labeled `UNVERIFIED` until drill evidence (`HA-O4`) is recorded
@@ -162,12 +177,13 @@ recovery drill succeeds.
 ### Requirement: Strict Separation From Secure Home Service Credentials and Zero-Secret Tracking
 
 The Home Assistant Container NVMe root (`/var/lib/home-assistant/config`) and
-private human owner credentials SHALL remain strictly isolated from Secure Home
-control-plane storage (`/var/lib/secure-home/`), ephemeral `noswap` `tmpfs`
-secrets (`/run/secure-home/secrets/`), OpenFGA keys, and future Stage B
-`svc_platform_ha_read` service tokens, and tracked repository files SHALL
-contain zero secrets, real private LAN IPs, real MAC addresses, or real tailnet
-domains.
+private human owner credentials (stored in **1Password** per the `solar-pi`
+model, with zero Bitwarden requirement in Stage A) SHALL remain strictly
+isolated from Secure Home control-plane storage (`/var/lib/secure-home/`),
+ephemeral `noswap` `tmpfs` secrets (`/run/secure-home/secrets/`), OpenFGA keys,
+Gridwise, and future Stage B `svc_platform_ha_read` service tokens, and tracked
+repository files SHALL contain zero secrets, real private LAN IPs, real MAC
+addresses, or real tailnet domains.
 
 #### Scenario: Disjoint filesystem mounts enforce mutual isolation between Home Assistant and Secure Home
 
@@ -203,22 +219,25 @@ domains.
   [`deploy/AGENTS.md`](../../../../../deploy/AGENTS.md), and
   [`deploy/README.md`](../../../../../deploy/README.md) remain completely unchanged by
   PR-1.
-- Aligns directly with sibling PR #172 (`docs/operations/pi-deployment-baseline.md`
-  and `deploy/pi/`) without modifying any PR #172 files or creating broken
-  index references prior to rebase.
+- Aligns directly with merged PR #172 (`docs/operations/pi-deployment-baseline.md`
+  and `deploy/pi/`) and PR #181's opt-in `--disable-modem-manager` host-prep
+  posture without modifying any `deploy/` files in PR-1.
 
 ## Deferred Behavior
 
 - **PR-2 (blocked on ADR-0028 acceptance + explicit Stage A authoring task
-  contract):** Narrow governance amendment to `deploy/AGENTS.md`,
+  contract — Path 1B):** Narrow governance amendment to `deploy/AGENTS.md`,
   `deploy/README.md`, and `deploy/compose/README.md`, plus authoring of inert
   `deploy/home-assistant/` (`docker-compose.yml`, `.env.example`, `README.md`)
   and static Compose security verification.
 - **Stage A Live Execution (blocked on operator execution authorization —
   never coding-agent executed):** Host prep on `home-agent-pi` (`cmdline.txt`
-  memory cgroup + reboot, `ModemManager` masking, Stage A `nftables`, NVMe dirs),
-  `docker compose up -d`, private owner onboarding + MFA, first encrypted
-  backup, and live restore drill (`HA-O4`).
+  memory cgroup + reboot, `daemon.json`, persistent `journald`, retained
+  `bluez`/`avahi`, optional deferred SSH hardening, conditional `ModemManager`/
+  `cups*` disable, NVMe dirs), Phase 1 `nftables` non-loopback `8123/tcp` drop,
+  `docker compose up -d`, operator SSH local-forward onboarding + **1Password**
+  MFA, first `age -e -R` encrypted backup, Phase 2 `nftables` LAN/Tailscale
+  rules, and live restore drill (`HA-O4`).
 - **Stage B Control-Plane Integration (blocked on Proposed ADR-0025 + Proposed
   ADR-0026 + `#131` readiness + Stage B authorization):** Provisioning
   `svc_platform_ha_read`, `/run/secure-home/secrets/ha_read_token`, narrow

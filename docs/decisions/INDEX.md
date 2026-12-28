@@ -250,12 +250,16 @@ action in its own change.
 > deployment file under [`deploy/`](../../deploy/), and authorizes no live
 > launch on `home-agent-pi`. It proposes retaining Debian 13 + Docker Compose
 > (rejecting Home Assistant OS), distinguishing inert digest-pinned container
-> deployment descriptors from non-Git household HA configuration/state, and
-> separating Stage A standalone Home Assistant Container setup from Stage B
-> Secure Home control-plane read-only integration (which stays gated on
-> Proposed [ADR-0025](ADR-0025-select-home-assistant-credential-strategy.md),
-> Proposed [ADR-0026](ADR-0026-choose-household-openfga-topology.md), and
-> `#131` readiness).
+> deployment descriptors (`deploy/home-assistant/`, Path 1B) from non-Git
+> household HA configuration/state, enforcing a two-phase Stage A onboarding
+> firewall (SSH local-forward loopback-only onboarding before Phase 2 LAN/tailnet
+> discovery rules), and separating Stage A standalone Home Assistant Container
+> setup (zero coupling to OpenFGA, agent runners, workload identity, Gridwise,
+> or Bitwarden) from Stage B Secure Home control-plane read-only integration
+> (which stays gated on Proposed
+> [ADR-0025](ADR-0025-select-home-assistant-credential-strategy.md), Proposed
+> [ADR-0026](ADR-0026-choose-household-openfga-topology.md), and `#131`
+> readiness).
 
 ### ADR-0023 acceptance record
 

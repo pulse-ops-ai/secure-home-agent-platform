@@ -63,17 +63,31 @@ Installation & Lifecycle** on `home-agent-pi`:
    integration).
 2. **Operational Lifecycle Runbook**
    ([`docs/operations/home-assistant-container-lifecycle.md`](../../../docs/operations/home-assistant-container-lifecycle.md))
-   defining all 14 lifecycle domains: pinned `linux/arm64` SHA-256 digest
-   workflow, disjoint NVMe layout, `TZ=America/Chicago` + NTP clock sync,
-   kernel `cgroup_enable=memory cgroup_memory=1` prerequisite + resource and
-   log ceilings, `restart: unless-stopped` + `stop_grace_period: 60s` + local
-   healthcheck, private LAN/Tailscale owner onboarding + MFA, `network_mode:
-   host` vs. bridge trade-off + LAN-scoped `nftables`, minimal non-privileged
-   capabilities, Bluetooth/ESPHome proxy + `ModemManager` masking +
-   `/dev/serial/by-id/...` radio strategy, `age`/`gpg` encrypted off-host
-   backups with off-Pi key custody, unverified-until-drilled replacement
-   hardware restore, schema-safe upgrade rollback, strict separation from
-   Secure Home service credentials, and a 4-tier Authorization Matrix.
+   defining all lifecycle domains under the owner's Track 4 **Path 1B**
+   direction: pinned `linux/arm64` SHA-256 digest workflow, disjoint NVMe
+   layout, `TZ=America/Chicago` + NTP clock sync, kernel
+   `cgroup_enable=memory cgroup_memory=1` prerequisite + resource and log
+   ceilings, `restart: unless-stopped` + `stop_grace_period: 60s` + local
+   healthcheck, **two-phase Stage A onboarding** (Phase 1 `nftables` `input`
+   dropping all non-loopback `8123/tcp` + operator SSH local port-forward
+   `ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi` + **1Password** MFA, then
+   Phase 2 post-onboarding LAN/tailnet + LAN-only mDNS/SSDP discovery rules
+   aligned with external **UniFi** VLAN/DHCP controls), explicit `network_mode:
+   host` (`DOCKER-USER` does not filter HA; host `nftables` `input` governs),
+   minimal non-privileged capabilities, retained `bluez` & `avahi-daemon`,
+   **conditional** `ModemManager` / `cups*` disabling (matching PR #181's
+   opt-in `--disable-modem-manager`, required before attaching a USB
+   `/dev/serial/by-id/...` radio coordinator), **optional & deferred SSH
+   hardening** (preserving existing SSH auth, `authorized_keys`, `sudo`, and
+   `tmux`), headless operation with console recovery & autologin disable during
+   future host prep, **public-key-only `age -e -R <pub.txt>`** encrypted
+   off-host backups with private key strictly in **1Password** off-Pi,
+   dedicated Tailscale server identity + restricted ACL roadmap before
+   January 30, 2027, unverified-until-drilled replacement hardware restore,
+   schema-safe upgrade rollback, strict separation from Secure Home credentials
+   and zero coupling to OpenFGA/runners/workload-identity/Gridwise/Bitwarden,
+   a Path 1B operator execution/onboarding/rollback plan, and a 4-tier
+   Authorization Matrix.
 3. **Governed OpenSpec planning package** cleanly separating PR-1 (this
    proposal, ADR-0028, and runbook — authorized) from deferred PR-2 (narrow
    `deploy/` governance amendment + inert `deploy/home-assistant/` authoring —
@@ -166,16 +180,20 @@ transition.
 
 - **Deployment and host isolation:** Defines strict Pi 5 NVMe directory
   separation (`/var/lib/home-assistant/config` vs. `/var/lib/secure-home/` vs.
-  `/run/secure-home/secrets/`), default-deny LAN/Tailscale `nftables` scoping,
-  prohibition of `privileged: true` and WAN/Tailscale Funnel exposure, and
-  kernel `memory` cgroup enforcement.
-- **Encryption and household privacy:** Requires on-host asymmetric public-key
-  encryption (`age`/`gpg`) for Home Assistant config/recorder backups with
-  private decryption keys stored strictly off-Pi.
+  `/run/secure-home/secrets/`), two-phase host `nftables` `input` scoping
+  (Phase 1 dropping all non-loopback `8123/tcp` so unclaimed onboarding occurs
+  strictly over operator SSH local port-forward; Phase 2 opening LAN/tailnet
+  `:8123` + LAN-only discovery after MFA + first encrypted backup, complemented
+  by external UniFi VLAN/DHCP controls), prohibition of `privileged: true` and
+  WAN/Tailscale Funnel exposure, kernel `memory` cgroup enforcement, conditional
+  `ModemManager` masking, and optional deferred SSH hardening.
+- **Encryption and household privacy:** Requires public-key-only
+  `age -e -R <pub.txt>` encryption on-host for Home Assistant config/recorder
+  backups with private decryption keys stored strictly off-Pi in **1Password**.
 - **Secrets and credentials:** Strictly zero secrets, real private IPs, MAC
   addresses, or tailnet domains in tracked files; strict separation between
-  Stage A human owner credentials and future Stage B `svc_platform_ha_read`
-  credentials.
+  Stage A human owner credentials (**1Password**, `solar-pi` model; zero
+  Bitwarden requirement) and future Stage B `svc_platform_ha_read` credentials.
 - **Governance authority boundaries:** Preserves existing `deploy/AGENTS.md`
   and `deploy/README.md` restrictions untouched in PR-1 and formalizes the
   proposed diff for separate owner authorization.
@@ -204,10 +222,15 @@ transition.
 
 - **Already implemented:** Repository scaffold validation
   (`scripts/validate-scaffold.sh`), secret scanning (`scripts/scan-secrets.sh`),
-  OpenSpec CLI validation, and accepted ADR-0001–ADR-0019 / ADR-0021–ADR-0024.
-- **Coordinating parallel tracks (not required to merge PR-1):** Sibling
-  Track 3 PR #172 (`pi-deployment-baseline.md` and `deploy/pi/`), which Stage A
-  live execution builds upon.
+  OpenSpec CLI validation, merged Track 3 Pi host-hardening baseline (PR #172:
+  [`docs/operations/pi-deployment-baseline.md`](../../../docs/operations/pi-deployment-baseline.md)
+  and [`deploy/pi/`](../../../deploy/pi/README.md)), and accepted
+  ADR-0001–ADR-0019 / ADR-0021–ADR-0024.
+- **Coordinating parallel tracks & external infrastructure:** Sibling PR #181
+  (opt-in `--disable-modem-manager` host automation), external **UniFi**
+  LAN VLAN/firewall & static `eth0` DHCP reservation, **1Password** operator
+  vault (`solar-pi` model), and planned Tailscale dedicated server identity +
+  restricted ACL migration before January 30, 2027 key expiry.
 - **External / future gates:** Owner acceptance of ADR-0028 + Stage A authoring
   authorization (PR-2); operator execution authorization (Stage A live launch);
   ADR-0025 + ADR-0026 + `#131` readiness (Stage B control-plane integration).
@@ -242,9 +265,10 @@ A reviewer or household operator can:
    Home Assistant Container digest during Stage A operator acceptance testing
    (must remain strictly non-privileged and exclude `SYS_ADMIN`/`SYS_MODULE`/
    `SYS_PTRACE`).
-2. **Owner BLE choice at Stage A launch:** Confirm whether the household adopts
-   recommended ESPHome Bluetooth Proxies (keeping host `bluetooth.service`
-   masked) or explicitly opts into onboard Pi `hci0` via read-only `/run/dbus:ro`.
+2. **Owner container D-Bus choice at Stage A launch:** Host `bluez` and
+   `avahi-daemon` are retained on `home-agent-pi`; confirm whether Home
+   Assistant leaves `/run/dbus` unmounted (using ESPHome Bluetooth Proxies) or
+   mounts `/run/dbus:ro` strictly read-only for onboard Pi `hci0` BLE.
 3. **Authorized live restore drill target:** Confirm whether the mandatory
    Stage A recovery drill (`HA-O4`) runs on a spare NVMe/SD image or a clean
    staging config directory before declaring bare-metal restore verified.

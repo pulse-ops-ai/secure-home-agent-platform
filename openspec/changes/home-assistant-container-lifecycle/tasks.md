@@ -52,7 +52,7 @@ contract — never this file, and never the assurance artifact.
 |---|---|---|---|
 | **PR-1** | Proposed `ADR-0028`, `docs/decisions/INDEX.md`, `docs/operations/home-assistant-container-lifecycle.md`, `docs/operations/INDEX.md`, and `openspec/changes/home-assistant-container-lifecycle/**` | **inert / planning only** (`ADR-0028` is `Proposed`; `deploy/` untouched) | All PR-1 tasks complete and all local validation gates (`format:check`, `openspec validate --strict`, `validate-scaffold.sh`, `scan-secrets.sh`, targeted pytest governance/docs suites) pass |
 | **PR-2** *(deferred, `NOT_AUTHORIZED`)* | Narrow `deploy/AGENTS.md` + `deploy/README.md` + `deploy/compose/README.md` edits; inert `deploy/home-assistant/` (`docker-compose.yml`, `.env.example`, `README.md`) + static Compose check (`HA-O2`) | **inert deployment descriptor** (never executed by coding agents) | Blocked until `ADR-0028` is accepted and Stage A authoring contract is issued |
-| **Stage A Operator Execution** *(deferred, `NOT_AUTHORIZED`)* | Live Pi 5 host prep (`cgroup_enable=memory cgroup_memory=1` + reboot, `ModemManager` masked, Stage A `nftables`), `docker compose up -d`, private owner onboarding + MFA, encrypted off-host backup, live restore drill (`HA-O4`) | **operator-executed Stage A runtime** (zero Secure Home credentials) | Blocked until explicit human operator execution authorization |
+| **Stage A Operator Execution** *(deferred, `NOT_AUTHORIZED`)* | Live Pi 5 host prep (`cgroup_enable=memory cgroup_memory=1` + reboot, `daemon.json`, persistent `journald`, retained `bluez`/`avahi`, optional deferred SSH hardening, conditional `ModemManager`/`cups*` disable), Phase 1 `nftables` non-loopback `8123` drop, `docker compose up -d`, operator SSH local-forward onboarding + **1Password** MFA, public-key-only `age -e -R` off-host backup, Phase 2 LAN/Tailscale `nftables`, live restore drill (`HA-O4`) | **operator-executed Stage A runtime** (zero Secure Home / OpenFGA / Runner / Bitwarden / Gridwise coupling) | Blocked until explicit human operator execution authorization |
 | **Stage B Integration** *(deferred, `NOT_AUTHORIZED`)* | `svc_platform_ha_read` provisioning, `/run/secure-home/secrets/ha_read_token`, narrow `br-*` → `8123/tcp` rule, `ReadOnlyHomeAssistantClient` & `household-openfga` launch | **governed control-plane integration** | Blocked until ADR-0025, ADR-0026, `#131`, and Stage B authorization complete |
 
 ---
@@ -100,17 +100,20 @@ PR-1 is complete only when:
 
   **Implements**
 
-  - Requirement: Pinned ARM64 Image, Host Prerequisites, Bounded Resources, and Graceful Shutdown; LAN-Scoped Host Networking, Minimal Privileges, and Optional Radio Isolation; Encrypted Off-Host Backup, Schema-Safe Rollback, and Verified-Status Hardware Restore; Strict Separation From Secure Home Service Credentials
+  - Requirement: Pinned ARM64 Image, Host Prerequisites, Bounded Resources, and Graceful Shutdown; Two-Phase Host Networking, Minimal Privileges, Retained Host Daemons, and Conditional Radio Isolation; Public-Key-Only `age` Off-Host Backup, Schema-Safe Rollback, and Verified-Status Hardware Restore; Strict Separation From Secure Home Service Credentials
   - Invariant(s): `HAL-INV-003` through `HAL-INV-009`
   - Design decision(s): `D4`, `D5`, `D6`, `D7`
 
   **Change**
 
-  Author the complete 14-topic operational strategy and lifecycle runbook
-  aligned with Track 3 (`docs/operations/pi-deployment-baseline.md`,
-  `deploy/pi/`) and empirically verified `home-agent-pi` gaps, using strictly
-  RFC 5737 / RFC 6598 / RFC 8375 placeholders, and index it cleanly in
-  `docs/operations/INDEX.md`.
+  Author the complete Path 1B operational strategy, two-phase SSH-tunnel
+  onboarding & `nftables` `input` policy, operator execution/onboarding/rollback
+  checklists, and lifecycle runbook aligned with Track 3
+  (`docs/operations/pi-deployment-baseline.md`, `deploy/pi/`), PR #181's opt-in
+  `--disable-modem-manager`, external UniFi controls, 1Password (`solar-pi`
+  model), retained `bluez`/`avahi`, optional deferred SSH hardening, and
+  public-key-only `age -e -R` backups using strictly RFC 5737 / RFC 6598 /
+  RFC 8375 placeholders, and index it cleanly in `docs/operations/INDEX.md`.
 
   **Proof required**
 

@@ -19,11 +19,12 @@ running **Home Assistant Container** on Debian 13 ARM64 (`home-agent-pi`).
 >
 > - **Coding agents may NEVER run deployment commands or touch a live host**
 >   ([`deploy/AGENTS.md`](../../deploy/AGENTS.md)).
-> - **Stage A** (standalone private Home Assistant Container) requires owner
->   acceptance of Proposed ADR-0028 + narrow `deploy/` governance amendment +
->   explicit operator execution authorization — and is **proven independent**
->   of Proposed ADR-0025 (`U10`), Proposed ADR-0026 (`U8`), `#131` governance
->   activation, and agent runners (§14).
+> - **Stage A (Path 1B standalone private Home Assistant Container)** requires
+>   owner acceptance of Proposed ADR-0028 + narrow `deploy/` governance
+>   amendment + explicit operator execution authorization — and is **proven
+>   independent** of Proposed ADR-0025 (`U10` / Bitwarden), Proposed ADR-0026
+>   (`U8` / OpenFGA), `#131` governance activation, agent runners / workload
+>   identity (`ADR-0020`/`ADR-0027`), and Gridwise (§14, §15).
 > - **Stage B** (Secure Home control-plane read-only integration) remains
 >   strictly gated on Proposed
 >   [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md),
@@ -31,21 +32,57 @@ running **Home Assistant Container** on Debian 13 ARM64 (`home-agent-pi`).
 >   [ADR-0026](../decisions/ADR-0026-choose-household-openfga-topology.md),
 >   `#131` governance readiness, and explicit Stage B authorization.
 
-## Audience and prerequisites
+## Audience, external infrastructure, and prerequisites
 
 - **Audience:** The household owner or an explicitly authorized human operator
   with local console or SSH access to the Raspberry Pi 5 (`home-agent-pi`).
+- **Owner-selected Track 4 Path 1B operating choices:**
+  - **Path 1B deployment model:** Version-controlled, inert, digest-pinned
+    descriptor under `deploy/home-assistant/` (authored only after ADR-0028
+    acceptance and Stage A authoring authorization); household config, UI
+    state, `.storage/`, and recorder DB remain exclusively on Pi NVMe +
+    encrypted off-host backups.
+  - **Operator credential vault (`solar-pi` operating model):** **1Password**
+    is the preferred operator credential vault for Stage A owner credentials,
+    TOTP MFA seeds/recovery codes, and the off-Pi `age` private decryption key.
+    **Bitwarden Secrets Manager (`bws`) is NOT required for Stage A** (it
+    remains documented solely as a future Stage B machine-secret option under
+    Proposed ADR-0025).
+  - **SSH hardening is OPTIONAL and explicitly DEFERRED for Stage A:** Preserve
+    existing SSH authentication, `authorized_keys`, `sudo`, and `tmux` setup on
+    `home-agent-pi`; do **not** require `sshd` mutation as a Stage A standalone
+    Home Assistant prerequisite.
+  - **Headless operation with recovery capability & autologin posture:** Target
+    headless `multi-user.target` while preserving physical local HDMI/keyboard
+    console recovery; disable automatic login during future authorized host
+    prep without removing local recovery login access.
+  - **Retained host services:** Retain onboard Bluetooth (`bluez` / `hci0`) and
+    `avahi-daemon` (UDP `5353` mDNS) on `home-agent-pi`. Disable printing
+    (`cups*`) and `ModemManager.service` **only conditionally** after confirming
+    no operational dependencies (matching PR #181's opt-in
+    `--disable-modem-manager` — required strictly before attaching a USB
+    Zigbee/Z-Wave/Thread serial coordinator).
+  - **External UniFi network controls:** Rely on existing household **UniFi**
+    VLAN/firewall isolation and static router DHCP reservation for wired `eth0`
+    as complementary network-layer dependencies alongside host `nftables`
+    (reachability only, never platform identity or authorization per ADR-0002).
+  - **Tailscale server identity & ACL roadmap:** Keep Tailscale strictly as
+    private connectivity (zero Tailscale Funnel) and complete planned migration
+    to a dedicated Tailscale server identity + restricted ACL policy **before
+    the January 30, 2027 key expiry**.
+  - **Zero coupling to Secure Home control-plane services:** Standalone Stage A
+    Home Assistant has **zero** dependency on or coupling to OpenFGA, agent
+    runners, workload identity, Bitwarden `bws`, or Gridwise.
 - **Prerequisite baselines:**
   1. [`pi-bootstrap.md`](pi-bootstrap.md) — initial Debian 13 ARM64 checkout
      and repository verification.
-  2. Track 3 Pi host-hardening baseline (`docs/operations/pi-deployment-baseline.md`
-     and `deploy/pi/`, introduced in sibling PR #172) — `secure-home` service
-     account, `/run/secure-home/secrets` `noswap` `tmpfs`, `nftables`
-     (`inet secure_home_host`), pubkey-only `sshd`, `/etc/docker/daemon.json`,
-     persistent capped `systemd-journald` (`99-secure-home.conf`), disabled
-     unused services (`ModemManager.service`, `rpcbind`, `cups*`,
-     `bluetooth.service`), `unattended-upgrades`, and static wired `eth0` DHCP
-     reservation.
+  2. Track 3 Pi host-hardening baseline ([`pi-deployment-baseline.md`](pi-deployment-baseline.md)
+     and [`deploy/pi/`](../../deploy/pi/README.md), merged in PR #172;
+     opt-in automation in PR #181) — `nftables` (`inet secure_home_host`),
+     `/etc/docker/daemon.json`, persistent capped `systemd-journald`
+     (`99-secure-home.conf`), `unattended-upgrades`, and static wired `eth0`
+     DHCP reservation (with SSH hardening optional & deferred, `bluez`/`avahi`
+     retained, and `ModemManager`/`cups*` opt-in for Stage A).
 - **Placeholder convention:** All examples strictly use RFC 5737 TEST-NET
   placeholders (`192.0.2.0/24`, `192.0.2.10`), RFC 6598 Tailscale CGNAT
   (`100.64.0.0/10`), RFC 8375 `.home.arpa`, and `<PLACEHOLDER>` markers. Never
@@ -61,15 +98,16 @@ cores, `~8 GiB` RAM (`~7.3 GiB` free at idle), `238.5 GiB` Samsung NVMe (`ext4`,
 `noatime`, `~212 GiB` free), Docker Engine `29.7.1`, Docker Compose `v5.3.1`,
 and timezone `America/Chicago`.
 
-Four empirically observed host gaps MUST be closed before starting Home
-Assistant Container:
+Four empirically observed host states MUST be classified accurately before
+starting Home Assistant Container (distinguishing hard Stage A blockers from
+conditional/retained items):
 
-| # | Observed gap on `home-agent-pi` | Risk if left unfixed | Required remediation before Stage A launch |
-|---|---|---|---|
-| **G1** | Kernel `memory` cgroup controller is **disabled** (`/boot/firmware/cmdline.txt` lacks `cgroup_enable=memory cgroup_memory=1`) | Docker silently ignores `memory` / `mem_limit` ceilings; a runaway HA integration can OOM-kill `sshd`, `household-openfga`, or `control-plane` | Append `cgroup_enable=memory cgroup_memory=1` to `/boot/firmware/cmdline.txt`, reboot, and verify `docker info --format '{{.MemoryLimit}}'` returns `true` (§4.1). |
-| **G2** | `ModemManager.service` is active | ModemManager sends AT probes to `/dev/ttyACM*` / `/dev/ttyUSB*`, locking or corrupting future USB Zigbee/Z-Wave/Thread coordinators | Disable and mask `ModemManager.service` permanently (§9.2, aligned with Track 3 baseline). |
-| **G3** | `nftables` is inactive (`INPUT policy accept`); onboard Bluetooth 5.0 (`hci0`, `bluez`) and `avahi-daemon` (UDP `5353`) are active; zero USB sticks attached | Unrestricted inbound exposure on `:8123` and unnecessary BLE daemon surface | Apply Track 3 default-deny `nftables` + Stage A LAN/Tailscale rules (§7.2); mask `bluetooth.service` unless explicitly opting into onboard BLE (§9.1). |
-| **G4** | `systemd-journald` is volatile (`40-rpi-volatile-storage.conf`) and `/etc/docker/daemon.json` is absent | Container JSON logs can exhaust the 238.5 GiB NVMe, and host logs vanish across power loss | Install Track 3 `/etc/docker/daemon.json` (`10m` × `5` compressed) and `/etc/systemd/journald.conf.d/99-secure-home.conf` (`Storage=persistent`, `SystemMaxUse=512M`, lexicographically overriding `40-rpi-volatile-storage.conf`) (§4.3). |
+| # | Observed state on `home-agent-pi` | Stage A classification | Risk if unmanaged | Required posture for Stage A launch |
+|---|---|---|---|---|
+| **G1** | Kernel `memory` cgroup controller is **disabled** (`/boot/firmware/cmdline.txt` lacks `cgroup_enable=memory cgroup_memory=1`) | **Hard blocker** | Docker silently ignores `memory` / `mem_limit` ceilings; a runaway HA integration can OOM-kill `sshd`, `household-openfga`, or `control-plane` | Append `cgroup_enable=memory cgroup_memory=1` to `/boot/firmware/cmdline.txt`, reboot, and verify `docker info --format '{{.MemoryLimit}}'` returns `true` (§4.1). |
+| **G2** | `ModemManager.service` is active; zero USB radio sticks currently attached (`/dev/ttyUSB*` / `/dev/ttyACM*` empty) | **Recommended / conditional** (NOT a blocker while zero USB radio sticks are attached) | ModemManager probes `/dev/ttyACM*` / `/dev/ttyUSB*` with AT commands, locking or corrupting USB Zigbee/Z-Wave/Thread coordinators once attached | Confirm no cellular/modem operational dependency exists, then disable/mask via PR #181's opt-in `--disable-modem-manager` (or §9.2) **strictly before** attaching any USB radio stick. |
+| **G3** | `nftables` is inactive (`INPUT policy accept`); onboard Bluetooth 5.0 (`hci0`, `bluez`) and `avahi-daemon` (UDP `5353`) are active | **`nftables`: hard blocker** · **`bluez` & `avahi`: retained** | Unclaimed `:8123` would be exposed on household LAN / tailnet if launched with `INPUT policy accept` | Apply **Phase 1 onboarding lock-down** in host `nftables` `input` (explicitly dropping TCP `8123` on ALL non-loopback interfaces) before starting HA (§6, §7.2); retain host `bluez` & `avahi-daemon` (§7.1, §9.1). Keep SSH auth untouched (SSH hardening optional & deferred). |
+| **G4** | `systemd-journald` is volatile (`40-rpi-volatile-storage.conf`) and `/etc/docker/daemon.json` is absent | **Hard blocker** | Container JSON logs can exhaust the 238.5 GiB NVMe, and host logs vanish across power loss | Install Track 3 `/etc/docker/daemon.json` (`10m` × `5` compressed) and `/etc/systemd/journald.conf.d/99-secure-home.conf` (`Storage=persistent`, `SystemMaxUse=512M`, lexicographically overriding `40-rpi-volatile-storage.conf`) (§4.3). |
 
 ---
 
@@ -129,6 +167,13 @@ services:
     image: 'ghcr.io/home-assistant/home-assistant@sha256:${HA_IMAGE_DIGEST:?Set pinned linux/arm64 SHA-256 digest}'
     container_name: home-assistant
     platform: linux/arm64
+    # NETWORKING & FIREWALL INVARIANT (aligned verbatim with ADR-0028 & §7.2):
+    # `network_mode: host` places Home Assistant in the host network namespace, so
+    # Docker's `DOCKER-USER` forward chain does NOT filter HA traffic. The host
+    # `nftables` `inet secure_home_host input` chain is the authoritative packet
+    # filter: Phase 1 explicitly drops non-loopback TCP 8123 (onboarding strictly
+    # via operator SSH local port-forward), and Phase 2 opens LAN/tailnet 8123 +
+    # LAN-only mDNS/SSDP only after owner account + MFA + first age backup exist.
     network_mode: host
     privileged: false
     security_opt:
@@ -152,8 +197,9 @@ services:
         source: /var/lib/home-assistant/config
         target: /config
         read_only: false
-      # OPTIONAL (OMIT BY DEFAULT — see §9.1): uncomment ONLY if opting into
-      # onboard Pi Bluetooth (hci0) instead of ESPHome Bluetooth Proxies:
+      # OPTIONAL (OMIT BY DEFAULT — see §9.1): host `bluez` is retained on
+      # home-agent-pi; uncomment ONLY if opting into onboard Pi BLE inside HA
+      # instead of ESPHome Bluetooth Proxies:
       # - type: bind
       #   source: /run/dbus
       #   target: /run/dbus
@@ -205,7 +251,7 @@ Track 3 Pi baseline (`docs/operations/pi-deployment-baseline.md`).
 |---|---|---|---|---|---|---|
 | `/var/lib/home-assistant` | NVMe (`ext4`, `noatime`) | `root:root` | `0750` | Parent root for Home Assistant runtime state | No | **NEVER** |
 | `/var/lib/home-assistant/config` | NVMe (`ext4`, `noatime`) | `root:root` | `0700` | Live household `configuration.yaml`, `automations.yaml`, `secrets.yaml`, `.storage/` (`auth`, config entries, registries), `home-assistant_v2.db` SQLite recorder | **Yes (`/config`, RW)** | **NEVER** |
-| `/var/lib/home-assistant/backups` | NVMe (`ext4`, `noatime`) | `root:root` | `0700` | Short-lived root-only staging directory for SQLite snapshots and `age`/`gpg` encryption before off-host transfer | **NEVER** | **NEVER** |
+| `/var/lib/home-assistant/backups` | NVMe (`ext4`, `noatime`) | `root:root` | `0700` | Short-lived root-only staging directory for SQLite snapshots and public-key-only `age -e -R` encryption before off-host transfer | **NEVER** | **NEVER** |
 | `/opt/secure-home/home-assistant` | NVMe (`ext4`, `noatime`) | `root:root` | `0750` | Operator-staged copy of reviewed `deploy/home-assistant/` (`docker-compose.yml` and non-secret `.env` image digest pin) once Tier (b)/(c) authorized | **NEVER** | **NEVER** |
 | `/var/lib/secure-home/*` | NVMe (`ext4`, `noatime`) | `secure-home:secure-home` | `0700` | Household OpenFGA SQLite DB, local audit buffer, Secure Home backup staging | **NEVER** | Stage B control plane / OpenFGA only (never B4 runners) |
 | `/opt/secure-home/config` | NVMe (`ext4`, `noatime`) | `root:secure-home` | `0750` | Reviewed Secure Home configs, `.fga` model pins, public backup recipient key (and `/opt/secure-home/provenance.json`) | **NEVER** | Stage B control plane (RO) |
@@ -371,14 +417,32 @@ Debian 13, `control-plane`, or `household-openfga`:
 
 ---
 
-## 6. Private owner onboarding (Stage A — zero WAN, zero Secure Home credentials)
+## 6. Two-phase private owner onboarding (Stage A — SSH tunnel ONLY while unclaimed)
 
-Execute onboarding **immediately** after the first authorized Stage A container
-start so the unauthenticated onboarding screen never sits open on the LAN:
+**CRITICAL SECURITY RULE:** An unclaimed Home Assistant instance exposes an
+unauthenticated initial-account-creation wizard on TCP `8123`. **NEVER expose
+unclaimed TCP `8123` to the household LAN (`$LAN_SUBNET`) or Tailscale tailnet
+(`$TAILSCALE_CGNAT` / `tailscale0`).**
 
-1. **Confirm zero WAN / Funnel exposure BEFORE starting onboarding:**
-   - Verify router has **zero** WAN port-forwarding rules targeting the Pi
-     (`8123/tcp`, `443/tcp`, `22/tcp`).
+Stage A onboarding uses a strict **Two-Phase Network Policy**:
+
+- **Phase 1 — Temporary Unclaimed Onboarding Lock-Down:** Host `nftables`
+  `inet secure_home_host input` explicitly **drops TCP `8123` on ALL
+  non-loopback interfaces** (`eth0`, `tailscale0`, `wlan0`, WAN) while allowing
+  loopback (`iifname "lo" accept`) and existing operator SSH (`22/tcp`). The
+  owner completes onboarding **exclusively over an explicitly authorized
+  operator SSH local port-forward**.
+- **Phase 2 — Post-Onboarding Household Network & Device Discovery Policy:**
+  Applied **ONLY AFTER** the strong unique owner account, TOTP MFA (stored in
+  **1Password**), post-onboarding HA hygiene, and first verified `age -e -R`
+  encrypted backup are confirmed.
+
+### Phase 1 onboarding sequence (strictly loopback via operator SSH tunnel)
+
+1. **Enforce Phase 1 lock-down BEFORE starting Home Assistant Container:**
+   - Verify router/UniFi has **zero** WAN port-forwarding rules targeting the
+     Pi (`8123/tcp`, `443/tcp`, `22/tcp`) and places `home-agent-pi` on the
+     intended UniFi LAN VLAN with a static DHCP reservation for `eth0`.
    - Verify Tailscale Funnel is disabled:
 
      ```sh
@@ -386,24 +450,38 @@ start so the unauthenticated onboarding screen never sits open on the LAN:
      # Expect: Funnel not configured / off
      ```
 
-   - Verify `nftables` is active with `policy drop` and permits `:8123` ONLY on
-     `$LAN_IFACE` (`$LAN_SUBNET`) and `$TAILSCALE_IFACE` (`100.64.0.0/10`)
-     (§7.2).
-2. **Connect directly over local LAN or private Tailscale:**
-   - Open `http://<PI_STATIC_LAN_IP>:8123` (for example, RFC 5737 placeholder
-     `http://192.0.2.10:8123`) from a trusted household device on the local LAN
-     or over private Tailscale.
-3. **Create the single human owner account with strong credentials and MFA:**
+   - Apply the **Phase 1** `nftables` `input` rules from §7.2 (dropping TCP
+     `8123` on all non-loopback interfaces) and verify with
+     `sudo nft list chain inet secure_home_host input` that **zero** accept
+     rules permit `8123/tcp` from `$LAN_IFACE` or `$TAILSCALE_IFACE`.
+2. **Start Home Assistant Container and confirm loopback-only reachability:**
+   - Start container (`docker compose -f /opt/secure-home/home-assistant/docker-compose.yml up -d`)
+     and wait until `docker inspect --format '{{.State.Health.Status}}' home-assistant`
+     reports `healthy`.
+   - Confirm from another LAN/tailnet device (optional negative test) that
+     `http://<PI_STATIC_LAN_IP>:8123` is dropped/unreachable while
+     `curl -fsS http://127.0.0.1:8123/manifest.json` succeeds on the Pi.
+3. **Open the authorized operator SSH local port-forward from the operator workstation:**
+
+   ```sh
+   # Run on the OPERATOR WORKSTATION (`home-pi` is the operator's SSH config alias
+   # for home-agent-pi; binds strictly to workstation loopback 127.0.0.1:8123):
+   ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi
+   ```
+
+   Open **`http://127.0.0.1:8123`** in a browser on the operator workstation.
+4. **Create the single human owner account with strong credentials and TOTP MFA (stored in 1Password):**
    - Choose a non-default owner username (avoid trivial defaults like `admin`
-     or `root`) and a unique high-entropy passphrase stored **exclusively** in
-     the owner's personal password manager (completely separate from Bitwarden
-     Secrets Manager machine secrets used in Stage B).
+     or `root`) and a unique high-entropy passphrase stored **exclusively in
+     1Password** (the preferred operator credential vault following the
+     `solar-pi` operating model — zero Bitwarden Secrets Manager dependency in
+     Stage A).
    - Complete location, unit system, and timezone (`America/Chicago`).
    - Immediately open **Profile → Security → Multi-factor authentication
-     modules** and enable **TOTP Authenticator App** (record recovery backup in
-     the owner's personal vault).
-4. **Apply post-onboarding Home Assistant security hygiene:**
-   - Configure HTTP brute-force protection in
+     modules** and enable **TOTP Authenticator App** (save TOTP seed and
+     recovery codes in **1Password**).
+5. **Apply post-onboarding Home Assistant security hygiene:**
+   - Configure HTTP brute-force protection and recorder/log caps in
      `/var/lib/home-assistant/config/configuration.yaml`:
 
      ```yaml
@@ -417,54 +495,100 @@ start so the unauthenticated onboarding screen never sits open on the LAN:
      `command_line` services, or unguarded `rest_command`) without separate
      security review — aligned with Proposed
      [ADR-0025 §2.4](../decisions/ADR-0025-select-home-assistant-credential-strategy.md).
-   - **Do NOT create any Secure Home service user or LLAT during Stage A.**
-     No onboarding tokens, session cookies, or owner credentials may ever be
-     placed in Git, `/run/secure-home/secrets/`, or Bitwarden machine vaults.
-5. **Take the initial verified encrypted backup** (§10) immediately after owner
-   onboarding and MFA activation succeed.
+   - **Do NOT create any Secure Home service user, LLAT, OpenFGA store, agent
+     runner, or Gridwise connection during Stage A.** No onboarding tokens,
+     session cookies, or owner credentials may ever enter Git or
+     `/run/secure-home/secrets/`.
+6. **Close the temporary SSH tunnel (`Ctrl+C`) and take the initial verified
+   public-key-only `age -e -R` encrypted backup** (§10) BEFORE advancing to
+   Phase 2.
+7. **Transition to Phase 2 (`nftables` steady-state rules, §7.2):** ONLY after
+   owner account, TOTP MFA, HA hygiene, and first encrypted backup are
+   verified, replace the Phase 1 `8123/tcp` drop rule with the Phase 2
+   post-onboarding LAN/Tailscale + LAN-only discovery rules in `/etc/nftables.conf`
+   and verify via `sudo nft -c -f /etc/nftables.conf`.
 
 ---
 
-## 7. Household LAN access, device discovery trade-offs, and `nftables` rules
+## 7. Household LAN access, device discovery trade-offs, and two-phase `nftables` rules
 
 ### 7.1 Trade-off analysis: `network_mode: host` vs. Docker bridge networking
 
 | Dimension | `network_mode: host` **(Recommended Default)** | Docker bridge (`ports: 8123:8123`) |
 |---|---|---|
-| **mDNS / Zeroconf (`5353/udp`)** | Works natively on `$LAN_IFACE` (`224.0.0.251`, `ff02::fb`) | **Broken** across Docker NAT bridge without a host mDNS reflector (`avahi` reflector) |
+| **mDNS / Zeroconf (`5353/udp`)** | Works natively on `$LAN_IFACE` (`224.0.0.251`, `ff02::fb`) alongside retained host `avahi-daemon` (`SO_REUSEPORT`) | **Broken** across Docker NAT bridge without a host mDNS reflector |
 | **SSDP / UPnP (`1900/udp`)** | Works natively on `$LAN_IFACE` (`239.255.255.250`) | **Broken** across NAT bridge |
 | **DHCP / ARP discovery & local IoT push (HomeKit, Matter/Thread IPv6 link-local, Kasa UDP `9999`, UniFi, Ecobee)** | Full native LAN multicast, broadcast, and IPv6 link-local reachability | Partially or completely broken; Matter/HomeKit pairing and local push callbacks frequently fail or require `macvlan` + custom host shim routing |
-| **Firewall perimeter** | Host `nftables` `inet secure_home_host input` chain (`policy drop`) is the authoritative reachability control | Traverses Docker `FORWARD` / `docker_user_guard`; easy to accidentally publish on `0.0.0.0` |
-| **Co-located loopback surface (`127.0.0.1`)** | Container shares host network namespace and can reach `127.0.0.1` ports (future Stage B `control-plane` on `127.0.0.1:3000`) | Container isolated from host `127.0.0.1` |
+| **Firewall perimeter (CRITICAL)** | **Docker's `DOCKER-USER` `forward` chain does NOT filter HA traffic.** Host `nftables` `inet secure_home_host input` chain (`policy drop`) is the sole authoritative host packet filter for `8123/tcp`, `5353/udp`, and `1900/udp` | Traverses Docker `FORWARD` / `docker_user_guard`; easy to accidentally publish on `0.0.0.0` |
+| **Co-located loopback surface (`127.0.0.1`)** | Container shares host network namespace and can reach `127.0.0.1` ports (future Stage B `control-plane` on `127.0.0.1:3000`); also enables Phase 1 loopback-only SSH tunnel onboarding (`127.0.0.1:8123`) cleanly | Container isolated from host `127.0.0.1` |
 | **Platform trust-boundary impact ([ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md), [`trust-boundaries.md`](../architecture/trust-boundaries.md))** | **Safe under platform invariants:** loopback reachability grants **zero** authority (every `control-plane` endpoint requires cryptographic identity + live OpenFGA authorization); `household-openfga` remains strictly on `authz_internal` (`internal: true`, zero host ports) | Slightly tighter loopback isolation, at severe operational cost to household LAN device discovery |
 
-**Decision:** Adopt `network_mode: host` paired with strict LAN-scoped host
-`nftables` rules (§7.2). Note that `avahi-daemon` (observed active on
-`home-agent-pi`) shares UDP `5353` via `SO_REUSEPORT` multicast; if Home
-Assistant logs Zeroconf bind warnings during Stage A smoke testing, disable
-host `avahi-daemon` (unless another host service requires it) so Home Assistant
-owns LAN mDNS cleanly.
+**Decision:** Adopt `network_mode: host` (consistent verbatim across
+Proposed ADR-0028, §2.2's proposed `deploy/home-assistant/docker-compose.yml`
+descriptor, and §7.2 below) paired with the **two-phase host `nftables` `input`
+policy** and external **UniFi** VLAN/firewall isolation. Retain host
+`avahi-daemon` (UDP `5353`, `SO_REUSEPORT` multicast) per the owner's Track 4
+choice.
 
 *(Narrow fallback: if a household deploys zero multicast/local-discovery
 devices, an operator may alternatively run bridge networking with an explicit
-LAN-IP port binding `<PI_STATIC_LAN_IP>:8123:8123` and corresponding
-`docker_user_guard` rule.)*
+loopback/LAN binding and corresponding `docker_user_guard` rule.)*
 
-### 7.2 Concrete LAN-scoped `nftables` rules extending Track 3 baseline
+### 7.2 Concrete two-phase `nftables` `input` rules extending Track 3 baseline
 
-These rules extend Track 3's `deploy/pi/nftables-home-pi.conf`
+These rules extend Track 3's [`deploy/pi/nftables-home-pi.conf`](../../deploy/pi/nftables-home-pi.conf)
 (`table inet secure_home_host`, `chain input`, `policy drop`) **without**
 allowing WAN ingress, **without** allowing Tailscale multicast/discovery, and
 **without** opening `docker0`/`br-*` to external networks.
 
+> **Important `network_mode: host` invariant:** Because Home Assistant uses
+> `network_mode: host`, inbound packets to `8123/tcp`, `5353/udp`, and
+> `1900/udp` traverse `chain input` (NOT Docker's `FORWARD` / `DOCKER-USER`
+> chain). All Phase 1 and Phase 2 rules therefore live strictly inside
+> `table inet secure_home_host { chain input { ... } }`.
+>
 > **Reminder ([ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md)):**
-> `nftables` rules and Tailscale ACLs constrain **reachability only** — they
-> never grant identity or authorization.
+> `nftables` rules, UniFi VLANs, and Tailscale ACLs constrain **reachability
+> only** — they never grant identity or authorization.
+
+#### Phase 1 — Temporary Unclaimed Onboarding Lock-Down (`nftables` `input` snippet)
+
+Apply this snippet **before** starting Home Assistant for the first time. TCP
+`8123` is explicitly dropped on **every non-loopback interface** (zero LAN and
+zero Tailscale access); `iifname "lo" accept` and operator SSH (`22/tcp`) allow
+onboarding strictly via `ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi`:
 
 ```nft
 # ==============================================================================
-# STAGE A RULES — add inside `table inet secure_home_host { chain input { ... } }`
-# ONLY when Stage A operator execution is authorized.
+# STAGE A — PHASE 1 (TEMPORARY UNCLAIMED ONBOARDING LOCK-DOWN)
+# Place inside `table inet secure_home_host { chain input { ... } }` right after
+# `iifname "lo" accept` / `ct state established,related accept` BEFORE starting
+# an unclaimed Home Assistant Container.
+# ==============================================================================
+
+define HA_HTTP_PORT = 8123
+
+# Explicitly block TCP 8123 on ALL non-loopback interfaces (eth0, tailscale0,
+# wlan0, WAN) while Home Assistant is unclaimed. Owner onboards strictly via
+# `ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi` -> http://127.0.0.1:8123.
+iifname != "lo" tcp dport $HA_HTTP_PORT \
+  limit rate 5/minute log prefix "nft-ha-onboarding-drop: "
+iifname != "lo" tcp dport $HA_HTTP_PORT counter drop \
+  comment "Stage A Phase 1: block unclaimed HA 8123/tcp on all non-loopback interfaces"
+```
+
+#### Phase 2 — Post-Onboarding Household Network & Device Discovery Policy (`nftables` `input` snippet)
+
+Apply **ONLY AFTER** Phase 1 owner account creation, TOTP MFA (saved in
+**1Password**), HA security hygiene, and first verified `age -e -R` backup are
+complete. Remove the Phase 1 non-loopback `8123/tcp` drop rule above and enable
+these steady-state `input` rules aligned with external UniFi VLAN policy:
+
+```nft
+# ==============================================================================
+# STAGE A — PHASE 2 (POST-ONBOARDING STEADY-STATE RULES)
+# Add inside `table inet secure_home_host { chain input { ... } }` ONLY AFTER
+# Phase 1 owner onboarding + MFA + first encrypted backup are verified.
 # Replace RFC 5737 placeholder `192.0.2.0/24` with real `<LAN_SUBNET_CIDR>` in
 # `/etc/nftables.conf` on the Pi (NEVER commit real LAN CIDRs to Git).
 # ==============================================================================
@@ -473,21 +597,22 @@ define HA_HTTP_PORT = 8123
 define MDNS_UDP     = 5353
 define SSDP_UDP     = 1900
 
-# 1. Home Assistant Web UI / WebSocket (8123/tcp) — household LAN only:
+# 1. Home Assistant Web UI / WebSocket (8123/tcp) — household LAN only (per UniFi + host policy):
 iifname $LAN_IFACE ip saddr $LAN_SUBNET tcp dport $HA_HTTP_PORT \
   ct state new accept \
-  comment "Stage A: Home Assistant UI/WS from household LAN only"
+  comment "Stage A Phase 2: Home Assistant UI/WS from household LAN only"
 
 # 2. Home Assistant Web UI / WebSocket (8123/tcp) — private Tailscale owner access only:
-#    (Tailscale Funnel MUST remain disabled; connectivity only, never authz)
+#    (Tailscale Funnel MUST remain disabled; migrate to dedicated server identity +
+#    restricted ACL policy before 2027-01-30 key expiry; connectivity only, never authz)
 iifname $TAILSCALE_IFACE ip saddr $TAILSCALE_CGNAT tcp dport $HA_HTTP_PORT \
   ct state new accept \
-  comment "Stage A: Home Assistant UI/WS from private Tailscale CGNAT only"
+  comment "Stage A Phase 2: Home Assistant UI/WS from private Tailscale CGNAT only"
 
 # 3. Household LAN device discovery (mDNS 5353/udp, SSDP 1900/udp) — strictly $LAN_IFACE:
 #    NEVER permitted on $TAILSCALE_IFACE or WAN.
 iifname $LAN_IFACE ip saddr $LAN_SUBNET udp dport { $MDNS_UDP, $SSDP_UDP } accept \
-  comment "Stage A: LAN-only mDNS and SSDP device discovery (IPv4)"
+  comment "Stage A Phase 2: LAN-only mDNS and SSDP device discovery (IPv4)"
 
 # Optional active-SSDP M-SEARCH reply rule (enable ONLY if active SSDP devices
 # fail discovery and `nft-input-drop` logs dropped LAN replies from sport 1900):
@@ -498,7 +623,7 @@ iifname $LAN_IFACE ip saddr $LAN_SUBNET udp dport { $MDNS_UDP, $SSDP_UDP } accep
 
 # Optional IPv6 link-local mDNS for HomeKit / Matter / Thread devices on $LAN_IFACE only:
 iifname $LAN_IFACE ip6 saddr fe80::/10 udp dport $MDNS_UDP accept \
-  comment "Stage A: LAN-only link-local IPv6 mDNS discovery"
+  comment "Stage A Phase 2: LAN-only link-local IPv6 mDNS discovery"
 
 # Optional HomeKit / Matter integration TCP/UDP ports (enable ONLY if those
 # integrations are explicitly configured by the owner; keep strictly $LAN_IFACE):
@@ -539,45 +664,53 @@ firewall changes over remote SSH.
 
 ---
 
-## 9. Bluetooth and future USB radio strategy
+## 9. Bluetooth, Avahi, and conditional USB radio strategy
 
-### 9.1 Onboard Pi Bluetooth (`hci0`, `bluez`) — opt-in only; ESPHome proxies preferred
+### 9.1 Onboard Pi Bluetooth (`hci0`, `bluez`) and `avahi-daemon` — retained on host; container D-Bus opt-in
 
-Track 5 observed onboard Bluetooth 5.0 (`hci0`, `bluez`) active on
-`home-agent-pi`, while Track 3 masks `bluetooth.service` by default to minimize
-host daemon surface.
+Track 5 observed onboard Bluetooth 5.0 (`hci0`, `bluez`) and `avahi-daemon`
+(UDP `5353`) active on `home-agent-pi`. Under the owner's Track 4 operating
+choices, **both host `bluez` and `avahi-daemon` are retained** on
+`home-agent-pi` (do not mask them unconditionally during Stage A host prep).
 
-- **Recommended default (zero Pi BLE exposure):** Keep `bluetooth.service`
-  disabled and masked on `home-agent-pi`, omit `/run/dbus` from the Home
-  Assistant container, and deploy **ESPHome Bluetooth Proxies** (small ESP32
-  Ethernet/Wi-Fi proxies on the household LAN). ESPHome proxies talk over
-  encrypted LAN APIs, avoid mounting host D-Bus into the container, avoid
-  `NET_ADMIN`/`NET_RAW`, and deliver stronger whole-house BLE coverage than a
-  Pi inside a metal/NVMe enclosure.
-- **Explicit owner opt-in for onboard Pi BLE (`hci0`):** Use **only** when the
-  owner explicitly needs local Pi BLE and accepts the host D-Bus surface:
-  1. Unmask and start `bluetooth.service` on `home-agent-pi`
-     (`sudo systemctl unmask bluetooth.service && sudo systemctl enable --now bluetooth.service`).
+- **Default container posture (zero host D-Bus mount until opted in):** Omit
+  `/run/dbus` from the Home Assistant container by default; **ESPHome Bluetooth
+  Proxies** (small ESP32 Ethernet/Wi-Fi proxies on the household LAN) remain
+  the lowest-surface-area option for whole-house BLE without mounting host
+  D-Bus into Home Assistant or adding `NET_ADMIN`/`NET_RAW`.
+- **Owner opt-in for onboard Pi BLE (`hci0`) inside Home Assistant:** Because
+  host `bluez` (`bluetooth.service`) is already retained:
+  1. Confirm `systemctl is-active bluetooth.service` reports `active`.
   2. Add **strictly read-only** `/run/dbus:/run/dbus:ro` to the container
      volumes (never read-write, never mount `/sys` or `/dev` wholesale).
   3. Confirm whether the pinned HA + BlueZ version works without additional
      capabilities (D-Bus client calls to host `bluetoothd` generally avoid
      requiring `CAP_NET_ADMIN` inside the container); add `NET_ADMIN`/`NET_RAW`
      only if empirically required and documented.
-  4. **Reverting opt-in:** Remove the `/run/dbus:ro` bind mount, recreate the
-     container, and re-mask `bluetooth.service`.
+  4. **Reverting opt-in:** Remove the `/run/dbus:ro` bind mount and recreate
+     the container.
 
-### 9.2 Future USB Zigbee / Z-Wave / Thread coordinator dongles
+### 9.2 Future USB Zigbee / Z-Wave / Thread coordinator dongles (`ModemManager` conditional)
 
 Track 5 verified zero USB radio sticks are currently attached (`/dev/ttyUSB*`
 and `/dev/ttyACM*` are empty) and `ModemManager.service` is currently active.
 
-1. **Mandatory pre-connection step — disable and mask `ModemManager.service`:**
-   Before ever plugging a USB radio stick into `home-agent-pi`, confirm
-   `ModemManager.service` is permanently masked (already part of Track 3 host
-   hardening):
+1. **Conditional pre-connection step — disable and mask `ModemManager.service`
+   ONLY after confirming no cellular/modem operational dependency (aligned with
+   PR #181's opt-in `--disable-modem-manager`):**
+   - While zero USB radio sticks are attached, `ModemManager.service` masking
+     is **recommended / conditional**, NOT a hard blocker for Stage A
+     standalone Home Assistant launch.
+   - **Strictly BEFORE** ever plugging a USB Zigbee/Z-Wave/Thread coordinator
+     into `home-agent-pi`, verify no cellular/USB modem dependency exists
+     (`mmcli -L 2>/dev/null || true`) and disable/mask `ModemManager.service`
+     (via PR #181's `prepare-host.sh --apply --disable-modem-manager` or the
+     idempotent commands below). Likewise, disable printing (`cups*`) only after
+     confirming no operational printing dependency exists.
 
    ```sh
+   # Confirm zero cellular modems managed before disabling:
+   mmcli -L 2>/dev/null || true
    sudo systemctl disable --now ModemManager.service 2>/dev/null || true
    sudo systemctl mask ModemManager.service
    systemctl is-enabled ModemManager.service   # expect: masked
@@ -615,20 +748,22 @@ privacy data (`.storage/auth`, `.storage/core.config_entries` device/cloud
 tokens, `secrets.yaml`, camera/lock metadata, and occupancy/presence history in
 `home-assistant_v2.db`). **Plaintext backups must NEVER leave the Pi.**
 
-### 10.1 Key custody separation (asymmetric public-key encryption)
+### 10.1 Key custody separation (public-key-only `age` via `age -e -R <pub.txt>`)
 
-Use **`age`** (preferred; lightweight public-key encryption) or **GPG** public
-key encryption:
+Standardize on **public-key-only `age`** (`age -e -R <pub.txt>`) following the
+`solar-pi` / Track 4 operating model:
 
-- **On `home-agent-pi`:** Store **ONLY** the public recipient key (for example,
-  `/opt/secure-home/config/backup-age-recipient.pub`, containing a single
-  `age1...` public key — non-secret). The Pi can encrypt backups autonomously
-  but **cannot decrypt its own backups**.
-- **Strictly OFF the Pi:** Store the corresponding private decryption key
-  (`AGE-SECRET-KEY-...`) exclusively in the owner's encrypted password manager
-  and offline emergency recovery sheet — **never** on `home-agent-pi` NVMe,
-  **never** in Git, and **never** on the same off-host server holding the
-  encrypted archives.
+- **On `home-agent-pi`:** Store **ONLY** the public recipient file
+  `/opt/secure-home/config/backup-age-recipients.txt` (`0644 root:root`,
+  containing one or more `age1...` public keys — strictly non-secret). The Pi
+  can encrypt backups autonomously using `age -e -R` but **cannot decrypt its
+  own backups**.
+- **Strictly OFF the Pi (NEVER on `home-agent-pi` NVMe):** Generate the `age`
+  keypair on the operator workstation (`age-keygen`) and store the private
+  decryption key (`AGE-SECRET-KEY-...`) exclusively in **1Password** and an
+  offline emergency recovery sheet — **never** on `home-agent-pi`, **never** in
+  Git, and **never** on the off-host backup server holding the encrypted
+  archives.
 
 ### 10.2 Consistent SQLite capture and on-host encryption procedure
 
@@ -638,7 +773,7 @@ key encryption:
   `systemd` timer) so the script can read `0700 root:root`
   `/var/lib/home-assistant/config` and stage files in `0700 root:root`
   `/var/lib/home-assistant/backups`.
-- **Host packages:** Requires `age` (or `gpg`), `zstd`, `sqlite3`, and `jq`
+- **Host packages:** Requires `age`, `zstd`, `sqlite3`, and `jq`
   (`sqlite3` and `jq` are installed by the Track 3 baseline; install `age` and
   `zstd` with `sudo apt-get install -y --no-install-recommends age zstd`).
 
@@ -695,9 +830,9 @@ open SQLite WAL descriptors.** Choose one of two consistent methods:
 
   docker compose -f /opt/secure-home/home-assistant/docker-compose.yml start home-assistant
 
-  # 5. Encrypt with off-Pi public age recipient key, remove plaintext archive, and hash basenames
-  #    so `sha256sum -c ha-config-<TS>.sha256` works cleanly on off-host/workstation directories:
-  age -r "$(cat /opt/secure-home/config/backup-age-recipient.pub)" -o "$ARCHIVE_ENC" "$ARCHIVE_PLAIN"
+  # 5. Encrypt with public-key-only `age -e -R <pub.txt>` (private key NEVER on Pi),
+  #    remove plaintext archive, and hash basenames so `sha256sum -c` works off-host:
+  age -e -R /opt/secure-home/config/backup-age-recipients.txt -o "$ARCHIVE_ENC" "$ARCHIVE_PLAIN"
   rm -f "$ARCHIVE_PLAIN"
   (cd "$STAGE" && sha256sum "$(basename "$ARCHIVE_ENC")" "$(basename "$MANIFEST")" > "ha-config-${TS}.sha256")
   ```
@@ -719,8 +854,9 @@ open SQLite WAL descriptors.** Choose one of two consistent methods:
      `config/home-assistant_v2.db` and restores cleanly with §11's
      `tar --zstd -xf - -C /var/lib/home-assistant`), write the identical
      fail-closed `ha-config-${TS}.manifest.json` (`configured_image`,
-     `image_id`, `repo_digest`), encrypt with `age`, hash basenames inside
-     `$STAGE`, and remove all plaintext staging files.
+     `image_id`, `repo_digest`), encrypt with public-key-only
+     `age -e -R /opt/secure-home/config/backup-age-recipients.txt`, hash
+     basenames inside `$STAGE`, and remove all plaintext staging files.
 
 ### 10.3 Off-host retention and verification cadence
 
@@ -746,7 +882,7 @@ open SQLite WAL descriptors.** Choose one of two consistent methods:
 | Failure scenario | Target RPO | Target RTO | Notes |
 |---|---|---|---|
 | **Container crash / host reboot / power loss** | **0** (committed SQLite WAL on NVMe) | **< 2 min** | `restart: unless-stopped` brings Home Assistant back automatically on power restoration |
-| **Total Pi 5 / NVMe hardware loss** | **<= 24 hours** (daily encrypted off-host snapshot; **0** for pre-upgrade snapshot) | **<= 60 min** (OS flash + Track 3 baseline + `cgroup` reboot + backup decrypt/restore + pinned digest pull) | Requires operator access to off-host encrypted backup and off-Pi `age`/GPG private decryption key |
+| **Total Pi 5 / NVMe hardware loss** | **<= 24 hours** (daily encrypted off-host snapshot; **0** for pre-upgrade snapshot) | **<= 60 min** (OS flash + Stage A Pi baseline + `cgroup` reboot + backup decrypt/restore + pinned digest pull) | Requires operator access to off-host encrypted backup and off-Pi `age` private decryption key in **1Password** |
 
 ### Cold-hardware rebuild sequence
 
@@ -754,19 +890,25 @@ open SQLite WAL descriptors.** Choose one of two consistent methods:
    - Flash Debian 13 ARM64, attach wired `eth0`, update router static DHCP
      reservation to the replacement Pi's `eth0` MAC address, and run
      [`pi-bootstrap.md`](pi-bootstrap.md).
-2. **Apply Track 3 Pi host-hardening baseline and memory cgroups:**
-   - Apply `docs/operations/pi-deployment-baseline.md` (`nftables`, pubkey-only
-     `sshd`, `/etc/docker/daemon.json`, `99-secure-home.conf` journald cap,
-     `ModemManager.service` masked, `bluetooth.service` masked unless opted in).
+2. **Apply Pi host baseline and memory cgroups:**
+   - Apply the Stage A Pi baseline ([`pi-deployment-baseline.md`](pi-deployment-baseline.md):
+     `nftables`, `/etc/docker/daemon.json`, `99-secure-home.conf` journald cap,
+     `unattended-upgrades`; retain `bluez` & `avahi-daemon`; keep SSH hardening
+     optional/deferred; disable `ModemManager.service` / `cups*` only after
+     confirming no operational dependency or before plugging USB radio sticks;
+     preserve local console recovery and disable automatic login during
+     authorized host prep).
    - Enable `cgroup_enable=memory cgroup_memory=1` in `/boot/firmware/cmdline.txt`,
      reboot, and confirm `docker info --format '{{.MemoryLimit}}'` is `true`
-     (§4.1) and `sudo bash deploy/pi/verify-host-readiness.sh` reports `0`
-     failures.
-   - Apply Stage A LAN/Tailscale `nftables` rules (§7.2) and create
-     `/var/lib/home-assistant/config` (`0700`, `root:root`, §3).
+     (§4.1) and `sudo bash deploy/pi/verify-host-readiness.sh` reports no
+     blocking failures.
+   - Apply **Phase 1** (or **Phase 2** once restoring an already-claimed
+     backup that includes owner account + MFA) `nftables` `input` rules (§7.2)
+     and create `/var/lib/home-assistant/config` (`0700`, `root:root`, §3).
 3. **Decrypt and restore the verified off-host backup:**
-   - On the **operator workstation** (never copying the private decryption key
-     onto the Pi!), verify `sha256sum -c ha-config-<TS>.sha256`, inspect
+   - On the **operator workstation** (retrieving the `age` private decryption
+     key from **1Password** — never copying the private key onto the Pi!),
+     verify `sha256sum -c ha-config-<TS>.sha256`, inspect
      `ha-config-<TS>.manifest.json` (`repo_digest` and `configured_image`) to
      read the **exact pinned `linux/arm64` SHA-256 digest** matching that
      backup, and stream-decrypt over SSH into `/var/lib/home-assistant/`:
@@ -897,29 +1039,103 @@ service credentials are **strictly non-overlapping trust domains**:
 
 | Credential / identity | Owner & lifecycle stage | Storage & custody | Who may touch it? | Who is PERMANENTLY BLOCKED? |
 |---|---|---|---|---|
-| **Home Assistant Owner account (`is_owner: true`, TOTP MFA)** | Human owner — **Stage A** | Owner's personal password manager + HA `/var/lib/home-assistant/config/.storage/auth` | Human owner interactively over LAN/Tailscale `:8123` | `services/control-plane`, `household-openfga`, `services/runner-control`, B4 agent sandboxes, Git, Bitwarden machine-secrets vault |
-| **Future Secure Home read-only HA user (`svc_platform_ha_read`, non-admin, `local_only: true`, bounded LLAT)** | Platform control plane — **Stage B ONLY** (gated on Proposed [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md) acceptance) | Operator Bitwarden Secrets Manager (`bws`) → atomically materialized `0400` file in `noswap` `tmpfs` `/run/secure-home/secrets/ha_read_token` | `services/control-plane/src/home-assistant/` (`HomeAssistantCredentialBox`) only | **Home Assistant container itself** (never mounts `/run/secure-home/secrets/`), `household-openfga`, `services/runner-control`, B4 agent sandboxes, `apps/web`, `services/workers/*`, Git |
+| **Home Assistant Owner account (`is_owner: true`, TOTP MFA)** | Human owner — **Stage A** | **1Password** (owner vault per `solar-pi` model) + HA `/var/lib/home-assistant/config/.storage/auth` | Human owner interactively (Phase 1 via SSH loopback tunnel `127.0.0.1:8123`; Phase 2 over LAN/Tailscale `:8123`) | `services/control-plane`, `household-openfga`, `services/runner-control`, B4 agent sandboxes, Git, Stage B machine-secret stores, Gridwise |
+| **Future Secure Home read-only HA user (`svc_platform_ha_read`, non-admin, `local_only: true`, bounded LLAT)** | Platform control plane — **Stage B ONLY** (gated on Proposed [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md) acceptance) | Future Stage B operator vault option (e.g. Bitwarden Secrets Manager `bws` per Proposed ADR-0025; **NOT required for Stage A**) → atomically materialized `0400` file in `noswap` `tmpfs` `/run/secure-home/secrets/ha_read_token` | `services/control-plane/src/home-assistant/` (`HomeAssistantCredentialBox`) only | **Home Assistant container itself** (never mounts `/run/secure-home/secrets/`), `household-openfga`, `services/runner-control`, B4 agent sandboxes, `apps/web`, `services/workers/*`, Git |
 | **Future OpenFGA keys (`openfga_client_key`, `openfga_authn_config.yaml`) & Agent Workload signing keys** | Platform control plane — **Stage B / Post-ADR-0026 & ADR-0027 ONLY** | `noswap` `tmpfs` `/run/secure-home/secrets/` (`0400`) | Dedicated Secure Home control-plane / OpenFGA containers only | **Home Assistant container** (zero filesystem or network reach), B4 agent sandboxes, Git |
-| **Backup decryption key (`age` / GPG private key)** | Human owner — **Stage A+** | Owner's personal encrypted vault + offline emergency sheet | Human owner on trusted workstation during verified restore | **`home-agent-pi` NVMe**, Home Assistant container, Secure Home containers, off-host backup server, Git |
+| **Backup decryption key (`age` private key)** | Human owner — **Stage A+** | **1Password** + offline emergency recovery sheet (`age -e -R` public recipient file only on Pi) | Human owner on trusted workstation during verified restore | **`home-agent-pi` NVMe**, Home Assistant container, Secure Home containers, off-host backup server, Git |
 
-**Key invariant:** Stage A requires **zero** Secure Home credentials to exist.
+**Key invariant:** Stage A requires **zero** Secure Home credentials, **zero**
+Bitwarden Secrets Manager (`bws`) configuration, **zero** OpenFGA stores,
+**zero** agent runners/workload identity, and **zero** Gridwise coupling.
 Nothing in `/run/secure-home/secrets/` is created, populated, or mounted in
 Stage A.
 
 ---
 
-## 14. Authorization matrix (Stage A vs. Stage B)
+## 14. Path 1B operator execution plan, host recovery prerequisites, owner onboarding checklist, and rollback plan
+
+> **GATED (`NOT_AUTHORIZED` TODAY):** Do **not** execute any step below until
+> Tier (b) (`ADR-0028` accepted + `deploy/home-assistant/` merged) and Tier (c)
+> (explicit human operator execution authorization) are satisfied. Coding
+> agents may **never** execute live commands on `home-agent-pi`.
+
+### 14.1 Host recovery prerequisites (verify BEFORE touching host config)
+
+1. **Preserve existing operator access:** Confirm existing SSH access (`ssh home-pi`),
+   `authorized_keys`, `sudo`, and `tmux` work cleanly. **Do NOT apply SSH
+   hardening** during Stage A (explicitly optional and deferred).
+2. **Confirm physical console recovery:** Ensure local HDMI/keyboard console
+   login remains reachable if a firewall or boot-cmdline change needs
+   out-of-band recovery. When disabling automatic login during future
+   authorized host prep (transitioning to headless `multi-user.target`), verify
+   standard password/console login still prompts cleanly on `tty1`.
+3. **Confirm external UniFi controls:** Verify `home-agent-pi` has a static
+   router DHCP reservation on wired `eth0`, sits on the intended household LAN
+   VLAN with WAN port-forwards disabled (`8123/tcp`, `443/tcp`, `22/tcp`), and
+   has zero Tailscale Funnel configuration.
+4. **Confirm 1Password + `age` keypair readiness (off-Pi):** Generate the `age`
+   keypair on the operator workstation, save the private key in **1Password** +
+   offline recovery sheet, and stage **only** the public recipient key
+   (`age1...`) into `/opt/secure-home/config/backup-age-recipients.txt` on the
+   Pi.
+5. **Confirm Tailscale roadmap item:** Track migration to a dedicated
+   Tailscale server identity + restricted ACL policy **before January 30, 2027**
+   key expiry (non-blocking for Stage A Phase 1 onboarding, which uses loopback
+   SSH tunneling only).
+6. **Confirm backups of host boot/firewall files:** Back up
+   `/boot/firmware/cmdline.txt` via plain `cp` (§4.1) and keep a working second
+   SSH session + 120-second `nft-rollback` timer armed before loading
+   `/etc/nftables.conf`.
+
+### 14.2 Path 1B operator execution plan (ordered Stage A sequence)
+
+| Step | Action | Verification gate |
+|---|---|---|
+| **0. Governance gate** | Confirm `ADR-0028` accepted, narrow `deploy/` amendment + `deploy/home-assistant/` merged (PR-2), and explicit operator execution authorization granted. | Reviewed `linux/arm64` `@sha256:` digest pinned in `deploy/home-assistant/`. |
+| **1. Host prep** | Install `age` and `zstd` (plus Track 3's `nftables`, `sqlite3`, `jq`, `unattended-upgrades`); install `/etc/docker/daemon.json` and `99-secure-home.conf` persistent capped `journald`; append `cgroup_enable=memory cgroup_memory=1` to `/boot/firmware/cmdline.txt` (single line) and reboot; create `/var/lib/home-assistant/{config,backups}` (`0700`) and `/opt/secure-home/home-assistant` (`0750`). **Retain** `bluez` & `avahi-daemon`; keep existing SSH untouched; disable `ModemManager.service` / `cups*` **only** if dependency check confirms none needed (or defer `ModemManager` until USB radio stick attachment). | `docker info --format '{{.MemoryLimit}}'` = `true`; `timedatectl` synced (`America/Chicago`); `journald` `Storage=persistent`; `daemon.json` active. |
+| **2. Phase 1 `nftables` lock-down** | Install `/etc/nftables.conf` with `inet secure_home_host input` (`policy drop`) + **Phase 1 rule** explicitly dropping `iifname != "lo" tcp dport 8123` (§7.2); validate via `sudo nft -c -f /etc/nftables.conf`, arm 120s rollback timer, apply, verify second SSH session, cancel timer, enable `nftables.service`. | `sudo nft list chain inet secure_home_host input` shows non-loopback `8123/tcp` drop and zero LAN/Tailscale `8123/tcp` accepts. |
+| **3. Stage & launch HA Container** | Stage reviewed `deploy/home-assistant/` into `/opt/secure-home/home-assistant/`, pull pinned `linux/arm64` digest, and run `docker compose -f /opt/secure-home/home-assistant/docker-compose.yml up -d`. | `docker inspect` shows `Health=healthy`, `Restarts=0`, `Privileged=false`, `NetworkMode=host`, `Memory=2147483648`; remote LAN/Tailscale probe to `:8123` is dropped. |
+| **4. Phase 1 Owner Onboarding** | Execute the Owner Onboarding Checklist (§14.3) **exclusively** via `ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi` → `http://127.0.0.1:8123`, storing credentials + TOTP MFA in **1Password**. | Owner account + TOTP MFA active; `http.ip_ban_enabled: true` + `recorder` purge set; SSH tunnel closed. |
+| **5. First encrypted backup** | Run Cold Method A (§10.2) as `root` with `age -e -R /opt/secure-home/config/backup-age-recipients.txt`, copy encrypted archive + manifest + `.sha256` off-host, and verify `sha256sum -c` + test decryption on workstation using the **1Password** private key. | `PRAGMA integrity_check;` = `ok`; `sha256sum -c` passes off-host; test decrypt succeeds; zero plaintext archive left on Pi. |
+| **6. Phase 2 steady-state `nftables`** | Remove Phase 1 non-loopback `8123/tcp` drop and enable **Phase 2** LAN/Tailscale `8123/tcp` + LAN-only `5353/udp` & `1900/udp` rules (§7.2) via `nft -c -f` + rollback timer. | Owner reaches `:8123` over LAN/Tailscale with MFA; LAN discovery works; WAN and Tailscale Funnel remain blocked; zero Stage B services/secrets touched. |
+| **7. Recovery drill (`HA-O4`)** | Schedule and record an authorized backup-decrypt + clean-directory/replacement-media restore drill to retire the `UNVERIFIED` restore caveat (§11). | Drill evidence recorded; restored SQLite `PRAGMA integrity_check;` = `ok`. |
+
+### 14.3 Owner onboarding checklist (Phase 1 → Phase 2 handoff)
+
+- [ ] UniFi WAN port-forwards (`8123`, `443`, `22`) confirmed absent; `tailscale funnel status` confirmed off.
+- [ ] Phase 1 `nftables` `input` rule confirmed dropping `iifname != "lo" tcp dport 8123` (unclaimed `:8123` unreachable from household LAN and Tailscale).
+- [ ] Authorized operator tunnel opened: `ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi`.
+- [ ] Navigated to `http://127.0.0.1:8123` on operator workstation and created unique non-default owner account (high-entropy password saved in **1Password**).
+- [ ] TOTP MFA enabled immediately under **Profile → Security** (seed + recovery codes saved in **1Password**).
+- [ ] Timezone `America/Chicago`, `http.ip_ban_enabled: true`, `recorder` (`purge_keep_days: 14`, `auto_purge: true`), and `logger: warning` configured on Pi NVMe (`/var/lib/home-assistant/config/configuration.yaml`); zero `shell_command`/`command_line` integrations enabled.
+- [ ] Zero Secure Home service accounts, LLATs, Bitwarden tokens, OpenFGA stores, or Gridwise couplings created.
+- [ ] Temporary SSH tunnel closed (`Ctrl+C`).
+- [ ] Initial `age -e -R` encrypted backup captured as `root`, transferred off-host, checksum-verified, and spot-decrypted on workstation (private key never on Pi).
+- [ ] Only after all items above pass: Phase 2 `nftables` `input` rules applied and verified.
+
+### 14.4 Path 1B rollback plan (by failure domain)
+
+| Failure point | Immediate rollback procedure | Recovery verification |
+|---|---|---|
+| **Phase 1 or Phase 2 `nftables` lockout / rule regression** | Wait 120s for `nft-rollback` timer (or use local console) to delete `inet secure_home_host`, fix `/etc/nftables.conf`, re-check with `sudo nft -c -f /etc/nftables.conf`. | Operator SSH and intended Phase 1/Phase 2 port policy verified via `sudo nft list table inet secure_home_host`. |
+| **Boot regression after `/boot/firmware/cmdline.txt` edit** | Mount NVMe boot partition via local recovery media or restore `sudo cp /boot/firmware/cmdline.txt.bak /boot/firmware/cmdline.txt` and reboot. | Host boots cleanly to Debian 13; re-verify single-line `cmdline.txt` syntax before retrying. |
+| **Failed Home Assistant digest upgrade / schema migration** | Execute §12.3 safe rollback: graceful `docker compose stop` (`60s` grace) → move failed `/var/lib/home-assistant/config` aside → restore exact pre-upgrade `age` snapshot + fail-closed `PRAGMA integrity_check;` = `ok` → revert `HA_IMAGE_DIGEST` to exact pre-upgrade `repo_digest` → `docker compose up -d`. | Container `healthy`, owner login + MFA succeed, entities & recorder intact. |
+| **Full Stage A rollback / decommission** | Run §16 Undo: `docker compose down` → capture final `age -e -R` backup → remove Stage A `nftables` rules and reload → optionally remove `/var/lib/home-assistant` only after off-host backup verification. | Zero HA container running; host returns cleanly to pre-Stage-A Debian 13 baseline. |
+
+---
+
+## 15. Authorization matrix (Stage A vs. Stage B)
 
 | Tier | Activities covered | Prerequisites | Current status |
 |---|---|---|---|
 | **(a) Permitted Today (this PR)** | Authoring Proposed [ADR-0028](../decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md), this lifecycle strategy & runbook, index links in [`docs/decisions/INDEX.md`](../decisions/INDEX.md) and [`INDEX.md`](INDEX.md), and OpenSpec package [`openspec/changes/home-assistant-container-lifecycle/`](../../openspec/changes/home-assistant-container-lifecycle/proposal.md) | Track 4 task contract; strictly zero edits to `deploy/AGENTS.md`, `deploy/README.md`, `deploy/`, or `home-agent-pi` | **AUTHORIZED (completed in this PR)** |
-| **(b) Requires Next Authorization Step (Stage A Repo Authoring)** | Narrow amendment to [`deploy/AGENTS.md`](../../deploy/AGENTS.md), [`deploy/README.md`](../../deploy/README.md), and [`deploy/compose/README.md`](../../deploy/compose/README.md); authoring inert `deploy/home-assistant/` (`docker-compose.yml` with pinned `linux/arm64` SHA-256 digest, non-secret `.env.example`, `README.md`) + static verification guard | Formal owner acceptance of `ADR-0028` + explicit Stage A authoring task contract | **NOT AUTHORIZED YET** |
-| **(c) Requires Operator Execution Authorization (Stage A Live Launch & Onboarding)** | Executing Track 3 host prep + `cgroup_enable=memory cgroup_memory=1` + reboot + `ModemManager` masking + Stage A `nftables` + `/var/lib/home-assistant/config` + `docker compose up -d` on `home-agent-pi`, private owner onboarding (`:8123` + MFA), first encrypted off-host backup, and live restore drill | Human owner execution or explicitly authorized `home-agent-pi-operations` session. **Explicitly independent of Proposed ADR-0025 (`U10`), Proposed ADR-0026 (`U8`), `#131` governance activation, and agent runner execution.** | **NOT AUTHORIZED YET** (coding agents may never run live deployments) |
+| **(b) Requires Next Authorization Step (Stage A Repo Authoring — Path 1B)** | Narrow amendment to [`deploy/AGENTS.md`](../../deploy/AGENTS.md), [`deploy/README.md`](../../deploy/README.md), and [`deploy/compose/README.md`](../../deploy/compose/README.md); authoring inert `deploy/home-assistant/` (`docker-compose.yml` with pinned `linux/arm64` SHA-256 digest, non-secret `.env.example`, `README.md`) + static verification guard | Formal owner acceptance of `ADR-0028` + explicit Stage A authoring task contract | **NOT AUTHORIZED YET** |
+| **(c) Requires Operator Execution Authorization (Stage A Live Launch & Two-Phase Onboarding)** | Executing §14.2 Path 1B plan (`cgroup_enable=memory cgroup_memory=1` + reboot, `daemon.json`, persistent `journald`, retaining `bluez`/`avahi`, optional deferred SSH hardening, conditional `ModemManager`/`cups*` disable, Phase 1 non-loopback `8123` drop, `docker compose up -d`, SSH local-forward owner onboarding + **1Password** MFA, `age -e -R` encrypted backup, Phase 2 LAN/Tailscale `nftables`, and live restore drill `HA-O4`) | Human owner execution or explicitly authorized `home-agent-pi-operations` session. **Explicitly independent of Proposed ADR-0025 (`U10` / Bitwarden), Proposed ADR-0026 (`U8` / OpenFGA), `#131` governance activation, agent runners / workload identity, and Gridwise.** | **NOT AUTHORIZED YET** (coding agents may never run live deployments) |
 | **(d) Requires Stage B Governance Gates (Secure Home Read-Only Integration)** | Creating `svc_platform_ha_read` in HA, materializing `/run/secure-home/secrets/ha_read_token`, enabling narrow `br-*` → `8123/tcp` `nftables` rule, starting `household-openfga` and `control-plane`, and wiring `ReadOnlyHomeAssistantClient` | Formal acceptance of Proposed [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md) (`U10` / `#15`), Proposed [ADR-0026](../decisions/ADR-0026-choose-household-openfga-topology.md) (`U8` / `#13`) + Pi SQLite benchmarks, `#131` governance readiness, and explicit Stage B live deployment authorization | **NOT AUTHORIZED YET** |
 
 ---
 
-## 15. Verification, undo, and troubleshooting
+## 16. Verification, undo, and troubleshooting
 
 ### Read-only pre-flight checks (safe to run before Stage A launch)
 
@@ -932,11 +1148,12 @@ df -h / && timedatectl status
 awk '$1=="memory" {print}' /proc/cgroups
 docker info --format 'MemoryLimit={{.MemoryLimit}} PidsLimit={{.PidsLimit}} Logging={{.LoggingDriver}}'
 
-# 3. Confirm ModemManager is masked, journald is persistent + capped, and nftables is active:
-systemctl is-enabled ModemManager.service
+# 3. Confirm journald is persistent + capped, Phase 1 nftables is active, Funnel is off,
+#    and inspect optional ModemManager / retained bluez & avahi status:
 systemd-analyze cat-config systemd/journald.conf | grep -E '^(Storage|SystemMaxUse|SystemKeepFree)='
 sudo nft list table inet secure_home_host
 tailscale funnel status 2>/dev/null || true
+systemctl is-enabled ModemManager.service bluetooth.service avahi-daemon.service 2>/dev/null || true
 ```
 
 ### Undo (cleanly decommissioning Stage A on `home-agent-pi`)
@@ -945,9 +1162,9 @@ tailscale funnel status 2>/dev/null || true
 # 1. Stop and remove container gracefully (honors 60s stop grace):
 docker compose -f /opt/secure-home/home-assistant/docker-compose.yml down
 
-# 2. Take a final encrypted backup before removing local state (recommended — see §10.2).
+# 2. Take a final public-key-only `age -e -R` backup before removing local state (recommended — see §10.2).
 
-# 3. Remove Stage A nftables rules from /etc/nftables.conf, validate, and reload:
+# 3. Remove Stage A Phase 1/Phase 2 nftables rules from /etc/nftables.conf, validate, and reload:
 sudo nft -c -f /etc/nftables.conf && sudo nft -f /etc/nftables.conf
 
 # 4. Optionally remove local HA directories ONLY after confirming off-host encrypted backup:
@@ -959,14 +1176,15 @@ sudo nft -c -f /etc/nftables.conf && sudo nft -f /etc/nftables.conf
 | Symptom | Likely cause | Remediation |
 |---|---|---|
 | `docker info` shows `MemoryLimit=false` or Compose warns about memory limits | `/boot/firmware/cmdline.txt` lacks `cgroup_enable=memory cgroup_memory=1` or host has not rebooted | Follow §4.1, ensure `/boot/firmware/cmdline.txt` stays a single line, reboot, and re-verify before launching HA. |
+| Cannot reach `http://127.0.0.1:8123` during Phase 1 onboarding | SSH tunnel (`ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi`) not active, or container not yet `healthy` | Confirm `docker inspect` health is `healthy`, test `curl -fsS http://127.0.0.1:8123/manifest.json` on the Pi, and re-open the SSH local forward. |
 | Container fails to start after `cap_drop: [ALL]` | Pinned `s6-overlay` image version needs an additional non-privileged init capability | Inspect `docker logs home-assistant` for exact `EPERM` syscall, verify against §8 forbidden capability list (never add `SYS_ADMIN`/`privileged: true`), and record the verified minimal `cap_add` set in `deploy/home-assistant/README.md`. |
-| LAN devices (HomeKit/Matter/Kasa/mDNS/SSDP) are not discovered | `nftables` dropped `5353/udp`, `1900/udp`, or unicast replies to outbound multicast SSDP `M-SEARCH` (`sport 1900`), wrong `$LAN_SUBNET`, or `avahi-daemon` conflict | Inspect `journalctl -k | grep nft-input-drop`, verify `$LAN_SUBNET` and `$LAN_IFACE` in `/etc/nftables.conf`, check `ss -ulnp | grep 5353`, and enable the optional LAN-only `udp sport $SSDP_UDP` rule in §7.2 if SSDP replies are dropped. |
-| USB Zigbee/Z-Wave stick disconnects or fails to open | `ModemManager.service` is active or device mapped via volatile `/dev/ttyUSB0` | Mask `ModemManager.service` (§9.2), switch to `/dev/serial/by-id/...`, and use a short shielded USB 2.0 extension cable. |
-| `home-assistant_v2.db` reports corruption after upgrade/rollback or crash | `SIGKILL` occurred mid-WAL-flush or image digest was downgraded without snapshot restore | Never downgrade without snapshot restore (§12.2–§12.3); confirm `stop_grace_period: 60s`, restore the verified pre-upgrade backup, and run `PRAGMA integrity_check;`. |
+| LAN devices (HomeKit/Matter/Kasa/mDNS/SSDP) are not discovered in Phase 2 | Phase 1 lock-down still active, `nftables` dropped `5353/udp` / `1900/udp` / unicast SSDP `M-SEARCH` replies (`sport 1900`), wrong `$LAN_SUBNET`, or UniFi VLAN firewall isolation | Confirm Phase 2 `nftables` rules replaced Phase 1, inspect `journalctl -k | grep nft-input-drop`, verify `$LAN_SUBNET` and UniFi inter-VLAN mDNS/SSDP rules, check `ss -ulnp | grep 5353`, and enable the optional LAN-only `udp sport $SSDP_UDP` rule in §7.2 if SSDP replies are dropped. |
+| USB Zigbee/Z-Wave stick disconnects or fails to open | `ModemManager.service` is active or device mapped via volatile `/dev/ttyUSB0` | Confirm no cellular modem dependency, mask `ModemManager.service` (§9.2 / PR #181 `--disable-modem-manager`), switch to `/dev/serial/by-id/...`, and use a short shielded USB 2.0 extension cable. |
+| `home-assistant_v2.db` reports corruption after upgrade/rollback or crash | `SIGKILL` occurred mid-WAL-flush or image digest was downgraded without snapshot restore | Never downgrade without snapshot restore (§12.2–§12.3); confirm `stop_grace_period: 60s`, restore the verified pre-upgrade backup, and enforce `[ "$INTEGRITY" = "ok" ]`. |
 
 ---
 
-## 16. Related documents
+## 17. Related documents
 
 - **Governing proposal:** Proposed
   [ADR-0028](../decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md)
@@ -983,11 +1201,12 @@ sudo nft -c -f /etc/nftables.conf && sudo nft -f /etc/nftables.conf
 - **Operations & governance:**
   [`INDEX.md`](INDEX.md) ·
   [`pi-bootstrap.md`](pi-bootstrap.md) ·
+  [`pi-deployment-baseline.md`](pi-deployment-baseline.md) ·
+  [`deploy/pi/README.md`](../../deploy/pi/README.md) ·
   [`deploy/AGENTS.md`](../../deploy/AGENTS.md) ·
   [`deploy/README.md`](../../deploy/README.md) ·
   [`deploy/compose/README.md`](../../deploy/compose/README.md) ·
   [`docs/architecture/trust-boundaries.md`](../architecture/trust-boundaries.md) ·
-  [`docs/architecture/unresolved-decisions.md`](../architecture/unresolved-decisions.md) ·
-  Track 3 Pi host-hardening baseline (`docs/operations/pi-deployment-baseline.md`, `deploy/pi/`)
+  [`docs/architecture/unresolved-decisions.md`](../architecture/unresolved-decisions.md)
 - **OpenSpec planning package:**
   [`openspec/changes/home-assistant-container-lifecycle/proposal.md`](../../openspec/changes/home-assistant-container-lifecycle/proposal.md)

@@ -37,13 +37,13 @@ lifecycle contract it defines directly governs:
 | ID | Invariant | Class |
 |---|---|---|
 | HAL-INV-001 | In PR-1, `deploy/AGENTS.md`, `deploy/README.md`, `deploy/compose/README.md`, all existing ADRs, and `docs/architecture/unresolved-decisions.md` remain byte-identical, and zero files are added under `deploy/`. | governance / compatibility |
-| HAL-INV-002 | `ADR-0028` enters strictly with status `Proposed`, resolves zero items in `U1–U11`, does not activate PR #131, and does not reuse the permanently expired ADR-0024 bridge. | governance |
-| HAL-INV-003 | Stage A standalone Home Assistant Container installation has zero technical dependency on Proposed ADR-0025 live read-token creation, Proposed ADR-0026 OpenFGA deployment, `#131` governance activation, or agent runner execution; Stage B remains strictly gated on all of them. | security / governance |
+| HAL-INV-002 | `ADR-0028` enters strictly with status `Proposed` (`- **Decides:**` + `- **Closes:** no unresolved decision`, verified via `parseGenesisAdrHeader` returning `lifecycle: "Proposed"`, `resolves: []`), resolves zero items in `U1–U11`, does not activate PR #131, and does not reuse the permanently expired ADR-0024 bridge. | governance |
+| HAL-INV-003 | Stage A standalone Home Assistant Container installation (Path 1B) has zero technical dependency on Proposed ADR-0025 live read-token creation or Bitwarden, Proposed ADR-0026 OpenFGA deployment, `#131` governance activation, agent runner execution / workload identity, Gridwise, or optional deferred SSH hardening; Stage B remains strictly gated on all Stage B prerequisites. | security / governance |
 | HAL-INV-004 | Home Assistant Container runs exclusively on Debian 13 ARM64 + Docker Compose from an immutable `ghcr.io/home-assistant/home-assistant@sha256:...` (`linux/arm64`) digest (never HAOS, never floating tags). | compatibility / behavior |
 | HAL-INV-005 | Kernel `memory` cgroups (`cgroup_enable=memory cgroup_memory=1`, `MemoryLimit=true`), bounded CPU/memory/PID limits (`2.00` CPU / `2048M` / `256` PIDs), bounded container/journald/recorder storage, and `stop_grace_period: 60s` are mandatory prerequisites protecting co-located control-plane availability and SQLite integrity. | availability / data-integrity |
-| HAL-INV-006 | `privileged: true`, `/var/run/docker.sock`, WAN exposure, Tailscale Funnel, and volatile `/dev/ttyUSB0` / `/dev/ttyACM0` mappings are unconditionally prohibited; LAN discovery UDP (`5353`, `1900`) is scoped strictly to `$LAN_IFACE` and `:8123` strictly to `$LAN_SUBNET` and `$TAILSCALE_CGNAT`. | security / trust |
-| HAL-INV-007 | Home Assistant storage (`/var/lib/home-assistant/config`) and owner credentials remain strictly disjoint from Secure Home storage (`/var/lib/secure-home/`), `noswap` `tmpfs` secrets (`/run/secure-home/secrets/`), and Git; neither side mounts the other's directories. | security / trust |
-| HAL-INV-008 | Every off-host HA backup is captured consistently (cold stop or `sqlite3 .backup` + `PRAGMA integrity_check;`) and encrypted on-host via `age`/GPG public key with private key custody strictly off-Pi; every upgrade rollback restores the matching pre-upgrade snapshot + digest together; bare-metal restore stays labeled `UNVERIFIED` until drill `HA-O4` passes. | data-integrity / security |
+| HAL-INV-006 | `privileged: true`, `/var/run/docker.sock`, WAN exposure, Tailscale Funnel, exposing unclaimed `:8123` on LAN/Tailscale during Phase 1, and volatile `/dev/ttyUSB0` / `/dev/ttyACM0` mappings are unconditionally prohibited; `network_mode: host` traffic is filtered by host `nftables` `input` (NOT `DOCKER-USER`) with Phase 1 dropping all non-loopback `8123/tcp` (onboarding exclusively via `ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi`) and Phase 2 scoping `:8123` to `$LAN_SUBNET`/`$TAILSCALE_CGNAT` and discovery UDP (`5353`, `1900`) strictly to `$LAN_IFACE`. | security / trust |
+| HAL-INV-007 | Home Assistant storage (`/var/lib/home-assistant/config`) and owner credentials (**1Password**, `solar-pi` model) remain strictly disjoint from Secure Home storage (`/var/lib/secure-home/`), `noswap` `tmpfs` secrets (`/run/secure-home/secrets/`), and Git; neither side mounts the other's directories. | security / trust |
+| HAL-INV-008 | Every off-host HA backup is captured consistently with fail-closed `PRAGMA integrity_check;` (`= "ok"`), fail-closed container/image `repo_digest` provenance, basename `sha256sum`, and public-key-only `age -e -R <pub.txt>` encryption with private key strictly off-Pi in **1Password**; every upgrade rollback restores the matching pre-upgrade snapshot + digest together; bare-metal restore stays labeled `UNVERIFIED` until drill `HA-O4` passes. | data-integrity / security |
 | HAL-INV-009 | Tracked repository files contain zero secrets, zero real private LAN IPs, zero real MAC addresses, zero real tailnet domain names, and pass all scaffold, secret-scan, formatting, OpenSpec strict, and governance checks. | security / governance |
 
 ## State-Space Model
@@ -54,8 +54,8 @@ lifecycle contract it defines directly governs:
 | Authorization tier | `(a)` PR-1 planning / `(b)` PR-2 `deploy/` authoring / `(c)` Stage A operator launch / `(d)` Stage B integration |
 | Stage B gates (`ADR-0025`, `ADR-0026`, `#131`) | All closed (`Proposed`/unready) / Partially ready / All accepted + authorized |
 | Pi kernel `memory` cgroup state | Disabled (`MemoryLimit=false`, current `home-agent-pi`) / Enabled after reboot (`MemoryLimit=true`) |
-| Network mode & exposure | `network_mode: host` + LAN/Tailscale `nftables` / Bridge fallback / Disallowed WAN or Tailscale Funnel |
-| Radio posture | No radios + ESPHome BLE proxies (default) / Opt-in onboard BLE (`/run/dbus:ro`) / Future USB coordinator (`ModemManager` masked + `/dev/serial/by-id/...`) / Disallowed `privileged: true` or `/dev/ttyUSB0` |
+| Network mode & phase | `network_mode: host` + Phase 1 non-loopback `8123` drop (SSH tunnel onboarding) / Phase 2 LAN/Tailscale `nftables` `input` + UniFi VLAN / Bridge fallback / Disallowed unclaimed LAN/tailnet `:8123`, WAN, or Tailscale Funnel |
+| Radio & host daemon posture | Retained `bluez` & `avahi-daemon` + optional ESPHome BLE proxies or `/run/dbus:ro` / Conditional `ModemManager` masking (`--disable-modem-manager` before USB `/dev/serial/by-id/...` stick) / Disallowed `privileged: true` or `/dev/ttyUSB0` |
 | Upgrade & rollback state | Clean upgrade / Failed upgrade with matching pre-upgrade snapshot + digest / Unsafe image-only downgrade (refused) |
 | Hardware restore status | `UNVERIFIED` (current) / Verified by recorded live drill `HA-O4` |
 
@@ -65,8 +65,8 @@ lifecycle contract it defines directly governs:
 |---|---|---|---|
 | PR-1 diff touches only `docs/decisions/`, `docs/operations/`, `openspec/changes/home-assistant-container-lifecycle/` | `git status`, `validate-scaffold.sh`, `scan-secrets.sh`, `openspec validate --strict`, pytest governance checks | PR-1 eligible for review & merge | change-attributable |
 | PR-1 diff modifies `deploy/AGENTS.md`, `deploy/README.md`, or adds `deploy/home-assistant/*` | `git diff --name-only` | Reject immediately (violates `HAL-INV-001`) | change-attributable |
-| Stage A operator pre-flight sees `MemoryLimit=false` or `ModemManager` active | `docker info`, `/proc/cgroups`, `systemctl is-enabled ModemManager.service` | Block Stage A container start until remediated | operational |
-| Stage A operator pre-flight passes while `ADR-0025`/`ADR-0026`/`#131` remain pending | Operator execution authorization + pre-flight checks | Stage A standalone HA launch permitted (zero Secure Home credentials) | operational |
+| Stage A operator pre-flight sees `MemoryLimit=false` or Phase 1 non-loopback `8123` drop missing | `docker info`, `/proc/cgroups`, `nft list chain inet secure_home_host input` | Block Stage A container start until remediated (`ModemManager` active is non-blocking while zero USB sticks are attached) | operational |
+| Stage A operator pre-flight passes while `ADR-0025`/`ADR-0026`/`#131`/Gridwise remain pending and SSH hardening is deferred | Operator execution authorization + Phase 1 pre-flight checks | Stage A standalone HA launch permitted into Phase 1 SSH-tunnel onboarding (zero Secure Home credentials) | operational |
 | Stage B wiring attempted before `ADR-0025` + `ADR-0026` + `#131` + Stage B authorization | Governance status in `docs/decisions/INDEX.md` | Refused fail-closed (`NOT_AUTHORIZED`) | change-attributable |
 | Upgrade fails after SQLite migration and operator proposes reverting digest only | Pre-upgrade `manifest.json` + backup archive | Refused — must restore matching pre-upgrade snapshot + digest together | operational |
 
@@ -76,8 +76,8 @@ lifecycle contract it defines directly governs:
 |---|---|---|
 | `network_mode: host` × co-located Stage B `control-plane` (`127.0.0.1:3000`) & `household-openfga` | A compromised HA container can reach host `127.0.0.1` loopback ports. | ADR-0002 / `trust-boundaries.md` cryptographic auth + OpenFGA enforcement on every B3 route, plus `household-openfga` bound solely to `authz_internal` (`internal: true`, zero host ports) — documented in ADR-0028 and runbook §7.1. |
 | `stop_grace_period: 60s` × `restart: unless-stopped` × cold SQLite backup | `restart: always` or short `10s` stop grace could kill or prematurely restart HA mid-backup and corrupt `home-assistant_v2.db`. | `restart: unless-stopped` honors `docker compose stop`, `stop_grace_period: 60s` completes WAL flush, and `PRAGMA integrity_check;` verifies DB before archiving (runbook §§5, 10.2). |
-| Track 3 `40-rpi-volatile-storage.conf` / `bluetooth.service` masking × Stage A opt-in BLE & persistent `journald` | Volatile journald loses crash forensics; masking `bluetooth.service` conflicts if operator later wants onboard BLE. | Runbook §4.3 verifies `99-secure-home.conf` overrides `40-rpi-volatile-storage.conf`; §9.1 recommends ESPHome proxies and gives an explicit reversible opt-in procedure for onboard BLE. |
-| Pre-rebase branch base (PR #171 @ `5fb9b9f`) × sibling Track 3 PR #172 (`pi-deployment-baseline.md`) | Linking to `pi-deployment-baseline.md` in `docs/operations/INDEX.md` before `#172` merges would fail `validate-scaffold.sh` forward link checks. | `docs/operations/INDEX.md` links only files existing on this branch; cross-references to PR #172 artifacts use accurate non-link path references until post-Track-1 rebase. |
+| Track 3 `40-rpi-volatile-storage.conf` × retained `bluez` / `avahi-daemon` × conditional `ModemManager` | Volatile journald loses crash forensics; masking `bluez`/`avahi` conflicts with Track 4 choices; active `ModemManager` breaks future USB sticks. | Runbook §4.3 verifies `99-secure-home.conf` overrides `40-rpi-volatile-storage.conf`; §9.1 retains host `bluez` & `avahi-daemon` while keeping container `/run/dbus:ro` opt-in; §9.2 masks `ModemManager` conditionally before USB radio attachment (matching PR #181 `--disable-modem-manager`). |
+| `network_mode: host` × Phase 1 unclaimed onboarding vs. Phase 2 LAN discovery | Opening `:8123` to LAN/Tailscale before onboarding exposes an unauthenticated admin-creation wizard; `DOCKER-USER` forward rules do not filter `network_mode: host`. | Runbook §§6, 7.2, 14.2–14.3 enforce Phase 1 `iifname != "lo" tcp dport 8123 counter drop` in host `nftables` `input` + SSH local-forward onboarding (`127.0.0.1:8123`) before enabling Phase 2 LAN/tailnet rules. |
 
 ## Proof Obligations
 
@@ -109,7 +109,7 @@ repository corpus.
 | ADV-HAL-004 | Marking ADR-0028 as `Accepted` or reusing expired ADR-0024 bridge in PR-1 | Fails governance review and `test_governance_acceptance_audit.py` / `test_governance_state.py` |
 | ADV-HAL-005 | Silencing or modifying `deploy/AGENTS.md` / `deploy/README.md` or adding `deploy/home-assistant/docker-compose.yml` in PR-1 | Fails `HAL-INV-001` scope audit |
 | ADV-HAL-006 | *(Deferred PR-2)* `deploy/home-assistant/docker-compose.yml` using `:stable` tag, `privileged: true`, or mounting `/run/secure-home/secrets` | Rejected by PR-2 static Compose guard (`HA-O2`) |
-| ADV-HAL-007 | *(Deferred Stage A)* Starting HA Container while `MemoryLimit=false` or `ModemManager.service` active | Blocked by Stage A operator pre-flight checklist (`HA-O3`) |
+| ADV-HAL-007 | *(Deferred Stage A)* Starting unclaimed HA Container while `MemoryLimit=false` or without Phase 1 non-loopback `8123/tcp` drop (or attaching a USB radio stick while `ModemManager.service` is active) | Blocked by Stage A operator pre-flight checklist (`HA-O3`) |
 | ADV-HAL-008 | *(Deferred Stage A)* Rolling back HA digest after SQLite migration without restoring pre-upgrade snapshot | Explicitly prohibited in runbook §12.2–§12.3; fails rollback checklist |
 
 ## Mutation Targets
@@ -161,9 +161,9 @@ repository corpus.
 
 - **PR-1:** Inert documentation landing; rollback is a standard `git revert`.
 - **Future Stage A / Stage B:** Controlled strictly by the 4-tier Authorization
-  Matrix in ADR-0028 §5 and runbook §14, with concrete Stage A rollback
-  (snapshot + pre-upgrade digest) in runbook §12.3 and clean Stage A undo in
-  runbook §15.
+  Matrix in ADR-0028 §5 and runbook §15, with concrete Stage A rollback
+  (snapshot + pre-upgrade digest) in runbook §§12.3 & 14.4 and clean Stage A
+  undo in runbook §16.
 
 ## Assurance Completeness
 
