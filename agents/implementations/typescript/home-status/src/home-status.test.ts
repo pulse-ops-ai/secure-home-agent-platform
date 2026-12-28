@@ -404,7 +404,7 @@ describe('@secure-home/agent-home-status — Versioned Read-Only Execution Profi
 
     // 13. Extra unexpected context fields or prototype keys refused
     const protoContext = JSON.parse(
-      JSON.stringify(makeTrustedRunContext()).replace('{', '{"__proto__":{"polluted":true},'),
+      `{"__proto__":{"polluted":true},${JSON.stringify(makeTrustedRunContext()).slice(1)}`,
     ) as TrustedAgentRunContext
     const protoResult = await agent.ask('Is my garage closed?', protoContext)
     expect(protoResult.kind).toBe('profile_denied')

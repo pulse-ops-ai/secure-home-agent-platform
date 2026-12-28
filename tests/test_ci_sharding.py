@@ -192,7 +192,7 @@ def test_cli_refuses_malformed_or_empty_shards() -> None:
         ["--num-shards=3"],
         ["--shard-id=0", "--num-shards=3"],
         ["--shard-id=4", "--num-shards=3"],
-        ["--shard-id=13", "--num-shards=100", "tests/test_affected_targets.py"],
+        ["--shard-id=100", "--num-shards=100", "tests/test_affected_targets.py"],
     ):
         cmd = (
             [pytest_bin, "-p", "ci_sharding", "--collect-only", "-q", *bad_args]
