@@ -37,8 +37,11 @@ import {
 import { ABSENT, PRESENT } from '../git-tree/index.mjs'
 import { canonicalPathSetProblems } from './paths.mjs'
 import {
+  classifyTier2Surface,
   consumerCounts,
   discoverConsumers,
+  tier2SurfaceViolations,
+  unregisteredProjectionMarkers,
   validateConsumerInventory,
   validateCurrentConsumerInventory,
   retainedSemanticKnowledgePaths,
@@ -46,9 +49,11 @@ import {
 import {
   ARCHIVE_STAGE,
   BRIDGE_RECORDS,
+  DECISION_INDEX,
   PREPARED_ARCHIVES,
   TEMPORAL_SOURCE,
   decisionDeclaration,
+  immutableDecisionIndexWitness,
   validateDecisionEvidence,
 } from './decision-evidence.mjs'
 
@@ -2432,6 +2437,9 @@ export function extractFreshnessInputs(frozen, snapshot, context) {
     const entry = snapshot.entries.get(path)
     if (!entry?.bytes || entry.mode !== '100644')
       throw new Error('ADV-G74: source artifact unavailable: ' + path)
+    if (path === DECISION_INDEX) {
+      return { path, contentSha256: immutableDecisionIndexWitness(entry.bytes) }
+    }
     return { path, contentSha256: contentDigest(entry.bytes) }
   })
   const discovered = new Map(discoverConsumers(snapshot).map((row) => [row.path, row.factClasses]))
@@ -2444,9 +2452,43 @@ export function extractFreshnessInputs(frozen, snapshot, context) {
       present: snapshot.entries.has(row.path),
     })),
   }
-  for (const [path, factClasses] of discovered)
-    if (!inventoryPaths.has(path))
+  for (const [path, factClasses] of discovered) {
+    if (inventoryPaths.has(path)) continue
+    const tier2 = classifyTier2Surface(path)
+    if (!tier2 || tier2 === 'archived-openspec') {
       consumerInventory.rows.push({ path, factClasses, disposition: null, present: true })
+    }
+  }
+  const trackedInFreshness = new Set(consumerInventory.rows.map((row) => row.path))
+  for (const [path, entry] of [...snapshot.entries].sort(([a], [b]) => compareText(a, b))) {
+    if (trackedInFreshness.has(path) || !(entry?.bytes instanceof Uint8Array)) continue
+    const tier2 = classifyTier2Surface(path)
+    if (tier2 && tier2SurfaceViolations(path, entry, tier2).length > 0) {
+      consumerInventory.rows.push({
+        path,
+        factClasses: discovered.get(path) ?? [],
+        disposition: null,
+        present: true,
+      })
+      trackedInFreshness.add(path)
+    } else if (!tier2 && !path.startsWith('scripts/') && !path.startsWith('tests/')) {
+      let text
+      try {
+        text = decodeUtf8(entry.bytes)
+      } catch {
+        text = Buffer.from(entry.bytes).toString('latin1')
+      }
+      if (unregisteredProjectionMarkers(path, text).length > 0) {
+        consumerInventory.rows.push({
+          path,
+          factClasses: discovered.get(path) ?? [],
+          disposition: null,
+          present: true,
+        })
+        trackedInFreshness.add(path)
+      }
+    }
+  }
   return {
     primitiveSourceTuples: primitiveTuples,
     relationshipTuples: relationshipTuples({ adrs }),
@@ -2619,12 +2661,19 @@ function validateGenesisBindings(state, context, problems) {
     const snapshot = context.evaluatedRevision
       ? context.readSnapshot(context.evaluatedRevision)
       : context.readPreparationSnapshot()
+    let sourceSnapshot
+    try {
+      sourceSnapshot = context.readSnapshot(frozen.manifest.sourceSnapshotIdentity.value)
+    } catch {
+      // Refusal already recorded by validateGenesisSources / validateConsumerInventory.
+    }
     const { inventory, discovered } = validateCurrentConsumerInventory(
       consumers,
       frozen.inventory,
       state,
       snapshot,
       problems,
+      { enforceMechanicalSurfaceChecks: true, sourceSnapshot },
     )
     context.consumerInventory = inventory
     context.consumerDiscoveries = discovered

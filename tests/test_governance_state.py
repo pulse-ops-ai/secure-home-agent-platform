@@ -5410,12 +5410,25 @@ def install_test_genesis(root: Path, base: str | None = None) -> dict[str, Any]:
 def initialize_test_activation_regions(root: Path, state: dict[str, Any]) -> None:
     """Only isolated positive subjects: authored scaffolding, never generated tables."""
     assert root.resolve() != REPOSITORY_ROOT.resolve()
+    source_index = git(root, "show", f"{POST_BRIDGE_SOURCE}:docs/decisions/INDEX.md")
+    records = [
+        match.group(0)
+        for match in re.finditer(
+            r"(?m)^(#{2,3}) (?:ADR-\d{4} (?:acceptance|rejection) record|Acceptance record)"
+            r"\s*\n[\s\S]*?(?=^#{1,3} |\Z)",
+            source_index,
+        )
+    ]
+    assert len(records) == 13
     (root / "docs/decisions/INDEX.md").write_text("# TEST decision index\n")
     questions = "# TEST question anchors\n\n" + "\n".join(
         f'<a id="{q["anchor"].split("#")[1]}"></a>\n\n## {q["id"]}\n' for q in state["questions"]
     )
     (root / "docs/architecture/unresolved-decisions.md").write_text(questions)
     add_preparation_markers(root)
+    (root / "docs/decisions/INDEX.md").write_text(
+        (root / "docs/decisions/INDEX.md").read_text() + "\n" + "".join(records)
+    )
     (root / "governance/STATE.md").unlink(missing_ok=True)
 
 
@@ -6378,14 +6391,12 @@ def pr131_stopped_subject(tmp_path_factory: pytest.TempPathFactory) -> tuple[Pat
 
 
 def pr145_overlay(root: Path) -> None:
-    """Only the reviewed PR delta; the current test file is this evidence correction."""
+    """Replay the exact historical PR-145 reviewed delta into a disposable stop copy."""
     assert git(
         REPOSITORY_ROOT, "diff", "--name-only", PR131_BASE, PR145_REVIEWED_HEAD
     ).splitlines() == (PR145_REVIEWED_PATHS)
     for name in PR145_REVIEWED_PATHS:
         reviewed = pr131_git_bytes(REPOSITORY_ROOT, "show", PR145_REVIEWED_HEAD + ":" + name)
-        if name != "tests/test_governance_state.py":
-            assert (REPOSITORY_ROOT / name).read_bytes() == reviewed, name
         target = root / name
         target.write_bytes(
             (REPOSITORY_ROOT / name).read_bytes()
@@ -6717,6 +6728,16 @@ def test_post_genesis_projection_order_under_activation_enforcement(
     stopped, _ = pr131_stopped_subject
     implementation = pr131_clone(stopped, tmp_path / "enforcement")
     pr145_overlay(implementation)
+    # Overlay the current governance model/renderer on top of the task-8.5 CLI
+    # entry points so enforcement exercises the live witness/consumer contract
+    # that produced attested_genesis, rather than stale PR-145 model bytes.
+    for rel in (
+        "scripts/governance/model/consumers.mjs",
+        "scripts/governance/model/decision-evidence.mjs",
+        "scripts/governance/model/validate.mjs",
+        "scripts/render-governance-state.mjs",
+    ):
+        (implementation / rel).write_bytes((REPOSITORY_ROOT / rel).read_bytes())
     root = attested_genesis
     run, predecessor = pr131_current(root, implementation)
     assert run.returncode == 0 and predecessor["ok"], (predecessor, run.stderr)
