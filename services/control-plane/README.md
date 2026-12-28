@@ -10,9 +10,11 @@ Household control plane.
 > fail-closed identity and household-state placeholders, a fail-closed
 > authorization port, and an ephemeral in-memory audit port.
 >
-> **Not implemented / still blocked:** no Home Assistant client or credentials
-> ([U10](../../docs/architecture/unresolved-decisions.md#u10)), no OpenFGA
-> deployment or bounded offline authorization
+> **Not implemented / still blocked:** no live Home Assistant integration or
+> credentials ([U10](../../docs/architecture/unresolved-decisions.md#u10) — an
+> isolated offline read-only client exists under `src/home-assistant/` for
+> issue #29 and is not wired into default bootstrap), no OpenFGA deployment or
+> bounded offline authorization
 > ([U1](../../docs/architecture/unresolved-decisions.md#u1),
 > [U8](../../docs/architecture/unresolved-decisions.md#u8),
 > [U9](../../docs/architecture/unresolved-decisions.md#u9)), no L6 identity
@@ -20,8 +22,8 @@ Household control plane.
 > ([U2](../../docs/architecture/unresolved-decisions.md#u2),
 > [U3](../../docs/architecture/unresolved-decisions.md#u3)), no persistence
 > schema or repository
-> ([U11](../../docs/architecture/unresolved-decisions.md#u11)), no household
-> domain contract slice (issue #28), and no deployment assets.
+> ([U11](../../docs/architecture/unresolved-decisions.md#u11)), and no
+> deployment assets.
 
 ## What belongs here
 
@@ -41,7 +43,8 @@ Household control plane.
 | Logging | `src/logging/` | Structured JSON Winston logger via `@secure-home/logging` with `AsyncLocalStorage` request context and key redaction |
 | Health & Readiness | `src/health/` | `GET /health` (liveness) and `GET /ready` (readiness, returns `503` while `starting`/`draining`/`stopped`) |
 | Identity Boundary | `src/identity/` | Fail-closed placeholder (`UnconfiguredIdentityBoundary`); never trusts network position or unverified edge headers |
-| Household State | `src/household-state/` | Honest `unavailable` placeholder (`UnconfiguredHouseholdStateBoundary`); no Home Assistant client or persistence |
+| Household State | `src/household-state/` | Honest `unavailable` placeholder (`UnconfiguredHouseholdStateBoundary`); no live Home Assistant wiring or persistence |
+| Home Assistant Read-Only Client (Offline) | `src/home-assistant/` | Strictly isolated offline read-only WebSocket client, opaque `HomeAssistantCredentialBox`, non-admin registry reads (`list_for_display`), and canonical `GarageDoorStateOutcome` normalizer (issue #29); not wired into default bootstrap until U10 / issue #15 |
 | Authorization Port | `src/authorization/` | Separate module; PDP request excludes payloads/commands; `FailClosedAuthorizationPort` denies and audits every denial |
 | Audit Port | `src/audit/` | Separate contract from logging; `InMemoryAuditPort` explicitly marked `ephemeral_bootstrap_memory` until U11 |
 | Household Topology | `src/topology/` | Strict Zod canonical topology schema, mandatory sensitivity floors, zero-fuzzy deterministic resolver, and offline substrate registry drift detection (issue #30) |
@@ -73,11 +76,36 @@ See [`src/topology/README.md`](src/topology/README.md) for API usage and
 [`openspec/changes/household-topology/`](../../openspec/changes/household-topology/proposal.md)
 for the governing specification and assurance plan.
 
+### Offline Read-Only Home Assistant Module (`src/home-assistant/`)
+
+Issue #29 adds an isolated, offline-verified read-only Home Assistant
+WebSocket client inside [`src/home-assistant/`](src/home-assistant/README.md):
+
+- **Strict read-only protocol allowlist:** permits only `auth`, `ping`,
+  `get_states`, `subscribe_events` (`event_type: "state_changed"` only),
+  `config/entity_registry/list_for_display` (non-admin-safe),
+  `config/device_registry/list`, and `config/area_registry/list`. Zero
+  actuation, service-call, event-firing, or raw command-sending APIs exist.
+- **Opaque credential custody:** requires `HomeAssistantCredentialBox` or
+  `HomeAssistantTokenProvider` (never raw strings or URL query tokens) and
+  redacts credentials across logs, errors, serialization, and health snapshots.
+- **Canonical state normalization:** normalizes Home Assistant garage-door
+  observations into validated `@secure-home/contracts` `GarageDoorStateOutcome`
+  values with orthogonal `fresh`/`stale` freshness and explicit `unknown`,
+  `unavailable`, `stopped_or_partial`, and `ambiguous` handling.
+- **U10 gate preserved:** reads no environment variables, opens zero sockets on
+  default control-plane startup, and keeps `UnconfiguredHouseholdStateBoundary`
+  active until [U10](../../docs/architecture/unresolved-decisions.md#u10) and
+  live integration (issue #15) are resolved.
+
 ## What does not belong here
 
-- **Home Assistant clients or credentials.** Only the action-mediation module,
-  and only once [U10](../../docs/architecture/unresolved-decisions.md#u10) is
-  decided.
+- **Live Home Assistant connections, credentials, or actuation clients.** Only
+  the governed action-mediation module once
+  [U10](../../docs/architecture/unresolved-decisions.md#u10) is decided. The
+  isolated `src/home-assistant/` module added for issue #29 is strictly offline
+  and read-only, reads no environment variables, and is not wired into default
+  bootstrap.
 - **Persistence.** No toolkit is selected
   ([U11](../../docs/architecture/unresolved-decisions.md#u11)) — no schema, no
   migration, no repository.

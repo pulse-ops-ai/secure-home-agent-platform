@@ -17,9 +17,10 @@ describe('inertness (C-EX-004)', () => {
     // `packages/api-contracts` admitted under Issue #28 / household-domain-contracts),
     // the runner consumers `packages/runner-core` (L3/#52) and
     // `services/runner-control` (L4/#27), and `services/control-plane` admitted
-    // under Issue #30 (household topology consuming canonical household resource
-    // and sensitivity contracts). Any OTHER importer (including `apps/web`)
-    // still fails.
+    // under Issue #29 (offline read-only Home Assistant state normalization into
+    // canonical household contracts) and Issue #30 (household topology consuming
+    // canonical household resource and sensitivity contracts). Any OTHER importer
+    // (including `apps/web`) still fails.
     const layer = new Set([
       'packages/contracts',
       'packages/events',
