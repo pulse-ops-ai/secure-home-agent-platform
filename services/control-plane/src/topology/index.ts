@@ -37,6 +37,7 @@ export {
   createTopologyIndex,
   findEntityBySubstrateId,
   HouseholdTopologyResolver,
+  PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
   resolutionFailureToProblemDetails,
   resolveTopologyReference,
   type HouseholdTopologyIndex,

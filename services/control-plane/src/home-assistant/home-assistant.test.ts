@@ -21,11 +21,16 @@ import { HA_READONLY_ADAPTER_DEPENDENCY, type HaConnectionState } from './normal
 import {
   assertReadOnlyOutboundFrame,
   assertReadOnlyOutboundMessage,
+  HaProtocolParseError,
+  parseHaInboundFrame,
   READ_ONLY_HA_COMMAND_TYPES,
   ReadOnlyProtocolViolationError,
   type HaEntityState,
   type ReadOnlyHaCommandType,
 } from './protocol.js'
+import { HA_READONLY_REGISTRY_SOURCE, toSubstrateRegistrySnapshot } from './registry-bridge.js'
+import { detectTopologyDrift } from '../topology/drift.js'
+import { SINGLE_GARAGE_HOUSEHOLD_TOPOLOGY } from '../topology/fixtures.js'
 
 function buildSyntheticSentinel(suffix = '9f8e7d6c'): string {
   return ['synthetic', 'ha', 'bearer', 'sentinel', suffix].join('-')
@@ -1855,5 +1860,788 @@ describe('monotonic state ordering, deletion tombstones, refresh races, reconnec
       expect(refreshedRecovery.freshness.status).toBe('fresh')
       expect(refreshedRecovery.freshness.observed_at).toBe('2026-08-06T12:00:24.000Z')
     }
+  })
+})
+
+describe('state-integrity hardening regressions and topology drift bridge', () => {
+  it('rejects mismatched new_state.entity_id and old_state.entity_id in state_changed events during initial sync and live streaming', async () => {
+    // 1. Protocol parser rejects mismatched new_state.entity_id and old_state.entity_id directly.
+    expect(() =>
+      parseHaInboundFrame(
+        JSON.stringify({
+          id: 1,
+          type: 'event',
+          event: {
+            event_type: 'state_changed',
+            time_fired: '2026-12-28T12:00:05.000+00:00',
+            data: {
+              entity_id: 'cover.left_garage',
+              old_state: makeHaState('cover.left_garage', 'open', '2026-12-28T12:00:00.000+00:00'),
+              new_state: makeHaState(
+                'cover.right_garage',
+                'closed',
+                '2026-12-28T12:00:05.000+00:00',
+              ),
+            },
+          },
+        }),
+      ),
+    ).toThrow(HaProtocolParseError)
+
+    expect(() =>
+      parseHaInboundFrame(
+        JSON.stringify({
+          id: 1,
+          type: 'event',
+          event: {
+            event_type: 'state_changed',
+            time_fired: '2026-12-28T12:00:05.000+00:00',
+            data: {
+              entity_id: 'cover.left_garage',
+              old_state: makeHaState('cover.right_garage', 'open', '2026-12-28T12:00:00.000+00:00'),
+              new_state: makeHaState(
+                'cover.left_garage',
+                'closed',
+                '2026-12-28T12:00:05.000+00:00',
+              ),
+            },
+          },
+        }),
+      ),
+    ).toThrow(HaProtocolParseError)
+
+    // 2. Fake WebSocket end-to-end: inject mismatched events BOTH during initial sync buffering AND live.
+    const sentinel = buildSyntheticSentinel('entity-id-mismatch')
+    const nowMs = Date.parse('2026-12-28T12:00:20.000Z')
+    const getStatesGate = createReleaseGate()
+    let activeSubId: number | undefined
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [
+        makeHaState('cover.left_garage', 'open', '2026-12-28T12:00:00.000+00:00', {
+          device_class: 'garage',
+        }),
+        makeHaState('cover.right_garage', 'open', '2026-12-28T12:00:00.000+00:00', {
+          device_class: 'garage',
+        }),
+      ],
+      onGetStates: ({ subscriptionId, reply }) => {
+        activeSubId = subscriptionId
+        getStatesGate.set(reply)
+      },
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+      now: () => new Date(nowMs),
+    })
+    activeClients.push(client)
+
+    const notifications: HaStateChangeNotification[] = []
+    client.onStateChanged((ev) => {
+      notifications.push(ev)
+    })
+
+    const connectP = client.connect()
+    await getStatesGate.waitUntilReady()
+    expect(activeSubId).toBeDefined()
+
+    // Inject mismatched new_state and old_state during initial sync buffering.
+    server.sendRawFrameToAll({
+      id: activeSubId,
+      type: 'event',
+      event: {
+        event_type: 'state_changed',
+        time_fired: '2026-12-28T12:00:05.000+00:00',
+        data: {
+          entity_id: 'cover.left_garage',
+          new_state: makeHaState('cover.right_garage', 'closed', '2026-12-28T12:00:05.000+00:00'),
+        },
+      },
+    })
+    server.sendRawFrameToAll({
+      id: activeSubId,
+      type: 'event',
+      event: {
+        event_type: 'state_changed',
+        time_fired: '2026-12-28T12:00:06.000+00:00',
+        data: {
+          entity_id: 'cover.left_garage',
+          old_state: makeHaState('cover.right_garage', 'open', '2026-12-28T12:00:00.000+00:00'),
+          new_state: makeHaState('cover.left_garage', 'closed', '2026-12-28T12:00:06.000+00:00'),
+        },
+      },
+    })
+    await new Promise<void>((resolve) => setTimeout(resolve, 25))
+    getStatesGate.release()
+    await connectP
+
+    expect(client.getCachedState('cover.left_garage')?.state.state).toBe('open')
+    expect(client.getCachedState('cover.right_garage')?.state.state).toBe('open')
+    expect(notifications).toHaveLength(0)
+
+    // Inject mismatched new_state, mismatched old_state, and mismatched deletion live after sync.
+    server.sendRawFrameToAll({
+      id: activeSubId,
+      type: 'event',
+      event: {
+        event_type: 'state_changed',
+        time_fired: '2026-12-28T12:00:10.000+00:00',
+        data: {
+          entity_id: 'cover.left_garage',
+          new_state: makeHaState('cover.right_garage', 'closed', '2026-12-28T12:00:10.000+00:00'),
+        },
+      },
+    })
+    server.sendRawFrameToAll({
+      id: activeSubId,
+      type: 'event',
+      event: {
+        event_type: 'state_changed',
+        time_fired: '2026-12-28T12:00:11.000+00:00',
+        data: {
+          entity_id: 'cover.left_garage',
+          old_state: makeHaState('cover.right_garage', 'open', '2026-12-28T12:00:00.000+00:00'),
+          new_state: makeHaState('cover.left_garage', 'closed', '2026-12-28T12:00:11.000+00:00'),
+        },
+      },
+    })
+    server.sendRawFrameToAll({
+      id: activeSubId,
+      type: 'event',
+      event: {
+        event_type: 'state_changed',
+        time_fired: '2026-12-28T12:00:12.000+00:00',
+        data: {
+          entity_id: 'cover.left_garage',
+          old_state: makeHaState('cover.right_garage', 'open', '2026-12-28T12:00:00.000+00:00'),
+          new_state: null,
+        },
+      },
+    })
+    await client.ping()
+
+    expect(client.getCachedState('cover.left_garage')?.state.state).toBe('open')
+    expect(client.getCachedState('cover.right_garage')?.state.state).toBe('open')
+    expect(notifications).toHaveLength(0)
+
+    const leftOutcome = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.left_garage')
+    expect(leftOutcome.outcome).toBe('known')
+    if (leftOutcome.outcome === 'known') {
+      expect(leftOutcome.value.position).toBe('open')
+    }
+  })
+
+  it('never promotes a future-dated reading to known/fresh when the local clock catches up until valid new evidence arrives', async () => {
+    const sentinel = buildSyntheticSentinel('future-clock-catchup')
+    let nowMs = Date.parse('2026-12-28T12:00:00.000Z')
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [
+        makeHaState('cover.garage_main', 'open', '2026-12-28T11:59:55.000+00:00', {
+          device_class: 'garage',
+        }),
+      ],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+        maxAgeSeconds: 60,
+        maxFutureSkewSeconds: 5,
+      },
+      now: () => new Date(nowMs),
+    })
+    activeClients.push(client)
+
+    await client.connect()
+
+    // Receive future-dated 'closed' reading at T0 + 10m while local clock is T0.
+    const futurePromise = waitForStateEvent(
+      client,
+      (ev) =>
+        ev.entityId === 'cover.garage_main' &&
+        ev.current?.observedAt === '2026-12-28T12:10:00.000Z',
+    )
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'closed', '2026-12-28T12:10:00.000+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-12-28T12:10:00.000+00:00',
+    )
+    await futurePromise
+
+    expect(client.getCachedState('cover.garage_main')?.untrustedFutureSkewAtReceipt).toBe(true)
+    const atReceipt = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(atReceipt.outcome).toBe('unknown')
+    if (atReceipt.outcome === 'unknown') {
+      expect(atReceipt.reason_code).toBe('sensor_indeterminate')
+    }
+
+    // Advance injectable local clock to T0 + 10m + 5s (caught up past observedAt).
+    nowMs = Date.parse('2026-12-28T12:10:05.000Z')
+    const afterCatchup = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(afterCatchup.outcome).toBe('unknown')
+    if (afterCatchup.outcome === 'unknown') {
+      expect(afterCatchup.reason_code).toBe('sensor_indeterminate')
+    }
+
+    // Re-fetching the exact same bogus reading via refreshStates() must NOT clear untrusted status.
+    await client.refreshStates()
+    expect(client.getCachedState('cover.garage_main')?.untrustedFutureSkewAtReceipt).toBe(true)
+    const afterIdenticalRefresh = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(afterIdenticalRefresh.outcome).toBe('unknown')
+    if (afterIdenticalRefresh.outcome === 'unknown') {
+      expect(afterIdenticalRefresh.reason_code).toBe('sensor_indeterminate')
+    }
+
+    // Push a genuinely valid new reading at T0 + 10m + 10s -> cleanly recovers to known/fresh!
+    nowMs = Date.parse('2026-12-28T12:10:10.000Z')
+    const validPromise = waitForStateEvent(
+      client,
+      (ev) =>
+        ev.entityId === 'cover.garage_main' &&
+        ev.current?.observedAt === '2026-12-28T12:10:10.000Z',
+    )
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'closed', '2026-12-28T12:10:10.000+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-12-28T12:10:10.000+00:00',
+    )
+    await validPromise
+
+    expect(client.getCachedState('cover.garage_main')?.untrustedFutureSkewAtReceipt).toBe(false)
+    const recovered = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(recovered.outcome).toBe('known')
+    if (recovered.outcome === 'known') {
+      expect(recovered.value.position).toBe('closed')
+      expect(recovered.freshness.status).toBe('fresh')
+      expect(recovered.freshness.observed_at).toBe('2026-12-28T12:10:10.000Z')
+    }
+  })
+
+  it('prevents delayed pre-snapshot events from resurrecting an entity omitted by refreshStates() while allowing newer recreations', async () => {
+    const sentinel = buildSyntheticSentinel('snapshot-omission-watermark')
+    let nowMs = Date.parse('2026-12-28T12:00:05.000Z')
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [
+        makeHaState('cover.main_garage_door', 'open', '2026-12-28T12:00:00.000+00:00', {
+          device_class: 'garage',
+        }),
+      ],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+        maxAgeSeconds: 60,
+      },
+      now: () => new Date(nowMs),
+    })
+    activeClients.push(client)
+
+    await client.connect()
+    expect(client.getCachedState('cover.main_garage_door')?.state.state).toBe('open')
+
+    // At T2 = 12:00:20, refreshStates() returns a snapshot omitting cover.main_garage_door.
+    nowMs = Date.parse('2026-12-28T12:00:20.000Z')
+    server.setStates([])
+    await client.refreshStates()
+    expect(client.getCachedState('cover.main_garage_door')).toBeUndefined()
+
+    const notifications: HaStateChangeNotification[] = []
+    client.onStateChanged((ev) => {
+      notifications.push(ev)
+    })
+
+    // Inject delayed pre-snapshot event (observedAt = T1 + 2s = 12:00:02 < T2) claiming 'closed'.
+    nowMs = Date.parse('2026-12-28T12:00:21.000Z')
+    server.pushStateChange(
+      'cover.main_garage_door',
+      makeHaState('cover.main_garage_door', 'closed', '2026-12-28T12:00:02.000+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-12-28T12:00:02.000+00:00',
+    )
+    // Also test a delayed pre-snapshot observation delivered with a post-snapshot time_fired.
+    server.pushStateChange(
+      'cover.main_garage_door',
+      makeHaState('cover.main_garage_door', 'closed', '2026-12-28T12:00:19.999999+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-12-28T12:00:21.000+00:00',
+    )
+    await client.ping()
+
+    expect(client.getCachedState('cover.main_garage_door')).toBeUndefined()
+    expect(notifications).toHaveLength(0)
+
+    const absentOutcome = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.main_garage_door')
+    expect(absentOutcome.outcome).toBe('unknown')
+    if (absentOutcome.outcome === 'unknown') {
+      expect(absentOutcome.reason_code).toBe('never_observed')
+    }
+
+    // Genuinely newer post-snapshot recreation (observedAt = T2 + 5s = 12:00:25) is accepted cleanly.
+    nowMs = Date.parse('2026-12-28T12:00:26.000Z')
+    const recreatePromise = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.main_garage_door' && ev.current?.state.state === 'open',
+    )
+    server.pushStateChange(
+      'cover.main_garage_door',
+      makeHaState('cover.main_garage_door', 'open', '2026-12-28T12:00:25.000+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-12-28T12:00:25.000+00:00',
+    )
+    await recreatePromise
+
+    const recreated = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.main_garage_door')
+    expect(recreated.outcome).toBe('known')
+    if (recreated.outcome === 'known') {
+      expect(recreated.value.position).toBe('open')
+      expect(recreated.freshness.status).toBe('fresh')
+    }
+  })
+
+  it('orders same-millisecond microsecond timestamps accurately and fails closed on conflicting exact microsecond ties', async () => {
+    const sentinel = buildSyntheticSentinel('microsecond-ordering')
+    const nowMs = Date.parse('2026-12-28T12:00:05.000Z')
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [
+        makeHaState('cover.garage_order_1', 'closed', '2026-12-28T11:59:59.000000+00:00', {
+          device_class: 'garage',
+        }),
+        makeHaState('cover.garage_order_2', 'closed', '2026-12-28T12:00:00.123456+00:00', {
+          device_class: 'garage',
+        }),
+        makeHaState('cover.garage_tie', 'open', '2026-12-28T11:59:59.000000+00:00', {
+          device_class: 'garage',
+        }),
+      ],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+        maxAgeSeconds: 60,
+      },
+      now: () => new Date(nowMs),
+    })
+    activeClients.push(client)
+
+    await client.connect()
+
+    // 1. Send 'open' at .123789, then older 'closed' at .123456 (same millisecond .123) -> 'open' preserved!
+    const newerOpenP = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_order_1' && ev.current?.state.state === 'open',
+    )
+    server.pushStateChange(
+      'cover.garage_order_1',
+      makeHaState('cover.garage_order_1', 'open', '2026-12-28T12:00:00.123789+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-12-28T12:00:00.123789+00:00',
+    )
+    await newerOpenP
+
+    server.pushStateChange(
+      'cover.garage_order_1',
+      makeHaState('cover.garage_order_1', 'closed', '2026-12-28T12:00:00.123456+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-12-28T12:00:00.123456+00:00',
+    )
+    await client.ping()
+
+    expect(client.getCachedState('cover.garage_order_1')?.state.state).toBe('open')
+    expect(client.getCachedState('cover.garage_order_1')?.observedAt).toBe(
+      '2026-12-28T12:00:00.123789Z',
+    )
+    const order1Outcome = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_order_1')
+    expect(order1Outcome.outcome).toBe('known')
+    if (order1Outcome.outcome === 'known') {
+      expect(order1Outcome.value.position).toBe('open')
+      expect(order1Outcome.freshness.status).toBe('fresh')
+    }
+
+    // 2. Starting from 'closed' at .123456, newer 'open' at .123789 cleanly replaces 'closed'.
+    const order2OpenP = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_order_2' && ev.current?.state.state === 'open',
+    )
+    server.pushStateChange(
+      'cover.garage_order_2',
+      makeHaState('cover.garage_order_2', 'open', '2026-12-28T12:00:00.123789+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-12-28T12:00:00.123789+00:00',
+    )
+    await order2OpenP
+    expect(client.getCachedState('cover.garage_order_2')?.state.state).toBe('open')
+
+    // 3. Two conflicting states ('open' and 'closed') at exact same microsecond (.123456)
+    //    with identical last_updated and time_fired -> MUST fail closed (never claim fresh closed/open).
+    const firstTieP = waitForStateEvent(
+      client,
+      (ev) =>
+        ev.entityId === 'cover.garage_tie' &&
+        ev.current?.observedAt === '2026-12-28T12:00:00.123456Z',
+    )
+    server.pushStateChange(
+      'cover.garage_tie',
+      makeHaState('cover.garage_tie', 'open', '2026-12-28T12:00:00.123456+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-12-28T12:00:00.123456+00:00',
+    )
+    await firstTieP
+
+    const secondTieP = waitForStateEvent(
+      client,
+      (ev) =>
+        ev.entityId === 'cover.garage_tie' && ev.current?.conflictingTieAtSameInstant === true,
+    )
+    server.pushStateChange(
+      'cover.garage_tie',
+      makeHaState('cover.garage_tie', 'closed', '2026-12-28T12:00:00.123456+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-12-28T12:00:00.123456+00:00',
+    )
+    await secondTieP
+
+    const tieOutcome = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_tie')
+    expect(tieOutcome.outcome).toBe('ambiguous')
+    if (tieOutcome.outcome === 'ambiguous') {
+      expect(tieOutcome.reason_code).toBe('conflicting_sources')
+      expect(tieOutcome.candidate_states).toEqual(['open', 'closed'])
+    }
+
+    // Strictly newer observation (+1 microsecond -> .123457) cleanly clears the conflict.
+    const resolveTieP = waitForStateEvent(
+      client,
+      (ev) =>
+        ev.entityId === 'cover.garage_tie' &&
+        ev.current?.observedAt === '2026-12-28T12:00:00.123457Z',
+    )
+    server.pushStateChange(
+      'cover.garage_tie',
+      makeHaState('cover.garage_tie', 'closed', '2026-12-28T12:00:00.123457+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-12-28T12:00:00.123457+00:00',
+    )
+    await resolveTieP
+
+    const resolvedOutcome = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_tie')
+    expect(resolvedOutcome.outcome).toBe('known')
+    if (resolvedOutcome.outcome === 'known') {
+      expect(resolvedOutcome.value.position).toBe('closed')
+      expect(resolvedOutcome.freshness.status).toBe('fresh')
+    }
+
+    // 4. Verify conflicting exact microsecond ties arriving during initial sync buffering also fail closed.
+    const syncTieGate = createReleaseGate()
+    const syncTieServer = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [
+        makeHaState('cover.garage_sync_tie', 'open', '2026-12-28T11:59:59.000000+00:00', {
+          device_class: 'garage',
+        }),
+      ],
+      onGetStates: ({ reply }) => {
+        syncTieGate.set(reply)
+      },
+    })
+    activeServers.push(syncTieServer)
+    const syncTieUrl = (await syncTieServer.start()).url
+
+    const syncTieClient = new ReadOnlyHomeAssistantClient({
+      config: {
+        url: syncTieUrl,
+        credential: new HomeAssistantCredentialBox(sentinel),
+        maxAgeSeconds: 60,
+      },
+      now: () => new Date(nowMs),
+    })
+    activeClients.push(syncTieClient)
+
+    const syncTieConnect = syncTieClient.connect()
+    await syncTieGate.waitUntilReady()
+
+    syncTieServer.pushStateChange(
+      'cover.garage_sync_tie',
+      makeHaState('cover.garage_sync_tie', 'open', '2026-12-28T12:00:01.250500+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-12-28T12:00:01.250500+00:00',
+    )
+    syncTieServer.pushStateChange(
+      'cover.garage_sync_tie',
+      makeHaState('cover.garage_sync_tie', 'closed', '2026-12-28T12:00:01.250500+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-12-28T12:00:01.250500+00:00',
+    )
+    syncTieServer.setStates([
+      makeHaState('cover.garage_sync_tie', 'open', '2026-12-28T11:59:59.000000+00:00', {
+        device_class: 'garage',
+      }),
+    ])
+    await new Promise<void>((resolve) => setTimeout(resolve, 25))
+    syncTieGate.release()
+    await syncTieConnect
+
+    const syncTieOutcome = syncTieClient.readGarageDoorState(
+      GARAGE_RESOURCE,
+      'cover.garage_sync_tie',
+    )
+    expect(syncTieOutcome.outcome).toBe('ambiguous')
+    if (syncTieOutcome.outcome === 'ambiguous') {
+      expect(syncTieOutcome.reason_code).toBe('conflicting_sources')
+      expect(syncTieOutcome.candidate_states).toEqual(['open', 'closed'])
+    }
+  })
+
+  it('bridges client.getRegistries() via toSubstrateRegistrySnapshot() directly into detectTopologyDrift() for clean and drifted registries', async () => {
+    const sentinel = buildSyntheticSentinel('registry-drift-bridge')
+    const nowDate = new Date('2026-12-28T12:30:00.000Z')
+
+    // 1. Clean in-sync Home Assistant registry matching SINGLE_GARAGE_HOUSEHOLD_TOPOLOGY.
+    const cleanServer = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      areaRegistry: [
+        { area_id: 'ha_area_garage', name: 'Garage' },
+        { area_id: 'ha_area_entryway', name: 'Entryway' },
+        { area_id: 'ha_area_exterior_front', name: 'Front Exterior' },
+        { area_id: 'ha_area_living_room', name: 'Living Room' },
+      ],
+      deviceRegistry: [
+        { id: 'ha_dev_garage_main', name: 'Garage Opener', area_id: 'ha_area_garage' },
+        {
+          id: 'ha_dev_front_lock',
+          name: 'Default Lock Name',
+          name_by_user: 'Front Door Deadbolt',
+          area_id: 'ha_area_entryway',
+        },
+        { id: 'ha_dev_alarm_panel', name: 'Alarm Panel', area_id: 'ha_area_entryway' },
+        { id: 'ha_dev_driveway_cam', name: 'Driveway Camera', area_id: 'ha_area_exterior_front' },
+        { id: 'ha_dev_presence_one', name: 'Resident Tracker', area_id: 'ha_area_entryway' },
+        { id: 'ha_dev_access_history', name: 'Access Logger', area_id: 'ha_area_entryway' },
+        { id: 'ha_dev_living_lamp', name: 'Living Room Lamp', area_id: 'ha_area_living_room' },
+      ],
+      entityRegistry: {
+        entity_categories: { '0': 'config', '1': 'diagnostic' },
+        entities: [
+          {
+            ei: 'cover.main_garage_door',
+            di: 'ha_dev_garage_main',
+            ai: 'ha_area_garage',
+            en: 'Main Garage Door',
+          },
+          {
+            ei: 'binary_sensor.main_garage_door_contact',
+            di: 'ha_dev_garage_main',
+            en: 'Garage Contact',
+          },
+          { ei: 'lock.front_door', di: 'ha_dev_front_lock', ai: 'ha_area_entryway' },
+          {
+            ei: 'alarm_control_panel.home_security',
+            di: 'ha_dev_alarm_panel',
+            ai: 'ha_area_entryway',
+          },
+          {
+            ei: 'camera.driveway_front',
+            di: 'ha_dev_driveway_cam',
+            ai: 'ha_area_exterior_front',
+          },
+          { ei: 'person.resident_one', di: 'ha_dev_presence_one', ai: 'ha_area_entryway' },
+          {
+            ei: 'sensor.front_door_access_log',
+            di: 'ha_dev_access_history',
+            ai: 'ha_area_entryway',
+          },
+          {
+            ei: 'light.living_room_lamp',
+            di: 'ha_dev_living_lamp',
+            ai: 'ha_area_living_room',
+          },
+        ],
+      },
+    })
+    activeServers.push(cleanServer)
+    const cleanUrl = (await cleanServer.start()).url
+
+    const cleanClient = new ReadOnlyHomeAssistantClient({
+      config: {
+        url: cleanUrl,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+      now: () => nowDate,
+    })
+    activeClients.push(cleanClient)
+
+    await cleanClient.connect()
+    const cleanHaSnapshot = await cleanClient.getRegistries()
+    const cleanSubstrateSnapshot = toSubstrateRegistrySnapshot(cleanHaSnapshot)
+
+    expect(cleanSubstrateSnapshot.source).toBe(HA_READONLY_REGISTRY_SOURCE)
+    expect(cleanSubstrateSnapshot.captured_at).toBe('2026-12-28T12:30:00.000Z')
+    expect(
+      cleanSubstrateSnapshot.devices.find((d) => d.device_id === 'ha_dev_front_lock')?.name,
+    ).toBe('Front Door Deadbolt')
+
+    const cleanReport = detectTopologyDrift(
+      SINGLE_GARAGE_HOUSEHOLD_TOPOLOGY,
+      cleanSubstrateSnapshot,
+    )
+    expect(cleanReport.hasDrift).toBe(false)
+    expect(cleanReport.hasBreakingDrift).toBe(false)
+    expect(cleanReport.findings).toEqual([])
+
+    // 2. Drifted Home Assistant registry exercising missing entity, moved area,
+    //    hidden entity, disabled device, and unmapped sensitive camera.
+    const driftedServer = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      areaRegistry: [
+        { area_id: 'ha_area_garage', name: 'Garage' },
+        { area_id: 'ha_area_entryway', name: 'Entryway' },
+        { area_id: 'ha_area_exterior_front', name: 'Front Exterior' },
+        { area_id: 'ha_area_living_room', name: 'Living Room' },
+      ],
+      deviceRegistry: [
+        { id: 'ha_dev_garage_main', name: 'Garage Opener', area_id: 'ha_area_garage' },
+        {
+          id: 'ha_dev_front_lock',
+          name: 'Front Lock',
+          area_id: 'ha_area_entryway',
+          disabled_by: 'user',
+        },
+        { id: 'ha_dev_alarm_panel', name: 'Alarm Panel', area_id: 'ha_area_entryway' },
+        { id: 'ha_dev_driveway_cam', name: 'Driveway Camera', area_id: 'ha_area_exterior_front' },
+        { id: 'ha_dev_presence_one', name: 'Resident Tracker', area_id: 'ha_area_entryway' },
+        { id: 'ha_dev_access_history', name: 'Access Logger', area_id: 'ha_area_entryway' },
+        // Moved device area: living_room -> entryway
+        { id: 'ha_dev_living_lamp', name: 'Living Room Lamp', area_id: 'ha_area_entryway' },
+      ],
+      entityRegistry: {
+        entity_categories: { '0': 'config', '1': 'diagnostic' },
+        entities: [
+          // cover.main_garage_door omitted (missing or disabled in list_for_display) -> missing_entity
+          {
+            ei: 'binary_sensor.main_garage_door_contact',
+            di: 'ha_dev_garage_main',
+            ai: 'ha_area_garage',
+            hb: true, // hidden entity -> disabled_or_hidden_entity
+          },
+          { ei: 'lock.front_door', di: 'ha_dev_front_lock', ai: 'ha_area_entryway' },
+          {
+            ei: 'alarm_control_panel.home_security',
+            di: 'ha_dev_alarm_panel',
+            ai: 'ha_area_entryway',
+          },
+          {
+            ei: 'camera.driveway_front',
+            di: 'ha_dev_driveway_cam',
+            ai: 'ha_area_exterior_front',
+          },
+          // Moved entity area: entryway -> living_room
+          { ei: 'person.resident_one', di: 'ha_dev_presence_one', ai: 'ha_area_living_room' },
+          {
+            ei: 'sensor.front_door_access_log',
+            di: 'ha_dev_access_history',
+            ai: 'ha_area_entryway',
+          },
+          {
+            ei: 'light.living_room_lamp',
+            di: 'ha_dev_living_lamp',
+            ai: 'ha_area_living_room',
+          },
+          // Newly discovered unmapped sensitive camera
+          { ei: 'camera.backyard_patio', ai: 'ha_area_exterior_front', en: 'Backyard Patio Cam' },
+        ],
+      },
+    })
+    activeServers.push(driftedServer)
+    const driftedUrl = (await driftedServer.start()).url
+
+    const driftedClient = new ReadOnlyHomeAssistantClient({
+      config: {
+        url: driftedUrl,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+      now: () => nowDate,
+    })
+    activeClients.push(driftedClient)
+
+    await driftedClient.connect()
+    const driftedHaSnapshot = await driftedClient.getRegistries()
+    const driftedSubstrateSnapshot = toSubstrateRegistrySnapshot(driftedHaSnapshot)
+    const driftedReport = detectTopologyDrift(
+      SINGLE_GARAGE_HOUSEHOLD_TOPOLOGY,
+      driftedSubstrateSnapshot,
+    )
+
+    expect(driftedReport.hasDrift).toBe(true)
+    expect(driftedReport.hasBreakingDrift).toBe(true)
+    expect(driftedReport.summary.by_kind.missing_entity).toBe(1)
+    expect(driftedReport.summary.by_kind.disabled_or_hidden_entity).toBe(2)
+    expect(driftedReport.summary.by_kind.entity_area_changed).toBe(1)
+    expect(driftedReport.summary.by_kind.device_area_changed).toBe(1)
+    expect(driftedReport.summary.by_kind.unmapped_sensitive_entity).toBe(1)
+
+    expect(
+      driftedReport.findings.some(
+        (f) => f.kind === 'missing_entity' && f.substrate_id === 'cover.main_garage_door',
+      ),
+    ).toBe(true)
+    expect(
+      driftedReport.findings.some(
+        (f) =>
+          f.kind === 'disabled_or_hidden_entity' &&
+          f.substrate_id === 'lock.front_door' &&
+          f.breaking &&
+          (f.observed ?? '').includes('device_disabled_by="user"'),
+      ),
+    ).toBe(true)
+    expect(
+      driftedReport.findings.some(
+        (f) =>
+          f.kind === 'disabled_or_hidden_entity' &&
+          f.substrate_id === 'binary_sensor.main_garage_door_contact' &&
+          (f.observed ?? '').includes('hidden_by="user"'),
+      ),
+    ).toBe(true)
+    expect(
+      driftedReport.findings.some(
+        (f) => f.kind === 'unmapped_sensitive_entity' && f.substrate_id === 'camera.backyard_patio',
+      ),
+    ).toBe(true)
   })
 })

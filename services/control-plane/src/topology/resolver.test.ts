@@ -6,6 +6,7 @@ import {
   createTopologyIndex,
   findEntityBySubstrateId,
   HouseholdTopologyResolver,
+  PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
   resolutionFailureToProblemDetails,
   resolveTopologyReference,
 } from './resolver.js'
@@ -490,6 +491,36 @@ describe('deterministic household topology resolver (issue #30)', () => {
         ],
       })
 
+      // Unqualified lookup on multi-capability garage opener MUST default to device.capability_class
+      // (capability:garage_door), NOT the lower-priority lighting entity!
+      const unqualifiedByAlias = resolveTopologyReference(topology, 'combo opener')
+      expect(unqualifiedByAlias.outcome).toBe('resolved')
+      if (unqualifiedByAlias.outcome === 'resolved') {
+        expect(unqualifiedByAlias.entity.id).toBe('entity:combo-cover')
+        expect(unqualifiedByAlias.entity.capability_class).toBe('capability:garage_door')
+        expect(unqualifiedByAlias.substrate_entity_id).toBe('cover.combo_opener_door')
+        expect(unqualifiedByAlias.resource.capability_class).toBe('capability:garage_door')
+      }
+
+      const unqualifiedByCanonical = resolveTopologyReference(topology, 'door:combo-unpinned')
+      expect(unqualifiedByCanonical.outcome).toBe('resolved')
+      if (unqualifiedByCanonical.outcome === 'resolved') {
+        expect(unqualifiedByCanonical.entity.id).toBe('entity:combo-cover')
+        expect(unqualifiedByCanonical.substrate_entity_id).toBe('cover.combo_opener_door')
+      }
+
+      // Explicit capabilityClass: 'capability:lighting' still selects the opener light cleanly.
+      const explicitLightByAlias = resolveTopologyReference(topology, {
+        reference: 'combo opener',
+        capabilityClass: 'capability:lighting',
+      })
+      expect(explicitLightByAlias.outcome).toBe('resolved')
+      if (explicitLightByAlias.outcome === 'resolved') {
+        expect(explicitLightByAlias.entity.id).toBe('entity:combo-light')
+        expect(explicitLightByAlias.substrate_entity_id).toBe('light.combo_opener_bulb')
+        expect(explicitLightByAlias.resource.capability_class).toBe('capability:lighting')
+      }
+
       // Even though entity:combo-light has lower priority (0 < 5), capability:garage_door MUST select entity:combo-cover
       const byCanonicalDoor = resolveTopologyReference(topology, {
         reference: 'door:combo-unpinned',
@@ -500,6 +531,48 @@ describe('deterministic household topology resolver (issue #30)', () => {
         expect(byCanonicalDoor.entity.id).toBe('entity:combo-cover')
         expect(byCanonicalDoor.entity.capability_class).toBe('capability:garage_door')
         expect(byCanonicalDoor.resource.capability_class).toBe('capability:garage_door')
+      }
+
+      // Defense-in-depth on unvalidated topology: never silently select a lighting entity when
+      // a capability:garage_door device has zero matching capability:garage_door entities.
+      const unvalidatedMismatchedDevice: HouseholdTopology = {
+        schema_version: TOPOLOGY_SCHEMA_VERSION,
+        homes: [{ id: 'home:p', name: 'Home', aliases: [] }],
+        areas: [{ id: 'area:g', home_id: 'home:p', name: 'Garage', aliases: [] }],
+        devices: [
+          {
+            id: 'door:light-only-unvalidated',
+            home_id: 'home:p',
+            area_id: 'area:g',
+            name: 'Broken Garage Opener',
+            aliases: ['broken opener'],
+            capability_class: 'capability:garage_door',
+            sensitivity: 'household-sensitive',
+          },
+        ],
+        entities: [
+          {
+            id: 'entity:broken-opener-bulb',
+            home_id: 'home:p',
+            area_id: 'area:g',
+            device_id: 'door:light-only-unvalidated',
+            name: 'Opener Light',
+            aliases: [],
+            capability_class: 'capability:lighting',
+            sensitivity: 'household-sensitive',
+            substrate_entity_id: 'light.broken_opener_bulb',
+            role: 'primary',
+            priority: 0,
+          },
+        ],
+      }
+      const failClosedDefault = resolveTopologyReference(
+        unvalidatedMismatchedDevice,
+        'broken opener',
+      )
+      expect(failClosedDefault.outcome).toBe('not_found')
+      if (failClosedDefault.outcome === 'not_found') {
+        expect(failClosedDefault.reason_code).toBe('capability_mismatch')
       }
 
       const byAliasLight = resolveTopologyReference(topology, {
@@ -687,5 +760,97 @@ describe('deterministic household topology resolver (issue #30)', () => {
         }
       },
     )
+
+    it('emits identical non-disclosing public ProblemDetails and sanitized details across nonexistent, area, home, and capability mismatches', () => {
+      const nonexistent = resolver.resolve({ reference: 'completely nonexistent device' })
+      const areaMismatchByAlias = resolver.resolve({
+        reference: 'garage door',
+        area: 'area:living-room',
+      })
+      const areaMismatchByDeviceId = resolver.resolve({
+        reference: 'door:garage-main',
+        area: 'area:living-room',
+      })
+      const areaMismatchByEntityId = resolver.resolve({
+        reference: 'entity:garage-main-cover',
+        area: 'area:living-room',
+      })
+      const homeMismatch = resolver.resolve({
+        reference: 'garage door',
+        home: 'home:unknown-residence',
+      })
+      const capabilityMismatchByAlias = resolver.resolve({
+        reference: 'front lock',
+        capabilityClass: 'capability:garage_door',
+      })
+      const capabilityMismatchByEntityId = resolver.resolve({
+        reference: 'entity:front-door-lock',
+        capabilityClass: 'capability:garage_door',
+      })
+      const capabilityMismatchByDeviceId = resolver.resolve({
+        reference: 'lock:front-door',
+        capabilityClass: 'capability:garage_door',
+      })
+
+      const cases = [
+        nonexistent,
+        areaMismatchByAlias,
+        areaMismatchByDeviceId,
+        areaMismatchByEntityId,
+        homeMismatch,
+        capabilityMismatchByAlias,
+        capabilityMismatchByEntityId,
+        capabilityMismatchByDeviceId,
+      ]
+
+      const correlation = {
+        requestId: 'req-01j0000000000000000000099',
+        correlationId: 'corr-01j0000000000000000000099',
+      }
+      expect(nonexistent.outcome).toBe('not_found')
+      if (nonexistent.outcome !== 'not_found') return
+      const baselineProblem = ProblemDetails.parse(
+        resolutionFailureToProblemDetails(nonexistent, correlation),
+      )
+
+      expect(baselineProblem.status).toBe(404)
+      expect(baselineProblem.code).toBe('resource.not_found')
+      expect(baselineProblem.title).toBe('Household resource not found')
+      expect(baselineProblem.detail).toBe(PUBLIC_RESOURCE_NOT_FOUND_DETAIL)
+
+      const forbiddenLeaks = [
+        'door:garage-main',
+        'entity:garage-main-cover',
+        'lock:front-door',
+        'entity:front-door-lock',
+        'area:living-room',
+        'area:garage',
+        'area:entryway',
+        'home:primary',
+        'home:unknown-residence',
+        'capability:lock',
+        'capability:garage_door',
+        'exists',
+        'outside',
+        'belong',
+        'expected',
+      ]
+
+      for (const outcome of cases) {
+        expect(outcome.outcome).toBe('not_found')
+        if (outcome.outcome !== 'not_found') continue
+
+        expect(outcome.detail).toBe(PUBLIC_RESOURCE_NOT_FOUND_DETAIL)
+        const problem = ProblemDetails.parse(
+          resolutionFailureToProblemDetails(outcome, correlation),
+        )
+        expect(problem).toEqual(baselineProblem)
+
+        const serialized = JSON.stringify({ detail: outcome.detail, problem })
+        for (const leak of forbiddenLeaks) {
+          expect(serialized, `not_found output must not leak "${leak}"`).not.toContain(leak)
+        }
+      }
+    })
   })
 })

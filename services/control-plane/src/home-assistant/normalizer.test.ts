@@ -12,7 +12,7 @@ import {
   resolveHaObservedAt,
   type CachedHaEntityState,
 } from './normalizer.js'
-import { normalizeHaTimestampToUtcIso, type HaEntityState } from './protocol.js'
+import { normalizeHaTimestampToUtcIso, parseIsoUtcMicros, type HaEntityState } from './protocol.js'
 
 const GARAGE_RESOURCE: HouseholdResourceRefT = {
   kind: 'device',
@@ -27,6 +27,9 @@ function makeReading(
   overrides: Partial<HaEntityState> & {
     readonly observedAt?: string
     readonly receivedAt?: string
+    readonly untrustedFutureSkewAtReceipt?: boolean
+    readonly conflictingTieAtSameInstant?: boolean
+    readonly conflictingTieStates?: readonly HaEntityState[]
   } = {},
 ): CachedHaEntityState {
   const state: HaEntityState = {
@@ -41,12 +44,36 @@ function makeReading(
     state,
     observedAt: overrides.observedAt ?? resolveHaObservedAt(state),
     receivedAt: overrides.receivedAt ?? '2026-08-06T12:00:01.000Z',
+    ...(overrides.untrustedFutureSkewAtReceipt !== undefined
+      ? { untrustedFutureSkewAtReceipt: overrides.untrustedFutureSkewAtReceipt }
+      : {}),
+    ...(overrides.conflictingTieAtSameInstant !== undefined
+      ? { conflictingTieAtSameInstant: overrides.conflictingTieAtSameInstant }
+      : {}),
+    ...(overrides.conflictingTieStates !== undefined
+      ? { conflictingTieStates: overrides.conflictingTieStates }
+      : {}),
   }
 }
 
-describe('normalizeHaTimestampToUtcIso', () => {
-  it('normalizes Home Assistant +00:00 microsecond and offset timestamps to UTC Z ISO-8601', () => {
+describe('parseIsoUtcMicros and normalizeHaTimestampToUtcIso', () => {
+  it('preserves full microsecond precision without collapsing sub-millisecond timestamps', () => {
+    const earlier = parseIsoUtcMicros('2026-12-28T12:00:00.123456+00:00')
+    const later = parseIsoUtcMicros('2026-12-28T12:00:00.123789+00:00')
+    expect(earlier).toBeDefined()
+    expect(later).toBeDefined()
+    if (earlier !== undefined && later !== undefined) {
+      expect(earlier.isoUtc).toBe('2026-12-28T12:00:00.123456Z')
+      expect(earlier.isoUtcMillis).toBe('2026-12-28T12:00:00.123Z')
+      expect(later.isoUtc).toBe('2026-12-28T12:00:00.123789Z')
+      expect(later.isoUtcMillis).toBe('2026-12-28T12:00:00.123Z')
+      expect(later.epochMicros - earlier.epochMicros).toBe(333n)
+    }
+
     expect(normalizeHaTimestampToUtcIso('2026-08-06T12:00:00.123456+00:00')).toBe(
+      '2026-08-06T12:00:00.123456Z',
+    )
+    expect(normalizeHaTimestampToUtcIso('2026-08-06T12:00:00.123000+00:00')).toBe(
       '2026-08-06T12:00:00.123Z',
     )
     expect(normalizeHaTimestampToUtcIso('2026-08-06T08:00:00-04:00')).toBe(
@@ -55,9 +82,23 @@ describe('normalizeHaTimestampToUtcIso', () => {
     expect(normalizeHaTimestampToUtcIso('2026-08-06T12:00:00Z')).toBe('2026-08-06T12:00:00.000Z')
   })
 
-  it('rejects naive timestamps without an explicit timezone designator', () => {
+  it('rejects naive timestamps, invalid calendar dates, and invalid offsets', () => {
     expect(normalizeHaTimestampToUtcIso('2026-08-06T12:00:00')).toBeUndefined()
     expect(normalizeHaTimestampToUtcIso('not-a-timestamp')).toBeUndefined()
+    expect(parseIsoUtcMicros('2026-02-30T12:00:00Z')).toBeUndefined()
+    expect(parseIsoUtcMicros('2026-08-06T24:00:00Z')).toBeUndefined()
+    expect(parseIsoUtcMicros('2026-08-06T12:00:00+25:00')).toBeUndefined()
+  })
+
+  it('selects the most recent microsecond timestamp in resolveHaObservedAt', () => {
+    const resolved = resolveHaObservedAt({
+      entity_id: 'cover.garage_main',
+      state: 'open',
+      attributes: {},
+      last_changed: '2026-12-28T12:00:00.123456Z',
+      last_updated: '2026-12-28T12:00:00.123789Z',
+    })
+    expect(resolved).toBe('2026-12-28T12:00:00.123789Z')
   })
 })
 
@@ -518,6 +559,129 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
     expect(strictZeroOutcome.outcome).toBe('unknown')
     if (strictZeroOutcome.outcome === 'unknown') {
       expect(strictZeroOutcome.reason_code).toBe('sensor_indeterminate')
+    }
+  })
+
+  it('never promotes a receipt-time future-skewed reading to known/fresh after local clock catches up', () => {
+    const caughtUpNow = new Date('2026-08-06T12:10:35.000Z')
+
+    // Flagged untrusted at receipt (T0=12:00:30, observedAt=12:10:30), evaluated after clock catches up at 12:10:35.
+    expect(
+      computeStateFreshnessStatus('2026-08-06T12:10:30.000Z', caughtUpNow, 60, 5, {
+        receivedAt: '2026-08-06T12:00:30.000Z',
+        untrustedFutureSkewAtReceipt: true,
+      }),
+    ).toBe('stale')
+
+    // Even without the explicit boolean, receivedAt < observedAt - maxFutureSkewSeconds fails closed.
+    expect(
+      computeStateFreshnessStatus('2026-08-06T12:10:30.000Z', caughtUpNow, 60, 5, {
+        receivedAt: '2026-08-06T12:00:30.000Z',
+      }),
+    ).toBe('stale')
+
+    const caughtUpByFlag = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [
+        makeReading({
+          state: 'closed',
+          observedAt: '2026-08-06T12:10:30.000Z',
+          receivedAt: '2026-08-06T12:00:30.000Z',
+          untrustedFutureSkewAtReceipt: true,
+        }),
+      ],
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      now: caughtUpNow,
+    })
+    expect(() => GarageDoorStateOutcome.parse(caughtUpByFlag)).not.toThrow()
+    expect(caughtUpByFlag.outcome).toBe('unknown')
+    if (caughtUpByFlag.outcome === 'unknown') {
+      expect(caughtUpByFlag.reason_code).toBe('sensor_indeterminate')
+    }
+
+    const caughtUpByReceiptTimestamp = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [
+        makeReading({
+          state: 'closed',
+          observedAt: '2026-08-06T12:10:30.000Z',
+          receivedAt: '2026-08-06T12:00:30.000Z',
+        }),
+      ],
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      now: caughtUpNow,
+    })
+    expect(caughtUpByReceiptTimestamp.outcome).toBe('unknown')
+    if (caughtUpByReceiptTimestamp.outcome === 'unknown') {
+      expect(caughtUpByReceiptTimestamp.reason_code).toBe('sensor_indeterminate')
+    }
+  })
+
+  it('fails closed on unorderable conflicting microsecond ties without picking an arbitrary winner', () => {
+    const tieTimestamp = '2026-12-28T12:00:00.123456Z'
+    const tieNow = new Date('2026-12-28T12:00:05.000Z')
+
+    const physicalTie = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [
+        makeReading({
+          state: 'open',
+          last_changed: tieTimestamp,
+          last_updated: tieTimestamp,
+          observedAt: tieTimestamp,
+          receivedAt: '2026-12-28T12:00:01.000Z',
+          conflictingTieAtSameInstant: true,
+          conflictingTieStates: [
+            {
+              entity_id: 'cover.garage_main',
+              state: 'open',
+              attributes: { device_class: 'garage' },
+              last_changed: tieTimestamp,
+              last_updated: tieTimestamp,
+            },
+            {
+              entity_id: 'cover.garage_main',
+              state: 'closed',
+              attributes: { device_class: 'garage' },
+              last_changed: tieTimestamp,
+              last_updated: tieTimestamp,
+            },
+          ],
+        }),
+      ],
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      now: tieNow,
+    })
+    expect(() => GarageDoorStateOutcome.parse(physicalTie)).not.toThrow()
+    expect(physicalTie.outcome).toBe('ambiguous')
+    if (physicalTie.outcome === 'ambiguous') {
+      expect(physicalTie.reason_code).toBe('conflicting_sources')
+      expect(physicalTie.candidate_states).toEqual(['open', 'closed'])
+    }
+
+    const nonPhysicalTie = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [
+        makeReading({
+          state: 'jammed',
+          last_changed: tieTimestamp,
+          last_updated: tieTimestamp,
+          observedAt: tieTimestamp,
+          receivedAt: '2026-12-28T12:00:01.000Z',
+          conflictingTieAtSameInstant: true,
+        }),
+      ],
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      now: tieNow,
+    })
+    expect(() => GarageDoorStateOutcome.parse(nonPhysicalTie)).not.toThrow()
+    expect(nonPhysicalTie.outcome).toBe('unknown')
+    if (nonPhysicalTie.outcome === 'unknown') {
+      expect(nonPhysicalTie.reason_code).toBe('sensor_indeterminate')
     }
   })
 })

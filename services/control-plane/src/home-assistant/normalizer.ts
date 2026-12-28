@@ -1,5 +1,6 @@
 import {
   GarageDoorStateOutcome,
+  type AmbiguousStateReasonT,
   type GarageDoorKnownPositionT,
   type GarageDoorPositionT,
   type GarageDoorStateOutcomeT,
@@ -19,7 +20,7 @@ import {
 } from '@secure-home/errors'
 
 import { DEFAULT_MAX_FUTURE_SKEW_SECONDS, MAX_ALLOWED_FUTURE_SKEW_SECONDS } from './credential.js'
-import { type HaEntityState } from './protocol.js'
+import { parseIsoUtcMicros, type HaEntityState } from './protocol.js'
 
 export { DEFAULT_MAX_FUTURE_SKEW_SECONDS, MAX_ALLOWED_FUTURE_SKEW_SECONDS }
 
@@ -43,6 +44,28 @@ export interface CachedHaEntityState {
   readonly observedAt: string
   /** UTC ISO-8601 timestamp when this read-only client received the state. */
   readonly receivedAt: string
+  /**
+   * True when `observedAt` exceeded allowable future clock skew relative to
+   * receipt time. Preserved so the reading NEVER auto-promotes into `known` /
+   * `fresh` merely because the local clock later catches up.
+   */
+  readonly untrustedFutureSkewAtReceipt?: boolean
+  /**
+   * True when conflicting states arrived at the exact same microsecond ordering
+   * key (`observedAt`, `last_updated`, `time_fired`), making winner selection
+   * unorderable until a strictly newer observation arrives.
+   */
+  readonly conflictingTieAtSameInstant?: boolean
+  /**
+   * Distinct raw HA states observed at the conflicting microsecond instant when
+   * `conflictingTieAtSameInstant` is true.
+   */
+  readonly conflictingTieStates?: readonly HaEntityState[]
+}
+
+export interface StateFreshnessReceiptMetadata {
+  readonly receivedAt?: string
+  readonly untrustedFutureSkewAtReceipt?: boolean
 }
 
 export interface NormalizeGarageDoorStateInput {
@@ -73,6 +96,7 @@ type SingleReadingClassification =
       readonly position: GarageDoorKnownPositionT
       readonly observedAt: string
       readonly receivedAt: string
+      readonly untrustedFutureSkewAtReceipt?: boolean
     }
   | {
       readonly kind: 'unknown'
@@ -85,7 +109,8 @@ type SingleReadingClassification =
     }
   | {
       readonly kind: 'ambiguous'
-      readonly candidates: readonly [GarageDoorPositionT, GarageDoorPositionT]
+      readonly reasonCode: AmbiguousStateReasonT
+      readonly candidates: readonly GarageDoorPositionT[]
       readonly detail: string
     }
 
@@ -101,7 +126,8 @@ const POSITION_SORT_ORDER: Readonly<Record<GarageDoorPositionT, number>> = {
 
 /**
  * Selects the most recent valid UTC ISO-8601 observation timestamp recorded on
- * a Home Assistant state object (`last_reported`, `last_updated`, `last_changed`).
+ * a Home Assistant state object (`last_reported`, `last_updated`, `last_changed`)
+ * using exact microsecond precision.
  */
 export function resolveHaObservedAt(state: HaEntityState): string {
   const candidates = [state.last_changed, state.last_updated]
@@ -109,71 +135,119 @@ export function resolveHaObservedAt(state: HaEntityState): string {
     candidates.push(state.last_reported)
   }
   let best = state.last_updated
-  let bestMs = Date.parse(best)
+  let bestParsed = parseIsoUtcMicros(best)
   for (const candidate of candidates) {
-    const ms = Date.parse(candidate)
-    if (Number.isFinite(ms) && (!Number.isFinite(bestMs) || ms > bestMs)) {
-      best = candidate
-      bestMs = ms
+    const parsed = parseIsoUtcMicros(candidate)
+    if (
+      parsed !== undefined &&
+      (bestParsed === undefined || parsed.epochMicros > bestParsed.epochMicros)
+    ) {
+      best = parsed.isoUtc
+      bestParsed = parsed
     }
   }
-  return best
+  return bestParsed !== undefined ? bestParsed.isoUtc : best
 }
+
+const MAX_SAFE_SECONDS_FOR_MICROS = 9_000_000_000
 
 function isValidFutureSkewSeconds(value: number): boolean {
   return Number.isFinite(value) && value >= 0 && value <= MAX_ALLOWED_FUTURE_SKEW_SECONDS
 }
 
+function secondsToMicros(seconds: number): bigint {
+  return BigInt(Math.round(seconds * 1_000_000))
+}
+
+function dateToEpochMicros(date: Date): bigint | undefined {
+  const ms = date.getTime()
+  if (!Number.isFinite(ms)) {
+    return undefined
+  }
+  return BigInt(Math.trunc(ms)) * 1_000n
+}
+
+function isFutureSkewedAgainstMicros(
+  observedAt: string,
+  referenceMicros: bigint,
+  maxFutureSkewSeconds: number,
+): boolean {
+  const parsed = parseIsoUtcMicros(observedAt)
+  if (parsed === undefined || !isValidFutureSkewSeconds(maxFutureSkewSeconds)) {
+    return true
+  }
+  return parsed.epochMicros - referenceMicros > secondsToMicros(maxFutureSkewSeconds)
+}
+
+function isFutureSkewedAtReceipt(
+  observedAt: string,
+  receivedAt: string,
+  maxFutureSkewSeconds: number,
+): boolean {
+  const receivedParsed = parseIsoUtcMicros(receivedAt)
+  if (receivedParsed === undefined) {
+    return true
+  }
+  return isFutureSkewedAgainstMicros(observedAt, receivedParsed.epochMicros, maxFutureSkewSeconds)
+}
+
 /**
  * Returns true when an observation timestamp is invalid or exceeds the allowed
- * future clock-skew tolerance relative to `now`.
+ * future clock-skew tolerance relative to `now` (evaluated at exact microsecond
+ * precision).
  */
 export function isFutureSkewedTimestamp(
   observedAt: string,
   now: Date,
   maxFutureSkewSeconds: number = DEFAULT_MAX_FUTURE_SKEW_SECONDS,
 ): boolean {
-  const observedMs = Date.parse(observedAt)
-  const nowMs = now.getTime()
-  if (
-    !Number.isFinite(observedMs) ||
-    !Number.isFinite(nowMs) ||
-    !isValidFutureSkewSeconds(maxFutureSkewSeconds)
-  ) {
+  const nowMicros = dateToEpochMicros(now)
+  if (nowMicros === undefined) {
     return true
   }
-  return observedMs - nowMs > maxFutureSkewSeconds * 1000
+  return isFutureSkewedAgainstMicros(observedAt, nowMicros, maxFutureSkewSeconds)
 }
 
 /**
  * Evaluates orthogonal freshness (`fresh` vs `stale`) from an observation
- * timestamp against `now`, `maxAgeSeconds`, and `maxFutureSkewSeconds`.
- * Fails closed to `stale` for invalid or future-dated timestamps exceeding
- * allowable clock skew, and never collapses `stale` into `unknown` or
- * `unavailable`.
+ * timestamp against `now`, `maxAgeSeconds`, `maxFutureSkewSeconds`, and
+ * optional receipt-time trust metadata. Fails closed to `stale` for invalid,
+ * future-dated, or receipt-time-untrusted timestamps, and never collapses
+ * `stale` into `unknown` or `unavailable`.
  */
 export function computeStateFreshnessStatus(
   observedAt: string,
   now: Date,
   maxAgeSeconds: number,
   maxFutureSkewSeconds: number = DEFAULT_MAX_FUTURE_SKEW_SECONDS,
+  receipt?: StateFreshnessReceiptMetadata,
 ): StateFreshnessStatusT {
-  const observedMs = Date.parse(observedAt)
-  const nowMs = now.getTime()
+  const observedParsed = parseIsoUtcMicros(observedAt)
+  const nowMicros = dateToEpochMicros(now)
   if (
-    !Number.isFinite(observedMs) ||
-    !Number.isFinite(nowMs) ||
+    observedParsed === undefined ||
+    nowMicros === undefined ||
     !Number.isFinite(maxAgeSeconds) ||
     maxAgeSeconds <= 0 ||
+    maxAgeSeconds > MAX_SAFE_SECONDS_FOR_MICROS ||
     !isValidFutureSkewSeconds(maxFutureSkewSeconds)
   ) {
     return 'stale'
   }
-  if (observedMs - nowMs > maxFutureSkewSeconds * 1000) {
+  if (receipt?.untrustedFutureSkewAtReceipt === true) {
     return 'stale'
   }
-  const ageMs = nowMs - observedMs
-  return ageMs > maxAgeSeconds * 1000 ? 'stale' : 'fresh'
+  if (
+    receipt?.receivedAt !== undefined &&
+    isFutureSkewedAtReceipt(observedAt, receipt.receivedAt, maxFutureSkewSeconds)
+  ) {
+    return 'stale'
+  }
+  if (observedParsed.epochMicros - nowMicros > secondsToMicros(maxFutureSkewSeconds)) {
+    return 'stale'
+  }
+  const ageMicros = nowMicros - observedParsed.epochMicros
+  return ageMicros > secondsToMicros(maxAgeSeconds) ? 'stale' : 'fresh'
 }
 
 function classifyCoverReading(reading: CachedHaEntityState): SingleReadingClassification {
@@ -250,6 +324,7 @@ function classifyCoverReading(reading: CachedHaEntityState): SingleReadingClassi
       if (rawState === 'open' && rawCurrentPosition === 0) {
         return {
           kind: 'ambiguous',
+          reasonCode: 'partial_transition_conflict',
           candidates: ['open', 'closed'],
           detail: 'Garage door cover state and numeric position attribute disagree.',
         }
@@ -258,6 +333,7 @@ function classifyCoverReading(reading: CachedHaEntityState): SingleReadingClassi
       if (rawState === 'closed' && rawCurrentPosition === 100) {
         return {
           kind: 'ambiguous',
+          reasonCode: 'partial_transition_conflict',
           candidates: ['open', 'closed'],
           detail: 'Garage door cover state and numeric position attribute disagree.',
         }
@@ -315,6 +391,51 @@ function classifyBinaryGarageDoorReading(
         reasonCode: 'unmapped_source_state',
         detail: 'Garage door binary sensor reported an unmapped state value.',
       }
+  }
+}
+
+function classifyConflictingTieReading(reading: CachedHaEntityState): SingleReadingClassification {
+  const tieStates = reading.conflictingTieStates
+  if (tieStates !== undefined && tieStates.length >= 2) {
+    const candidatePositions = new Set<GarageDoorPositionT>()
+    for (const candidateState of tieStates) {
+      const sub = classifySingleReading({
+        state: candidateState,
+        observedAt: reading.observedAt,
+        receivedAt: reading.receivedAt,
+      })
+      switch (sub.kind) {
+        case 'known':
+          candidatePositions.add(sub.position)
+          break
+        case 'unavailable':
+          candidatePositions.add('unavailable')
+          break
+        case 'unknown':
+          candidatePositions.add('unknown')
+          break
+        case 'ambiguous':
+          for (const candidate of sub.candidates) {
+            candidatePositions.add(candidate)
+          }
+          break
+      }
+    }
+    if (candidatePositions.size >= 2) {
+      return {
+        kind: 'ambiguous',
+        reasonCode: 'conflicting_sources',
+        candidates: sortCandidateStates(candidatePositions),
+        detail:
+          'Conflicting garage door states arrived at the exact same microsecond timestamp and cannot be ordered safely.',
+      }
+    }
+  }
+  return {
+    kind: 'unknown',
+    reasonCode: 'sensor_indeterminate',
+    detail:
+      'Conflicting garage door readings arrived at the exact same microsecond timestamp and cannot be ordered safely.',
   }
 }
 
@@ -406,16 +527,41 @@ export function normalizeGarageDoorState(
   }
 
   const classifications: SingleReadingClassification[] = input.readings.map((reading) => {
+    if (reading.conflictingTieAtSameInstant === true) {
+      if (
+        reading.untrustedFutureSkewAtReceipt === true ||
+        isFutureSkewedTimestamp(reading.observedAt, input.now, maxFutureSkewSeconds) ||
+        isFutureSkewedAtReceipt(reading.observedAt, reading.receivedAt, maxFutureSkewSeconds)
+      ) {
+        return {
+          kind: 'unknown',
+          reasonCode: 'sensor_indeterminate',
+          detail:
+            'Sensor observation timestamp exceeded allowable future clock skew; state cannot be established as current.',
+        }
+      }
+      return classifyConflictingTieReading(reading)
+    }
+
     const classified = classifySingleReading(reading)
-    if (
-      classified.kind === 'known' &&
-      isFutureSkewedTimestamp(classified.observedAt, input.now, maxFutureSkewSeconds)
-    ) {
+    if (classified.kind === 'known') {
+      if (
+        reading.untrustedFutureSkewAtReceipt === true ||
+        isFutureSkewedTimestamp(classified.observedAt, input.now, maxFutureSkewSeconds) ||
+        isFutureSkewedAtReceipt(classified.observedAt, reading.receivedAt, maxFutureSkewSeconds)
+      ) {
+        return {
+          kind: 'unknown',
+          reasonCode: 'sensor_indeterminate',
+          detail:
+            'Sensor observation timestamp exceeds allowable future clock skew; state cannot be established as current.',
+        }
+      }
       return {
-        kind: 'unknown',
-        reasonCode: 'sensor_indeterminate',
-        detail:
-          'Sensor observation timestamp exceeds allowable future clock skew; state cannot be established as current.',
+        ...classified,
+        ...(reading.untrustedFutureSkewAtReceipt !== undefined
+          ? { untrustedFutureSkewAtReceipt: reading.untrustedFutureSkewAtReceipt }
+          : {}),
       }
     }
     return classified
@@ -452,6 +598,12 @@ export function normalizeGarageDoorState(
               input.now,
               input.maxAgeSeconds,
               maxFutureSkewSeconds,
+              {
+                receivedAt: single.receivedAt,
+                ...(single.untrustedFutureSkewAtReceipt !== undefined
+                  ? { untrustedFutureSkewAtReceipt: single.untrustedFutureSkewAtReceipt }
+                  : {}),
+              },
             ),
             observed_at: single.observedAt,
             received_at: single.receivedAt,
@@ -485,7 +637,7 @@ export function normalizeGarageDoorState(
         return GarageDoorStateOutcome.parse({
           outcome: 'ambiguous',
           resource: input.resource,
-          reason_code: 'partial_transition_conflict',
+          reason_code: single.reasonCode,
           candidate_states: sortCandidateStates(new Set(single.candidates)),
           detail: single.detail,
           evaluated_at: evaluatedAt,
@@ -524,8 +676,9 @@ export function normalizeGarageDoorState(
       case 'ambiguous':
         allUnavailable = false
         allUnknown = false
-        candidatePositions.add(classification.candidates[0])
-        candidatePositions.add(classification.candidates[1])
+        for (const candidate of classification.candidates) {
+          candidatePositions.add(candidate)
+        }
         break
     }
   }
@@ -567,20 +720,28 @@ export function normalizeGarageDoorState(
       // Conservative freshness: use the oldest observation across agreeing sensors
       // so a stale sensor is never masked as fresh by a newer sibling.
       let oldestObservedAt = agreed.observedAt
-      let oldestObservedMs = Date.parse(oldestObservedAt)
+      let oldestObservedMicros = parseIsoUtcMicros(oldestObservedAt)?.epochMicros
       let latestReceivedAt = agreed.receivedAt
-      let latestReceivedMs = Date.parse(latestReceivedAt)
+      let latestReceivedMicros = parseIsoUtcMicros(latestReceivedAt)?.epochMicros
+      let oldestReceivedAt = agreed.receivedAt
 
       for (const reading of knownReadings) {
-        const obsMs = Date.parse(reading.observedAt)
-        if (Number.isFinite(obsMs) && obsMs < oldestObservedMs) {
+        const obsMicros = parseIsoUtcMicros(reading.observedAt)?.epochMicros
+        if (
+          obsMicros !== undefined &&
+          (oldestObservedMicros === undefined || obsMicros < oldestObservedMicros)
+        ) {
           oldestObservedAt = reading.observedAt
-          oldestObservedMs = obsMs
+          oldestObservedMicros = obsMicros
+          oldestReceivedAt = reading.receivedAt
         }
-        const recMs = Date.parse(reading.receivedAt)
-        if (Number.isFinite(recMs) && recMs > latestReceivedMs) {
+        const recMicros = parseIsoUtcMicros(reading.receivedAt)?.epochMicros
+        if (
+          recMicros !== undefined &&
+          (latestReceivedMicros === undefined || recMicros > latestReceivedMicros)
+        ) {
           latestReceivedAt = reading.receivedAt
-          latestReceivedMs = recMs
+          latestReceivedMicros = recMicros
         }
       }
 
@@ -594,6 +755,7 @@ export function normalizeGarageDoorState(
             input.now,
             input.maxAgeSeconds,
             maxFutureSkewSeconds,
+            { receivedAt: oldestReceivedAt },
           ),
           observed_at: oldestObservedAt,
           received_at: latestReceivedAt,

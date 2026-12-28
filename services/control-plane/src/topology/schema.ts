@@ -229,6 +229,7 @@ export type TopologyValidationErrorCode =
   | 'forbidden_live_state_field'
   | 'schema_violation'
   | 'substrate_id_as_canonical_id'
+  | 'raw_substrate_id_forbidden'
   | 'duplicate_canonical_id'
   | 'duplicate_alias'
   | 'duplicate_substrate_area_id'
@@ -242,6 +243,7 @@ export type TopologyValidationErrorCode =
   | 'invalid_primary_entity'
   | 'invalid_device_entity_list'
   | 'device_missing_entities'
+  | 'device_missing_capability_entity'
   | 'sensitivity_floor_violation'
   | 'entity_sensitivity_below_device'
   | 'device_sensitivity_below_entity'
@@ -525,16 +527,32 @@ export function inspectRawObjectHygiene(
   return issues
 }
 
-function checkDuplicateAliases(
+function checkHumanLabelAndAliases(
+  name: string,
   aliases: readonly string[],
   basePath: string,
   issues: TopologyValidationIssue[],
 ): void {
+  if (RAW_SUBSTRATE_ENTITY_ID_RE.test(normalizeTopologyLookupKey(name))) {
+    issues.push({
+      path: `${basePath}.name`,
+      code: 'raw_substrate_id_forbidden',
+      message: `human-readable name "${name}" must not use a raw device-substrate entity id format`,
+    })
+  }
   const seen = new Set<string>()
   for (let i = 0; i < aliases.length; i += 1) {
     const alias = aliases[i]
     if (alias === undefined) continue
     const normalized = normalizeTopologyLookupKey(alias)
+    if (RAW_SUBSTRATE_ENTITY_ID_RE.test(normalized)) {
+      issues.push({
+        path: `${basePath}.aliases[${String(i)}]`,
+        code: 'raw_substrate_id_forbidden',
+        message: `alias "${alias}" must not use a raw device-substrate entity id format`,
+      })
+      continue
+    }
     if (seen.has(normalized)) {
       issues.push({
         path: `${basePath}.aliases[${String(i)}]`,
@@ -593,7 +611,7 @@ function validateTopologyInvariants(
     if (home === undefined) continue
     const basePath = `homes[${String(i)}]`
     checkCanonicalIdHygiene(home.id, `${basePath}.id`, seenCanonicalIds, issues)
-    checkDuplicateAliases(home.aliases, basePath, issues)
+    checkHumanLabelAndAliases(home.name, home.aliases, basePath, issues)
     homesById.set(home.id, home)
   }
 
@@ -602,7 +620,7 @@ function validateTopologyInvariants(
     if (area === undefined) continue
     const basePath = `areas[${String(i)}]`
     checkCanonicalIdHygiene(area.id, `${basePath}.id`, seenCanonicalIds, issues)
-    checkDuplicateAliases(area.aliases, basePath, issues)
+    checkHumanLabelAndAliases(area.name, area.aliases, basePath, issues)
 
     if (!homesById.has(area.home_id)) {
       issues.push({
@@ -633,7 +651,7 @@ function validateTopologyInvariants(
     if (device === undefined) continue
     const basePath = `devices[${String(i)}]`
     checkCanonicalIdHygiene(device.id, `${basePath}.id`, seenCanonicalIds, issues)
-    checkDuplicateAliases(device.aliases, basePath, issues)
+    checkHumanLabelAndAliases(device.name, device.aliases, basePath, issues)
 
     if (!homesById.has(device.home_id)) {
       issues.push({
@@ -688,7 +706,7 @@ function validateTopologyInvariants(
     if (entity === undefined) continue
     const basePath = `entities[${String(i)}]`
     checkCanonicalIdHygiene(entity.id, `${basePath}.id`, seenCanonicalIds, issues)
-    checkDuplicateAliases(entity.aliases, basePath, issues)
+    checkHumanLabelAndAliases(entity.name, entity.aliases, basePath, issues)
 
     if (entity.id === entity.substrate_entity_id) {
       issues.push({
@@ -793,6 +811,16 @@ function validateTopologyInvariants(
         message: `device "${device.id}" must have at least one mapped entity`,
       })
     } else {
+      const hasMatchingCapabilityEntity = boundEntities.some(
+        (bound) => bound.capability_class === device.capability_class,
+      )
+      if (!hasMatchingCapabilityEntity) {
+        issues.push({
+          path: basePath,
+          code: 'device_missing_capability_entity',
+          message: `device "${device.id}" must have at least one bound entity matching device capability_class "${device.capability_class}"`,
+        })
+      }
       let maxEntitySensitivity = boundEntities[0]?.sensitivity ?? 'non-sensitive'
       let maxEntityId = boundEntities[0]?.id ?? ''
       for (const bound of boundEntities) {

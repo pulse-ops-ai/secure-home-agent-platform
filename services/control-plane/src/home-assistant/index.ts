@@ -50,6 +50,7 @@ export {
   type CachedHaEntityState,
   type HaConnectionState,
   type NormalizeGarageDoorStateInput,
+  type StateFreshnessReceiptMetadata,
 } from './normalizer.js'
 export {
   ALLOWED_HA_EVENT_SUBSCRIPTIONS,
@@ -65,6 +66,7 @@ export {
   parseHaEntityRegistryDisplayResult,
   parseHaInboundFrame,
   parseHaStatesResult,
+  parseIsoUtcMicros,
   READ_ONLY_HA_COMMAND_TYPES,
   ReadOnlyProtocolViolationError,
   serializeReadOnlyOutboundMessage,
@@ -89,7 +91,13 @@ export {
   type HaResultSuccessFrame,
   type HaStateChangedEventFrame,
   type HaSubscribeStateChangedOutboundMessage,
+  type ParsedIsoUtcMicros,
   type ReadOnlyHaCommandType,
   type ReadOnlyHaOutboundMessage,
   type ReadOnlyProtocolViolationCode,
 } from './protocol.js'
+export {
+  HA_READONLY_REGISTRY_SOURCE,
+  toSubstrateRegistrySnapshot,
+  type ToSubstrateRegistrySnapshotOptions,
+} from './registry-bridge.js'

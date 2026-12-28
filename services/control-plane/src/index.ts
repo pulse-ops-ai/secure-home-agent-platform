@@ -61,6 +61,15 @@ export {
   type ReadinessReport,
 } from './health/index.js'
 export {
+  HA_READONLY_REGISTRY_SOURCE,
+  toSubstrateRegistrySnapshot,
+  type HaAreaRegistryEntry,
+  type HaDeviceRegistryEntry,
+  type HaEntityRegistryDisplayEntry,
+  type HaRegistrySnapshot,
+  type ToSubstrateRegistrySnapshotOptions,
+} from './home-assistant/index.js'
+export {
   HouseholdStateModule,
   UnconfiguredHouseholdStateBoundary,
   type HouseholdStateBoundaryPort,
@@ -111,6 +120,7 @@ export {
   parseHouseholdTopology,
   parseHouseholdTopologyJson,
   parseSubstrateRegistrySnapshot,
+  PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
   resolutionFailureToProblemDetails,
   resolveTopologyReference,
   SENSITIVE_CAPABILITY_CLASSES,

@@ -22,6 +22,7 @@ import {
   parseHaEntityRegistryDisplayResult,
   parseHaInboundFrame,
   parseHaStatesResult,
+  parseIsoUtcMicros,
   serializeReadOnlyOutboundMessage,
   type HaAreaRegistryEntry,
   type HaDeviceRegistryEntry,
@@ -37,6 +38,7 @@ const WS_READY_STATE_OPEN = 1
 const WS_READY_STATE_CLOSED = 3
 
 const SAFE_HA_ERROR_CODE_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/
+const MAX_CONFLICTING_TIE_STATES = 8
 
 export const MAX_BUFFERED_STATE_EVENTS = 10_000
 export const MAX_DELETION_TOMBSTONES = 10_000
@@ -152,26 +154,34 @@ interface BufferedStateEvent {
   readonly entityId: string
   readonly newState: HaEntityState | null
   readonly timeFired: string
-  readonly lastValidMs?: number
+  readonly receivedAtMicros: bigint
+  readonly untrustedFutureSkewAtReceipt: boolean
+  readonly lastValidMicros?: bigint
+  readonly conflictingStates?: readonly HaEntityState[]
 }
 
 interface EntityOrderingMeta {
   /** Monotonic mutation sequence number when `#stateCache` last changed for this entity. */
   readonly lastMutationSeq: number
-  /** Effective observation timestamp (ms) of the currently cached entry. */
-  readonly observedMs: number
-  /** `last_updated` timestamp (ms) of the currently cached entry for exact tie-breaking. */
-  readonly lastUpdatedMs: number
-  /** Optional `event.time_fired` timestamp (ms) when updated by a `state_changed` event. */
-  readonly eventFiredMs?: number
+  /** Effective observation timestamp (microseconds) of the currently cached entry. */
+  readonly observedMicros: bigint
+  /** `last_updated` timestamp (microseconds) of the currently cached entry for exact tie-breaking. */
+  readonly lastUpdatedMicros: bigint
+  /** Optional `event.time_fired` timestamp (microseconds) when updated by a `state_changed` event. */
+  readonly eventFiredMicros?: bigint
   /**
-   * Highest valid (non-future-skewed) observation timestamp (ms) accepted for
-   * this entity while present so a future-skewed reading never pins the
-   * monotonic watermark ahead of real time.
+   * True when the cached observation exceeded allowable future clock skew at
+   * receipt time; preserved so clock catch-up alone never auto-promotes it.
    */
-  readonly lastValidObservedMs?: number
-  readonly lastValidLastUpdatedMs?: number
-  readonly lastValidEventFiredMs?: number
+  readonly untrustedFutureSkewAtReceipt: boolean
+  /**
+   * Highest valid (non-future-skewed) observation timestamp (microseconds)
+   * accepted for this entity while present so a future-skewed reading never
+   * pins the monotonic watermark ahead of real time.
+   */
+  readonly lastValidObservedMicros?: bigint
+  readonly lastValidLastUpdatedMicros?: bigint
+  readonly lastValidEventFiredMicros?: bigint
 }
 
 interface ActiveSocketBindings {
@@ -216,30 +226,79 @@ function isKnownPhysicalHaState(rawState: string): boolean {
   return normalized !== 'unknown' && normalized !== 'unavailable' && normalized.length > 0
 }
 
+function compareBigInt(a: bigint, b: bigint): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
 function compareStateOrder(
-  candObservedMs: number,
-  candUpdatedMs: number,
-  candFiredMs: number | undefined,
-  refObservedMs: number,
-  refUpdatedMs: number,
-  refFiredMs: number | undefined,
+  candObservedMicros: bigint,
+  candUpdatedMicros: bigint,
+  candFiredMicros: bigint | undefined,
+  refObservedMicros: bigint,
+  refUpdatedMicros: bigint,
+  refFiredMicros: bigint | undefined,
 ): number {
-  if (candObservedMs !== refObservedMs) {
-    return candObservedMs - refObservedMs
+  if (candObservedMicros !== refObservedMicros) {
+    return compareBigInt(candObservedMicros, refObservedMicros)
   }
-  if (candUpdatedMs !== refUpdatedMs) {
-    return candUpdatedMs - refUpdatedMs
+  if (candUpdatedMicros !== refUpdatedMicros) {
+    return compareBigInt(candUpdatedMicros, refUpdatedMicros)
   }
-  if (
-    candFiredMs !== undefined &&
-    refFiredMs !== undefined &&
-    Number.isFinite(candFiredMs) &&
-    Number.isFinite(refFiredMs) &&
-    candFiredMs !== refFiredMs
-  ) {
-    return candFiredMs - refFiredMs
+  if (candFiredMicros !== undefined && refFiredMicros !== undefined) {
+    return compareBigInt(candFiredMicros, refFiredMicros)
+  }
+  if (candFiredMicros !== undefined && refFiredMicros === undefined) {
+    return compareBigInt(candFiredMicros, refObservedMicros)
+  }
+  if (candFiredMicros === undefined && refFiredMicros !== undefined) {
+    return compareBigInt(candObservedMicros, refFiredMicros)
   }
   return 0
+}
+
+function areHaEntityStatesConflicting(a: HaEntityState, b: HaEntityState): boolean {
+  if (a.state.trim().toLowerCase() !== b.state.trim().toLowerCase()) {
+    return true
+  }
+  if (a.attributes['current_position'] !== b.attributes['current_position']) {
+    return true
+  }
+  if (a.attributes['device_class'] !== b.attributes['device_class']) {
+    return true
+  }
+  return false
+}
+
+function mergeConflictingTieStates(
+  existingStates: readonly HaEntityState[],
+  candidate: HaEntityState,
+): { readonly states: readonly HaEntityState[]; readonly changed: boolean } {
+  for (const prior of existingStates) {
+    if (!areHaEntityStatesConflicting(prior, candidate)) {
+      return { states: existingStates, changed: false }
+    }
+  }
+  if (existingStates.length >= MAX_CONFLICTING_TIE_STATES) {
+    return { states: existingStates, changed: false }
+  }
+  return {
+    states: Object.freeze([...existingStates, candidate]),
+    changed: true,
+  }
+}
+
+function hasMismatchedStateChangedEntityId(
+  entityId: string,
+  newState: HaEntityState | null,
+  oldState?: HaEntityState | null,
+): boolean {
+  if (newState !== null && newState.entity_id !== entityId) {
+    return true
+  }
+  if (oldState !== undefined && oldState !== null && oldState.entity_id !== entityId) {
+    return true
+  }
+  return false
 }
 
 /**
@@ -279,7 +338,7 @@ export class ReadOnlyHomeAssistantClient {
   readonly #pendingCommands = new Map<number, PendingCommand>()
   readonly #stateCache = new Map<string, CachedHaEntityState>()
   readonly #entityMeta = new Map<string, EntityOrderingMeta>()
-  readonly #lastDeletedAt = new Map<string, number>()
+  readonly #lastDeletedAt = new Map<string, bigint>()
   readonly #lastKnownObservedAt = new Map<string, string>()
 
   #stateSubscriptionId: number | undefined
@@ -387,9 +446,9 @@ export class ReadOnlyHomeAssistantClient {
     const readings: CachedHaEntityState[] = []
     let missingSensorCount = 0
     const now = this.#now()
-    const nowMs = now.getTime()
+    const nowMicros = this.#dateToEpochMicros(now)
     let latestKnownObservedAt: string | undefined
-    let latestKnownMs = Number.NEGATIVE_INFINITY
+    let latestKnownMicros: bigint | undefined
 
     for (const entityId of uniqueIds) {
       const cached = this.#stateCache.get(entityId)
@@ -399,10 +458,14 @@ export class ReadOnlyHomeAssistantClient {
         missingSensorCount += 1
       }
       const priorObservedAt = this.#lastKnownObservedAt.get(entityId)
-      if (priorObservedAt !== undefined) {
-        const ms = Date.parse(priorObservedAt)
-        if (Number.isFinite(ms) && !this.#isFutureSkewedMs(ms, nowMs) && ms > latestKnownMs) {
-          latestKnownMs = ms
+      if (priorObservedAt !== undefined && nowMicros !== undefined) {
+        const parsed = parseIsoUtcMicros(priorObservedAt)
+        if (
+          parsed !== undefined &&
+          !this.#isFutureSkewedMicros(parsed.epochMicros, nowMicros) &&
+          (latestKnownMicros === undefined || parsed.epochMicros > latestKnownMicros)
+        ) {
+          latestKnownMicros = parsed.epochMicros
           latestKnownObservedAt = priorObservedAt
         }
       }
@@ -479,6 +542,7 @@ export class ReadOnlyHomeAssistantClient {
     const binding = this.#activeBinding
     const attemptId = this.#connectionAttemptId
     const refreshStartSeq = this.#mutationSeq
+    const refreshStartMicros = this.#nowMicros()
     const rawResult = await this.#sendCommand({ type: 'get_states' }, this.#config.requestTimeoutMs)
     if (!this.#isCurrentAttempt(attemptId, binding)) {
       throw new HomeAssistantClientError('CLIENT_CLOSED', 'connection closed during state refresh')
@@ -487,7 +551,7 @@ export class ReadOnlyHomeAssistantClient {
     if (!this.#isCurrentAttempt(attemptId, binding)) {
       throw new HomeAssistantClientError('CLIENT_CLOSED', 'connection closed during state refresh')
     }
-    this.#applyStateSnapshot(parsedStates, refreshStartSeq)
+    this.#applyStateSnapshot(parsedStates, refreshStartSeq, refreshStartMicros)
     this.#lastStateSyncAt = this.#now().toISOString()
     return this.getAllCachedStates()
   }
@@ -678,6 +742,7 @@ export class ReadOnlyHomeAssistantClient {
         throw new HomeAssistantClientError('CLIENT_CLOSED', 'connection closed during initial sync')
       }
 
+      const syncSnapshotStartMicros = this.#nowMicros()
       const rawStates = await this.#sendCommandOnBinding(
         binding,
         { type: 'get_states' },
@@ -704,7 +769,7 @@ export class ReadOnlyHomeAssistantClient {
       this.#bufferedStateEvents.clear()
       this.#syncingInitialStates = false
 
-      this.#applyStateSnapshot(parsedStates, syncStartSeq)
+      this.#applyStateSnapshot(parsedStates, syncStartSeq, syncSnapshotStartMicros)
 
       for (const item of buffered) {
         if (!this.#isCurrentAttempt(attemptId, binding)) {
@@ -713,7 +778,17 @@ export class ReadOnlyHomeAssistantClient {
             'connection closed during initial sync',
           )
         }
-        this.#applyStateChange(item.entityId, item.newState, item.timeFired)
+        if (item.conflictingStates !== undefined && item.conflictingStates.length >= 2) {
+          for (const conflictingState of item.conflictingStates) {
+            this.#applyStateChange(item.entityId, conflictingState, item.timeFired, {
+              receivedAtMicros: item.receivedAtMicros,
+            })
+          }
+        } else {
+          this.#applyStateChange(item.entityId, item.newState, item.timeFired, {
+            receivedAtMicros: item.receivedAtMicros,
+          })
+        }
       }
 
       if (!this.#isCurrentAttempt(attemptId, binding)) {
@@ -1066,21 +1141,25 @@ export class ReadOnlyHomeAssistantClient {
         if (this.#stateSubscriptionId === undefined || frame.id !== this.#stateSubscriptionId) {
           break
         }
+        const { entity_id: entityId, old_state: oldState, new_state: newState } = frame.event.data
+        // Defense-in-depth: never buffer, cache, emit, or tombstone any event
+        // whose inner new_state or old_state entity_id disagrees with data.entity_id.
+        if (hasMismatchedStateChangedEntityId(entityId, newState, oldState)) {
+          this.#logger.warn('home_assistant.event.entity_id_mismatch')
+          break
+        }
         if (this.#syncingInitialStates) {
           if (this.#syncBufferOverflow) {
             break
           }
-          this.#bufferStateEvent(
-            frame.event.data.entity_id,
-            frame.event.data.new_state,
-            frame.event.time_fired,
-          )
+          this.#bufferStateEvent(entityId, newState, frame.event.time_fired, oldState)
           break
         }
         this.#applyStateChange(
-          frame.event.data.entity_id,
-          frame.event.data.new_state,
+          entityId,
+          newState,
           frame.event.time_fired,
+          oldState !== undefined ? { oldState } : undefined,
         )
         break
       }
@@ -1366,11 +1445,29 @@ export class ReadOnlyHomeAssistantClient {
     this.#pendingCommands.clear()
   }
 
-  #isFutureSkewedMs(ms: number, nowMs: number): boolean {
-    return !Number.isFinite(ms) || ms - nowMs > this.#config.maxFutureSkewSeconds * 1000
+  #dateToEpochMicros(date: Date): bigint | undefined {
+    const ms = date.getTime()
+    if (!Number.isFinite(ms)) {
+      return undefined
+    }
+    return BigInt(Math.trunc(ms)) * 1_000n
   }
 
-  #recordDeletionTombstone(entityId: string, deletedAtMs: number): void {
+  #nowMicros(): bigint {
+    const micros = this.#dateToEpochMicros(this.#now())
+    return micros ?? BigInt(Date.now()) * 1_000n
+  }
+
+  #microsToIsoMillis(micros: bigint): string {
+    const wholeMsBig = micros >= 0n ? micros / 1_000n : (micros - 999n) / 1_000n
+    return new Date(Number(wholeMsBig)).toISOString()
+  }
+
+  #isFutureSkewedMicros(micros: bigint, nowMicros: bigint): boolean {
+    return micros - nowMicros > BigInt(this.#config.maxFutureSkewSeconds) * 1_000_000n
+  }
+
+  #recordDeletionTombstone(entityId: string, deletedAtMicros: bigint): void {
     if (this.#lastDeletedAt.has(entityId)) {
       this.#lastDeletedAt.delete(entityId)
     } else if (this.#lastDeletedAt.size >= this.#maxDeletionTombstones) {
@@ -1379,18 +1476,37 @@ export class ReadOnlyHomeAssistantClient {
         this.#lastDeletedAt.delete(oldestKey)
       }
     }
-    this.#lastDeletedAt.set(entityId, deletedAtMs)
+    this.#lastDeletedAt.set(entityId, deletedAtMicros)
   }
 
-  #bufferStateEvent(entityId: string, newState: HaEntityState | null, timeFired: string): void {
-    const nowMs = this.#now().getTime()
-    const candidateMs =
-      newState !== null ? Date.parse(resolveHaObservedAt(newState)) : Date.parse(timeFired)
-    const candidateFiredMs = Date.parse(timeFired)
-    if (!Number.isFinite(candidateMs) || !Number.isFinite(candidateFiredMs)) {
+  #bufferStateEvent(
+    entityId: string,
+    newState: HaEntityState | null,
+    timeFired: string,
+    oldState?: HaEntityState | null,
+  ): void {
+    if (hasMismatchedStateChangedEntityId(entityId, newState, oldState)) {
       return
     }
-    const candidateFutureSkewed = this.#isFutureSkewedMs(candidateMs, nowMs)
+
+    const receiptMicros = this.#nowMicros()
+    const candFiredParsed = parseIsoUtcMicros(timeFired)
+    const candObservedParsed =
+      newState !== null ? parseIsoUtcMicros(resolveHaObservedAt(newState)) : candFiredParsed
+    const candUpdatedParsed =
+      newState !== null ? parseIsoUtcMicros(newState.last_updated) : candFiredParsed
+    if (
+      candFiredParsed === undefined ||
+      candObservedParsed === undefined ||
+      candUpdatedParsed === undefined
+    ) {
+      return
+    }
+
+    const candidateMicros = candObservedParsed.epochMicros
+    const candidateUpdatedMicros = candUpdatedParsed.epochMicros
+    const candidateFiredMicros = candFiredParsed.epochMicros
+    const candidateFutureSkewed = this.#isFutureSkewedMicros(candidateMicros, receiptMicros)
 
     const existing = this.#bufferedStateEvents.get(entityId)
     if (existing === undefined) {
@@ -1412,31 +1528,62 @@ export class ReadOnlyHomeAssistantClient {
         entityId,
         newState,
         timeFired,
-        ...(!candidateFutureSkewed ? { lastValidMs: candidateMs } : {}),
+        receivedAtMicros: receiptMicros,
+        untrustedFutureSkewAtReceipt: candidateFutureSkewed,
+        ...(!candidateFutureSkewed ? { lastValidMicros: candidateMicros } : {}),
       })
       return
     }
 
-    const existingMs =
+    const existingFiredParsed = parseIsoUtcMicros(existing.timeFired)
+    const existingObservedParsed =
       existing.newState !== null
-        ? Date.parse(resolveHaObservedAt(existing.newState))
-        : Date.parse(existing.timeFired)
-    const existingFiredMs = Date.parse(existing.timeFired)
-    const existingFutureSkewed = this.#isFutureSkewedMs(existingMs, nowMs)
-    const carriedLastValidMs = !candidateFutureSkewed
-      ? Math.max(existing.lastValidMs ?? Number.NEGATIVE_INFINITY, candidateMs)
-      : existing.lastValidMs
+        ? parseIsoUtcMicros(resolveHaObservedAt(existing.newState))
+        : existingFiredParsed
+    const existingUpdatedParsed =
+      existing.newState !== null
+        ? parseIsoUtcMicros(existing.newState.last_updated)
+        : existingFiredParsed
+    if (
+      existingFiredParsed === undefined ||
+      existingObservedParsed === undefined ||
+      existingUpdatedParsed === undefined
+    ) {
+      return
+    }
+
+    const existingMicros = existingObservedParsed.epochMicros
+    const existingUpdatedMicros = existingUpdatedParsed.epochMicros
+    const existingFiredMicros = existingFiredParsed.epochMicros
+    const existingFutureSkewed =
+      existing.untrustedFutureSkewAtReceipt ||
+      this.#isFutureSkewedMicros(existingMicros, receiptMicros)
+    const carriedLastValidMicros = !candidateFutureSkewed
+      ? existing.lastValidMicros === undefined || candidateMicros > existing.lastValidMicros
+        ? candidateMicros
+        : existing.lastValidMicros
+      : existing.lastValidMicros
 
     if (existingFutureSkewed && !candidateFutureSkewed) {
-      if (existing.lastValidMs !== undefined && candidateMs < existing.lastValidMs) {
+      if (
+        existing.newState !== null &&
+        newState !== null &&
+        candidateMicros === existingMicros &&
+        candidateUpdatedMicros === existingUpdatedMicros
+      ) {
+        return
+      }
+      if (existing.lastValidMicros !== undefined && candidateMicros < existing.lastValidMicros) {
         return
       }
       this.#bufferedStateEvents.set(entityId, {
         entityId,
         newState,
         timeFired,
-        ...(carriedLastValidMs !== undefined && Number.isFinite(carriedLastValidMs)
-          ? { lastValidMs: carriedLastValidMs }
+        receivedAtMicros: receiptMicros,
+        untrustedFutureSkewAtReceipt: false,
+        ...(carriedLastValidMicros !== undefined
+          ? { lastValidMicros: carriedLastValidMicros }
           : {}),
       })
       return
@@ -1446,22 +1593,22 @@ export class ReadOnlyHomeAssistantClient {
       entityId,
       newState,
       timeFired,
-      ...(carriedLastValidMs !== undefined && Number.isFinite(carriedLastValidMs)
-        ? { lastValidMs: carriedLastValidMs }
-        : {}),
+      receivedAtMicros: receiptMicros,
+      untrustedFutureSkewAtReceipt: candidateFutureSkewed,
+      ...(carriedLastValidMicros !== undefined ? { lastValidMicros: carriedLastValidMicros } : {}),
     }
 
     if (existing.newState === null) {
       if (newState === null) {
-        if (candidateMs >= existingMs) {
+        if (candidateMicros >= existingMicros) {
           this.#bufferedStateEvents.set(entityId, nextBuffered)
         }
         return
       }
-      if (!candidateFutureSkewed && candidateMs <= existingMs) {
+      if (!candidateFutureSkewed && candidateMicros <= existingMicros) {
         return
       }
-      if (candidateFutureSkewed && candidateFiredMs <= existingFiredMs) {
+      if (candidateFutureSkewed && candidateFiredMicros <= existingFiredMicros) {
         return
       }
       this.#bufferedStateEvents.set(entityId, nextBuffered)
@@ -1469,10 +1616,10 @@ export class ReadOnlyHomeAssistantClient {
     }
 
     if (newState === null) {
-      if (candidateMs < existingMs) {
+      if (candidateMicros < existingMicros) {
         return
       }
-      if (candidateMs === existingMs && candidateFiredMs < existingFiredMs) {
+      if (candidateMicros === existingMicros && candidateFiredMicros < existingFiredMicros) {
         return
       }
       this.#bufferedStateEvents.set(entityId, nextBuffered)
@@ -1480,14 +1627,33 @@ export class ReadOnlyHomeAssistantClient {
     }
 
     const cmp = compareStateOrder(
-      candidateMs,
-      Date.parse(newState.last_updated),
-      candidateFiredMs,
-      existingMs,
-      Date.parse(existing.newState.last_updated),
-      existingFiredMs,
+      candidateMicros,
+      candidateUpdatedMicros,
+      candidateFiredMicros,
+      existingMicros,
+      existingUpdatedMicros,
+      existingFiredMicros,
     )
     if (cmp < 0) {
+      return
+    }
+    if (cmp === 0) {
+      const priorStates = existing.conflictingStates ?? [existing.newState]
+      if (
+        existing.conflictingStates !== undefined ||
+        areHaEntityStatesConflicting(existing.newState, newState)
+      ) {
+        const merged = mergeConflictingTieStates(priorStates, newState)
+        this.#bufferedStateEvents.set(entityId, {
+          ...existing,
+          untrustedFutureSkewAtReceipt:
+            existing.untrustedFutureSkewAtReceipt || candidateFutureSkewed,
+          conflictingStates: merged.states,
+          ...(carriedLastValidMicros !== undefined
+            ? { lastValidMicros: carriedLastValidMicros }
+            : {}),
+        })
+      }
       return
     }
     this.#bufferedStateEvents.set(entityId, nextBuffered)
@@ -1496,96 +1662,147 @@ export class ReadOnlyHomeAssistantClient {
   #tryAcceptStateEntry(
     entityId: string,
     candidateState: HaEntityState,
-    candidateFiredMs: number | undefined,
-    nowMs: number,
+    candidateFiredMicros: bigint | undefined,
+    receiptNowMicros: bigint,
     options: { readonly isSnapshot: boolean; readonly refreshStartSeq?: number },
   ): CachedHaEntityState | undefined {
-    const candObservedAt = resolveHaObservedAt(candidateState)
-    const candObservedMs = Date.parse(candObservedAt)
-    const candUpdatedMs = Date.parse(candidateState.last_updated)
-    if (!Number.isFinite(candObservedMs) || !Number.isFinite(candUpdatedMs)) {
+    // Defense-in-depth: never cache a state entry under a mismatched entity_id.
+    if (candidateState.entity_id !== entityId) {
       return undefined
     }
 
-    const candFutureSkewed = this.#isFutureSkewedMs(candObservedMs, nowMs)
+    const candObservedAt = resolveHaObservedAt(candidateState)
+    const candObservedParsed = parseIsoUtcMicros(candObservedAt)
+    const candUpdatedParsed = parseIsoUtcMicros(candidateState.last_updated)
+    if (candObservedParsed === undefined || candUpdatedParsed === undefined) {
+      return undefined
+    }
 
-    // 1. Check deletion tombstone so older/equal pre-deletion states or stale
-    //    snapshots cannot resurrect an entity deleted at a newer timestamp.
-    const deletedMs = this.#lastDeletedAt.get(entityId)
-    if (deletedMs !== undefined && !this.#isFutureSkewedMs(deletedMs, nowMs)) {
+    const candObservedMicros = candObservedParsed.epochMicros
+    const candUpdatedMicros = candUpdatedParsed.epochMicros
+    const candFutureSkewed = this.#isFutureSkewedMicros(candObservedMicros, receiptNowMicros)
+
+    // 1. Check deletion / snapshot-omission tombstone so older/equal
+    //    pre-deletion or pre-snapshot events cannot resurrect an absent entity.
+    const deletedMicros = this.#lastDeletedAt.get(entityId)
+    if (
+      deletedMicros !== undefined &&
+      !this.#isFutureSkewedMicros(deletedMicros, receiptNowMicros)
+    ) {
       if (!candFutureSkewed) {
-        if (candObservedMs <= deletedMs) {
+        if (candObservedMicros <= deletedMicros) {
+          return undefined
+        }
+        if (candidateFiredMicros !== undefined && candidateFiredMicros <= deletedMicros) {
           return undefined
         }
       } else {
         if (options.isSnapshot) {
           return undefined
         }
-        if (
-          candidateFiredMs !== undefined &&
-          Number.isFinite(candidateFiredMs) &&
-          candidateFiredMs <= deletedMs
-        ) {
+        if (candidateFiredMicros !== undefined && candidateFiredMicros <= deletedMicros) {
           return undefined
         }
       }
     }
 
-    // 2. Check existing cached entry with monotonic timestamp ordering and
-    //    clock-skew recovery.
+    // 2. Check existing cached entry with exact microsecond monotonic ordering,
+    //    receipt-time future-skew preservation, and fail-closed exact ties.
     const existing = this.#stateCache.get(entityId)
     const meta = this.#entityMeta.get(entityId)
     if (existing !== undefined && meta !== undefined) {
-      const existingFutureSkewed = this.#isFutureSkewedMs(meta.observedMs, nowMs)
+      const existingUntrustedFuture =
+        meta.untrustedFutureSkewAtReceipt ||
+        this.#isFutureSkewedMicros(meta.observedMicros, receiptNowMicros)
       const mutatedDuringRefresh =
         options.isSnapshot &&
         options.refreshStartSeq !== undefined &&
         meta.lastMutationSeq > options.refreshStartSeq
 
-      if (existingFutureSkewed && !candFutureSkewed) {
-        // Clock-skew recovery: a valid non-future reading supersedes a
-        // future-skewed cached entry unless it predates the last valid watermark.
-        if (meta.lastValidObservedMs !== undefined) {
+      if (existingUntrustedFuture && !candFutureSkewed) {
+        // Never allow an identical re-read of a previously future-skewed
+        // observation to auto-promote once the local clock catches up.
+        if (
+          candObservedMicros === meta.observedMicros &&
+          candUpdatedMicros === meta.lastUpdatedMicros
+        ) {
+          return undefined
+        }
+        // Clock-skew recovery: genuinely distinct valid non-future evidence
+        // supersedes an untrusted future-skewed entry unless it predates the
+        // last valid watermark.
+        if (meta.lastValidObservedMicros !== undefined) {
           const cmp = compareStateOrder(
-            candObservedMs,
-            candUpdatedMs,
-            candidateFiredMs,
-            meta.lastValidObservedMs,
-            meta.lastValidLastUpdatedMs ?? meta.lastValidObservedMs,
-            meta.lastValidEventFiredMs,
+            candObservedMicros,
+            candUpdatedMicros,
+            candidateFiredMicros,
+            meta.lastValidObservedMicros,
+            meta.lastValidLastUpdatedMicros ?? meta.lastValidObservedMicros,
+            meta.lastValidEventFiredMicros,
           )
           if (cmp < 0 || (mutatedDuringRefresh && cmp <= 0)) {
             return undefined
           }
         }
-      } else if (!existingFutureSkewed && candFutureSkewed) {
+      } else if (!existingUntrustedFuture && candFutureSkewed) {
         // Do not let a delayed snapshot or older event overwrite a valid
         // reading with a future-skewed entry.
         if (mutatedDuringRefresh) {
           return undefined
         }
         if (
-          candidateFiredMs !== undefined &&
-          meta.eventFiredMs !== undefined &&
-          Number.isFinite(candidateFiredMs) &&
-          candidateFiredMs < meta.eventFiredMs
+          candidateFiredMicros !== undefined &&
+          meta.eventFiredMicros !== undefined &&
+          candidateFiredMicros < meta.eventFiredMicros
         ) {
           return undefined
         }
       } else {
-        // Both valid or both future-skewed: enforce strict monotonic ordering.
-        if (existingFutureSkewed && candFutureSkewed && mutatedDuringRefresh) {
+        // Both valid or both future-skewed: enforce strict microsecond ordering.
+        if (existingUntrustedFuture && candFutureSkewed && mutatedDuringRefresh) {
           return undefined
         }
         const cmp = compareStateOrder(
-          candObservedMs,
-          candUpdatedMs,
-          candidateFiredMs,
-          meta.observedMs,
-          meta.lastUpdatedMs,
-          meta.eventFiredMs,
+          candObservedMicros,
+          candUpdatedMicros,
+          candidateFiredMicros,
+          meta.observedMicros,
+          meta.lastUpdatedMicros,
+          meta.eventFiredMicros,
         )
         if (cmp < 0 || (mutatedDuringRefresh && cmp <= 0)) {
+          return undefined
+        }
+        if (cmp === 0) {
+          const priorStates = existing.conflictingTieStates ?? [existing.state]
+          if (
+            existing.conflictingTieAtSameInstant === true ||
+            areHaEntityStatesConflicting(existing.state, candidateState)
+          ) {
+            const merged = mergeConflictingTieStates(priorStates, candidateState)
+            if (existing.conflictingTieAtSameInstant === true && !merged.changed) {
+              return undefined
+            }
+            this.#mutationSeq += 1
+            const conflictedEntry: CachedHaEntityState = Object.freeze({
+              state: existing.state,
+              observedAt: existing.observedAt,
+              receivedAt: this.#microsToIsoMillis(receiptNowMicros),
+              untrustedFutureSkewAtReceipt:
+                existing.untrustedFutureSkewAtReceipt === true || candFutureSkewed,
+              conflictingTieAtSameInstant: true,
+              conflictingTieStates: merged.states,
+            })
+            this.#stateCache.set(entityId, conflictedEntry)
+            this.#entityMeta.set(entityId, {
+              ...meta,
+              lastMutationSeq: this.#mutationSeq,
+              untrustedFutureSkewAtReceipt: meta.untrustedFutureSkewAtReceipt || candFutureSkewed,
+            })
+            return conflictedEntry
+          }
+          // Identical non-conflicting duplicate at exact same microsecond:
+          // leave cache untouched so receipt-time trust metadata is preserved.
           return undefined
         }
       }
@@ -1595,36 +1812,36 @@ export class ReadOnlyHomeAssistantClient {
     const entry: CachedHaEntityState = Object.freeze({
       state: candidateState,
       observedAt: candObservedAt,
-      receivedAt: new Date(nowMs).toISOString(),
+      receivedAt: this.#microsToIsoMillis(receiptNowMicros),
+      untrustedFutureSkewAtReceipt: candFutureSkewed,
     })
     this.#stateCache.set(entityId, entry)
 
-    const prevValidObservedMs = meta?.lastValidObservedMs
-    const prevValidLastUpdatedMs = meta?.lastValidLastUpdatedMs
-    const prevValidEventFiredMs = meta?.lastValidEventFiredMs
+    const prevValidObservedMicros = meta?.lastValidObservedMicros
+    const prevValidLastUpdatedMicros = meta?.lastValidLastUpdatedMicros
+    const prevValidEventFiredMicros = meta?.lastValidEventFiredMicros
     const nextMeta: EntityOrderingMeta = {
       lastMutationSeq: this.#mutationSeq,
-      observedMs: candObservedMs,
-      lastUpdatedMs: candUpdatedMs,
-      ...(candidateFiredMs !== undefined && Number.isFinite(candidateFiredMs)
-        ? { eventFiredMs: candidateFiredMs }
-        : {}),
+      observedMicros: candObservedMicros,
+      lastUpdatedMicros: candUpdatedMicros,
+      untrustedFutureSkewAtReceipt: candFutureSkewed,
+      ...(candidateFiredMicros !== undefined ? { eventFiredMicros: candidateFiredMicros } : {}),
       ...(!candFutureSkewed
         ? {
-            lastValidObservedMs: candObservedMs,
-            lastValidLastUpdatedMs: candUpdatedMs,
-            ...(candidateFiredMs !== undefined && Number.isFinite(candidateFiredMs)
-              ? { lastValidEventFiredMs: candidateFiredMs }
+            lastValidObservedMicros: candObservedMicros,
+            lastValidLastUpdatedMicros: candUpdatedMicros,
+            ...(candidateFiredMicros !== undefined
+              ? { lastValidEventFiredMicros: candidateFiredMicros }
               : {}),
           }
-        : prevValidObservedMs !== undefined
+        : prevValidObservedMicros !== undefined
           ? {
-              lastValidObservedMs: prevValidObservedMs,
-              ...(prevValidLastUpdatedMs !== undefined
-                ? { lastValidLastUpdatedMs: prevValidLastUpdatedMs }
+              lastValidObservedMicros: prevValidObservedMicros,
+              ...(prevValidLastUpdatedMicros !== undefined
+                ? { lastValidLastUpdatedMicros: prevValidLastUpdatedMicros }
                 : {}),
-              ...(prevValidEventFiredMs !== undefined
-                ? { lastValidEventFiredMs: prevValidEventFiredMs }
+              ...(prevValidEventFiredMicros !== undefined
+                ? { lastValidEventFiredMicros: prevValidEventFiredMicros }
                 : {}),
             }
           : {}),
@@ -1635,9 +1852,9 @@ export class ReadOnlyHomeAssistantClient {
       this.#lastDeletedAt.delete(entityId)
       if (isKnownPhysicalHaState(candidateState.state)) {
         const prevLastKnown = this.#lastKnownObservedAt.get(entityId)
-        const prevLastKnownMs =
-          prevLastKnown !== undefined ? Date.parse(prevLastKnown) : Number.NEGATIVE_INFINITY
-        if (!Number.isFinite(prevLastKnownMs) || candObservedMs >= prevLastKnownMs) {
+        const prevLastKnownMicros =
+          prevLastKnown !== undefined ? parseIsoUtcMicros(prevLastKnown)?.epochMicros : undefined
+        if (prevLastKnownMicros === undefined || candObservedMicros >= prevLastKnownMicros) {
           this.#lastKnownObservedAt.set(entityId, candObservedAt)
         }
       }
@@ -1646,13 +1863,19 @@ export class ReadOnlyHomeAssistantClient {
     return entry
   }
 
-  #applyStateSnapshot(states: readonly HaEntityState[], refreshStartSeq: number): void {
-    const nowMs = this.#now().getTime()
+  #applyStateSnapshot(
+    states: readonly HaEntityState[],
+    refreshStartSeq: number,
+    refreshStartMicros: bigint,
+  ): void {
+    const nowMicros = this.#nowMicros()
+    const clampedRefreshStartMicros =
+      refreshStartMicros <= nowMicros ? refreshStartMicros : nowMicros
     const snapshotIds = new Set<string>()
 
     for (const state of states) {
       snapshotIds.add(state.entity_id)
-      this.#tryAcceptStateEntry(state.entity_id, state, undefined, nowMs, {
+      this.#tryAcceptStateEntry(state.entity_id, state, undefined, nowMicros, {
         isSnapshot: true,
         refreshStartSeq,
       })
@@ -1660,56 +1883,105 @@ export class ReadOnlyHomeAssistantClient {
 
     // Remove entities genuinely absent from the authoritative snapshot only if
     // they were NOT created or updated by a live event while `get_states` was
-    // in flight.
+    // in flight, and record an omission watermark so delayed pre-snapshot
+    // events cannot resurrect the absent entity.
     for (const entityId of Array.from(this.#stateCache.keys())) {
       if (snapshotIds.has(entityId)) {
         continue
       }
       const meta = this.#entityMeta.get(entityId)
       if (meta === undefined || meta.lastMutationSeq <= refreshStartSeq) {
+        this.#mutationSeq += 1
         this.#stateCache.delete(entityId)
         this.#entityMeta.delete(entityId)
+
+        let omissionWatermarkMicros = clampedRefreshStartMicros
+        if (
+          meta?.lastValidObservedMicros !== undefined &&
+          meta.lastValidObservedMicros > omissionWatermarkMicros
+        ) {
+          omissionWatermarkMicros = meta.lastValidObservedMicros
+        }
+        if (
+          meta !== undefined &&
+          !meta.untrustedFutureSkewAtReceipt &&
+          !this.#isFutureSkewedMicros(meta.observedMicros, nowMicros) &&
+          meta.observedMicros > omissionWatermarkMicros
+        ) {
+          omissionWatermarkMicros = meta.observedMicros
+        }
+        const prevDeletedMicros = this.#lastDeletedAt.get(entityId)
+        if (
+          prevDeletedMicros !== undefined &&
+          !this.#isFutureSkewedMicros(prevDeletedMicros, nowMicros) &&
+          prevDeletedMicros > omissionWatermarkMicros
+        ) {
+          omissionWatermarkMicros = prevDeletedMicros
+        }
+        this.#recordDeletionTombstone(entityId, omissionWatermarkMicros)
       }
     }
   }
 
-  #applyStateChange(entityId: string, newState: HaEntityState | null, timeFired: string): void {
-    const nowMs = this.#now().getTime()
+  #applyStateChange(
+    entityId: string,
+    newState: HaEntityState | null,
+    timeFired: string,
+    options?: {
+      readonly receivedAtMicros?: bigint
+      readonly oldState?: HaEntityState | null
+    },
+  ): void {
+    if (hasMismatchedStateChangedEntityId(entityId, newState, options?.oldState)) {
+      return
+    }
+
+    const receiptNowMicros = options?.receivedAtMicros ?? this.#nowMicros()
     const previous = this.#stateCache.get(entityId)
     let current: CachedHaEntityState | undefined
 
     if (newState === null) {
-      const deletionMs = Date.parse(timeFired)
-      if (!Number.isFinite(deletionMs)) {
+      const deletionParsed = parseIsoUtcMicros(timeFired)
+      if (deletionParsed === undefined) {
         return
       }
-      const deletionFutureSkewed = this.#isFutureSkewedMs(deletionMs, nowMs)
+      const deletionMicros = deletionParsed.epochMicros
+      const deletionFutureSkewed = this.#isFutureSkewedMicros(deletionMicros, receiptNowMicros)
       const meta = this.#entityMeta.get(entityId)
 
       if (previous !== undefined && meta !== undefined) {
-        const existingFutureSkewed = this.#isFutureSkewedMs(meta.observedMs, nowMs)
-        if (!existingFutureSkewed) {
-          if (deletionMs < meta.observedMs) {
+        const existingUntrustedFuture =
+          meta.untrustedFutureSkewAtReceipt ||
+          this.#isFutureSkewedMicros(meta.observedMicros, receiptNowMicros)
+        if (!existingUntrustedFuture) {
+          if (deletionMicros < meta.observedMicros) {
             return
           }
           if (
-            deletionMs === meta.observedMs &&
-            meta.eventFiredMs !== undefined &&
-            deletionMs < meta.eventFiredMs
+            deletionMicros === meta.observedMicros &&
+            meta.eventFiredMicros !== undefined &&
+            deletionMicros < meta.eventFiredMicros
           ) {
             return
           }
         } else if (!deletionFutureSkewed) {
-          if (meta.lastValidObservedMs !== undefined && deletionMs < meta.lastValidObservedMs) {
+          if (
+            meta.lastValidObservedMicros !== undefined &&
+            deletionMicros < meta.lastValidObservedMicros
+          ) {
             return
           }
-        } else if (deletionMs < meta.observedMs) {
+        } else if (deletionMicros < meta.observedMicros) {
           return
         }
       }
 
-      const prevDeletedMs = this.#lastDeletedAt.get(entityId)
-      if (previous === undefined && prevDeletedMs !== undefined && deletionMs <= prevDeletedMs) {
+      const prevDeletedMicros = this.#lastDeletedAt.get(entityId)
+      if (
+        previous === undefined &&
+        prevDeletedMicros !== undefined &&
+        deletionMicros <= prevDeletedMicros
+      ) {
         return
       }
 
@@ -1717,21 +1989,32 @@ export class ReadOnlyHomeAssistantClient {
       this.#stateCache.delete(entityId)
       this.#entityMeta.delete(entityId)
 
-      const clampedTombstoneMs = deletionFutureSkewed
-        ? Math.max(
-            meta?.lastValidObservedMs ?? Number.NEGATIVE_INFINITY,
-            prevDeletedMs ?? Number.NEGATIVE_INFINITY,
-            nowMs,
-          )
-        : Math.max(prevDeletedMs ?? Number.NEGATIVE_INFINITY, deletionMs)
-      this.#recordDeletionTombstone(entityId, clampedTombstoneMs)
+      let clampedTombstoneMicros: bigint
+      if (deletionFutureSkewed) {
+        clampedTombstoneMicros = receiptNowMicros
+        if (
+          meta?.lastValidObservedMicros !== undefined &&
+          meta.lastValidObservedMicros > clampedTombstoneMicros
+        ) {
+          clampedTombstoneMicros = meta.lastValidObservedMicros
+        }
+        if (prevDeletedMicros !== undefined && prevDeletedMicros > clampedTombstoneMicros) {
+          clampedTombstoneMicros = prevDeletedMicros
+        }
+      } else {
+        clampedTombstoneMicros =
+          prevDeletedMicros !== undefined && prevDeletedMicros > deletionMicros
+            ? prevDeletedMicros
+            : deletionMicros
+      }
+      this.#recordDeletionTombstone(entityId, clampedTombstoneMicros)
     } else {
-      const candidateFiredMs = Date.parse(timeFired)
+      const candidateFiredParsed = parseIsoUtcMicros(timeFired)
       current = this.#tryAcceptStateEntry(
         entityId,
         newState,
-        Number.isFinite(candidateFiredMs) ? candidateFiredMs : undefined,
-        nowMs,
+        candidateFiredParsed?.epochMicros,
+        receiptNowMicros,
         { isSnapshot: false },
       )
       if (current === undefined) {

@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  HA_READONLY_REGISTRY_SOURCE,
+  toSubstrateRegistrySnapshot,
+} from '../home-assistant/registry-bridge.js'
+import {
   detectTopologyDrift,
   parseSubstrateRegistrySnapshot,
   SubstrateRegistrySnapshotSchema,
@@ -226,5 +230,87 @@ describe('offline topology registry drift detection (issue #30)', () => {
     }
     const dedupReport = detectTopologyDrift(SINGLE_GARAGE_HOUSEHOLD_TOPOLOGY, unparsedDupSnapshot)
     expect(dedupReport.summary.by_kind.unmapped_sensitive_entity).toBe(1)
+  })
+
+  it('converts camelCase HaRegistrySnapshot cleanly via toSubstrateRegistrySnapshot()', () => {
+    const converted = toSubstrateRegistrySnapshot(
+      {
+        fetchedAt: '2026-12-28T12:00:00.000Z',
+        areas: [{ areaId: 'ha_area_garage', name: 'Garage', aliases: ['Car Bay'], labels: [] }],
+        devices: [
+          {
+            id: 'ha_dev_garage_main',
+            areaId: 'ha_area_garage',
+            name: 'Hardware Name',
+            nameByUser: 'My Garage Opener',
+            disabledBy: 'user',
+            labels: [],
+          },
+          {
+            id: 'ha_dev_unnamed',
+            labels: [],
+          },
+        ],
+        entities: [
+          {
+            entityId: 'cover.main_garage_door',
+            deviceId: 'ha_dev_garage_main',
+            areaId: 'ha_area_garage',
+            name: 'Main Garage Door',
+            hidden: true,
+            labels: ['perimeter'],
+          },
+          {
+            entityId: 'light.living_room_lamp',
+            hidden: false,
+            labels: [],
+          },
+        ],
+      },
+      { source: 'custom-ha-source' },
+    )
+
+    expect(converted.captured_at).toBe('2026-12-28T12:00:00.000Z')
+    expect(converted.source).toBe('custom-ha-source')
+    expect(converted.areas).toEqual([{ area_id: 'ha_area_garage', name: 'Garage' }])
+    expect(converted.devices).toEqual([
+      {
+        device_id: 'ha_dev_garage_main',
+        name: 'My Garage Opener',
+        area_id: 'ha_area_garage',
+        disabled_by: 'user',
+      },
+      {
+        device_id: 'ha_dev_unnamed',
+        name: 'ha_dev_unnamed',
+        area_id: null,
+        disabled_by: null,
+      },
+    ])
+    expect(converted.entities).toEqual([
+      {
+        entity_id: 'cover.main_garage_door',
+        device_id: 'ha_dev_garage_main',
+        area_id: 'ha_area_garage',
+        disabled_by: null,
+        hidden_by: 'user',
+        name: 'Main Garage Door',
+      },
+      {
+        entity_id: 'light.living_room_lamp',
+        device_id: null,
+        area_id: null,
+        disabled_by: null,
+        hidden_by: null,
+      },
+    ])
+
+    const defaultSourceSnapshot = toSubstrateRegistrySnapshot({
+      fetchedAt: '2026-12-28T12:00:00.000Z',
+      areas: [],
+      devices: [],
+      entities: [],
+    })
+    expect(defaultSourceSnapshot.source).toBe(HA_READONLY_REGISTRY_SOURCE)
   })
 })
