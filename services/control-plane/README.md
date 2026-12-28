@@ -48,6 +48,55 @@ Household control plane.
 | Authorization Port | `src/authorization/` | Separate module; versioned offline OpenFGA `schema 1.1` household model (`household-model.fga` `1.0.0`), strict DSL validator, contract-aligned `HouseholdAuthorizationPort` rejecting payloads/commands, deterministic reference tuple evaluator, and typed audit integration (issue #33); default bootstrap remains fail-closed (`FailClosedAuthorizationPort` + `FailClosedHouseholdAuthorizationPort`) until U1/U8/U9 |
 | Audit & Outage Buffering | `src/audit/` | Separate contract from logging; backward-compatible `InMemoryAuditPort` plus typed `@secure-home/events` builders, redaction-by-construction, causal correlation traces, and fail-closed local outage-buffered sink (`BufferedHouseholdAuditSink`) until U11 (issue #34) |
 | Household Topology | `src/topology/` | Strict Zod canonical topology schema, mandatory sensitivity floors, zero-fuzzy deterministic resolver, and offline substrate registry drift detection (issue #30) |
+| Governed Garage-Door API | `src/garage-api/` | Exposes strictly `GET /v1/garage/doors/{doorId}/state` (`GetGarageDoorState`, `mcp.eligible: false`), composing `#32` identity, `#33` OpenFGA authz, `#30` canonical topology, `#29`/`#31` read-only state normalization, and `#34` outage-buffered audit; default bootstrap fails closed (issue #35) |
+
+### Governed Garage-Door State API (`src/garage-api/`)
+
+GitHub issue #35 implements the first governed read-only product endpoint in
+[`src/garage-api/`](src/garage-api/README.md), exposing strictly
+`GET /v1/garage/doors/{doorId}/state` aligned with `GetGarageDoorState` in
+[`@secure-home/api-contracts`](../../packages/api-contracts/) (`mcp.eligible:
+false`, zero convenience alias endpoints, zero actuation endpoints):
+
+- **Strict 5-step fail-closed pipeline (`garage-door-api.service.ts`, `garage-door.controller.ts`):**
+  Enforces correlation and B3 authentication + spoofing header rejection (#32),
+  single-source Zod contract validation via `validateOperationInput` /
+  `validateOperationResponse` (rejecting query parameters, aliases, and raw HA
+  entity IDs with `400 validation.invalid_input`), canonical-ID-only topology
+  binding (#30) + OpenFGA relationship authorization BEFORE any sensor read and
+  WITHOUT disclosing resource existence (`403` indistinguishable across existing,
+  nonexistent, and non-garage IDs; `503` on PDP `unavailable` / `model_mismatch`),
+  strictly post-permit normalized state reads preserving all 4 Track 2
+  state-integrity invariants (#29/#31), and causally chained `HouseholdAuditTrace`
+  emission (`household.authn.*` → `household.authz.decided` →
+  `household.state.read` / `household.degraded.refused` /
+  `household.authz.binding_failure`) with `audit.buffered` warning propagation
+  and fail-closed `503` on `AuditBufferOverflowError` (#34).
+- **Default bootstrap compatibility & opt-in governed composition (`garage-api.module.ts`):**
+  Default `ControlPlaneModule` / `createControlPlaneApp()` remains strictly
+  fail-closed (zero sockets, zero secrets, `UnconfiguredIdentityBoundary` → `503`),
+  while `GarageApiModule.forGoverned(...)`, `createGovernedControlPlaneApp(...)`,
+  and `startGovernedControlPlane(...)` wire the full offline stack.
+- **Self-contained offline HTTP demonstration (`garage-http-demo.ts`):**
+  Starts a real loopback NestJS/Fastify server (`127.0.0.1:0`) and exercises
+  real HTTP (`fetch`) calls across all physical states, staleness, sensor
+  faults/conflicts, disconnect/reconnect recovery, two independent doors, authn
+  & spoofing rejections, non-disclosing authz/delegation denials, PDP outages,
+  audit outage buffering/overflow/FIFO replay, and canonical-ID/query rejections
+  with zero-read counters and causal audit-trace verification.
+
+Run the offline HTTP demonstration from a clean worktree:
+
+```sh
+pnpm --filter @secure-home/control-plane... run build
+pnpm --filter @secure-home/control-plane run demo:garage-http
+# or JSON output:
+node services/control-plane/dist/garage-api/garage-http-demo.js --json
+```
+
+See [`src/garage-api/README.md`](src/garage-api/README.md) and
+[`openspec/changes/garage-door-state-api/proposal.md`](../../openspec/changes/garage-door-state-api/proposal.md)
+for details.
 
 ### Offline Household Authorization Model & Port (`src/authorization/`)
 

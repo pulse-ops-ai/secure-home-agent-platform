@@ -1,0 +1,800 @@
+/**
+ * Governed read-only `GET /v1/garage/doors/{doorId}/state` request pipeline
+ * (GitHub Issue #35, ADR-0004, ADR-0005, ADR-0008, ADR-0009, ADR-0012).
+ *
+ * Strictly enforces the fail-closed 5-step pipeline on every request:
+ *   Step A — Correlation + B3 authentication + spoofing header rejection + authn audit
+ *   Step B — Contract input validation via `@secure-home/api-contracts` (`GetGarageDoorState`)
+ *   Step C — Canonical resource binding + OpenFGA relationship authorization BEFORE any sensor read
+ *            and WITHOUT disclosing resource existence to unauthorized callers
+ *   Step D — Canonical-ID-only normalized garage-door state read (strictly after `permit` & binding check)
+ *   Step E — `household.state.read` audit emission, `audit.buffered` warning propagation,
+ *            fail-closed `AuditBufferOverflowError` handling, and response contract validation.
+ */
+import { Inject, Injectable, Optional } from '@nestjs/common'
+import {
+  GetGarageDoorState,
+  validateOperationInput,
+  validateOperationResponse,
+  type RawOperationInput,
+} from '@secure-home/api-contracts'
+import {
+  AUTHORIZATION_DECISION_REQUEST_ID,
+  AUTHORIZATION_DECISION_REQUEST_VERSION,
+  type AuthorizationDecisionRequestT,
+  type AuthorizationDecisionT,
+  type AuthorizationReasonCodeT,
+  type CorrelationContextT,
+  type CorrelationIdT,
+  type GarageDoorStateResourceResponseT,
+  type HouseholdPrincipalT,
+  type HouseholdResourceRefT,
+  type PlatformResourceIdT,
+  type ProblemFieldErrorT,
+  type ResponseWarningT,
+} from '@secure-home/contracts'
+import {
+  createBindingFailureProblem,
+  createDegradedRefusalProblem,
+  createDeniedProblem,
+  createProblemDetails,
+  createValidationProblem,
+} from '@secure-home/errors'
+import { type HouseholdAuditEventT } from '@secure-home/events'
+import { type RequestContext, type StructuredLogger } from '@secure-home/logging'
+
+import {
+  AuditBufferOverflowError,
+  AuditSinkUnavailableError,
+  createHouseholdPrincipal,
+  createUnauthenticatedPrincipal,
+  HOUSEHOLD_AUDIT_TOKENS,
+  HouseholdAuditEventFactory,
+  type AuditRecordResult,
+  type HouseholdAuditSink,
+  type HouseholdAuditTrace,
+} from '../audit/index.js'
+import {
+  FailClosedHouseholdAuthorizationPort,
+  isHouseholdAuthorizationIndeterminate,
+  isHouseholdAuthorizationPermit,
+  type HouseholdAuthorizationPort,
+} from '../authorization/index.js'
+import {
+  buildGarageDoorStateResourceResponse,
+  GARAGE_DOOR_CAPABILITY_CLASS,
+  type GarageDoorStateService,
+} from '../household-state/index.js'
+import { stripQueryString } from '../http/index.js'
+import {
+  authenticationFailureToProblemDetails,
+  resolveCallerCorrelationContext,
+  type HeaderMap,
+  type IdentityBoundaryPort,
+} from '../identity/index.js'
+import { CONTROL_PLANE_TOKENS } from '../tokens.js'
+import { PUBLIC_RESOURCE_NOT_FOUND_DETAIL } from '../topology/index.js'
+import {
+  GARAGE_API_TOKENS,
+  type GarageApiAuditTraceRegistry,
+  GarageApiProblemException,
+} from './tokens.js'
+
+const RAW_SUBSTRATE_ENTITY_ID_RE = /^[a-z][a-z0-9_]*\.[a-z0-9_]+$/
+
+const IDENTITY_BOUNDARY_DEPENDENCY = 'identity-boundary'
+const HOUSEHOLD_STATE_BOUNDARY_DEPENDENCY = 'household-state-boundary'
+
+const UNIFORM_AUTHZ_DENIED_DETAIL = 'Authorization policy denied the requested household read.'
+const UNIFORM_DELEGATION_DENIED_DETAIL = 'Authorization policy denied the delegated household read.'
+
+export interface HandleGetGarageDoorStateInput {
+  readonly rawDoorId: unknown
+  readonly rawUrl: string
+  readonly query: unknown
+  readonly body?: unknown
+  readonly headers: HeaderMap
+  readonly remoteAddress?: string
+  readonly requestContext?: RequestContext
+}
+
+export interface HandleGetGarageDoorStateResult {
+  readonly status: 200
+  readonly body: GarageDoorStateResourceResponseT
+  readonly correlationId: CorrelationIdT
+  readonly requestId: CorrelationIdT
+  readonly causationId: CorrelationIdT
+}
+
+function hasUnexpectedQueryParameters(rawUrl: string, query: unknown): boolean {
+  if (rawUrl.includes('?')) {
+    return true
+  }
+  if (typeof query === 'object' && query !== null && !Array.isArray(query)) {
+    return Object.keys(query as Record<string, unknown>).length > 0
+  }
+  return query !== undefined
+}
+
+function isDelegationDenialReason(reasonCode: AuthorizationReasonCodeT): boolean {
+  return (
+    reasonCode === 'delegation_missing' ||
+    reasonCode === 'delegation_denied' ||
+    reasonCode === 'autonomous_not_permitted'
+  )
+}
+
+@Injectable()
+export class GarageDoorApiService {
+  readonly #identityBoundary: IdentityBoundaryPort
+  readonly #authorizationPort: HouseholdAuthorizationPort
+  readonly #auditSink: HouseholdAuditSink
+  readonly #logger: StructuredLogger
+  readonly #garageDoorStateService: GarageDoorStateService | undefined
+  readonly #traceRegistry: GarageApiAuditTraceRegistry | undefined
+  readonly #auditEventFactory: HouseholdAuditEventFactory
+  readonly #clock: () => Date
+
+  public constructor(
+    @Inject(CONTROL_PLANE_TOKENS.identityBoundary) identityBoundary: IdentityBoundaryPort,
+    @Inject(CONTROL_PLANE_TOKENS.householdAuthorizationPort)
+    authorizationPort: HouseholdAuthorizationPort,
+    @Inject(HOUSEHOLD_AUDIT_TOKENS.sink) auditSink: HouseholdAuditSink,
+    @Inject(CONTROL_PLANE_TOKENS.logger) logger: StructuredLogger,
+    @Optional()
+    @Inject(GARAGE_API_TOKENS.garageDoorStateService)
+    garageDoorStateService?: GarageDoorStateService,
+    @Optional()
+    @Inject(GARAGE_API_TOKENS.traceRegistry)
+    traceRegistry?: GarageApiAuditTraceRegistry,
+    @Optional()
+    @Inject(GARAGE_API_TOKENS.auditEventFactory)
+    auditEventFactory?: HouseholdAuditEventFactory,
+    @Optional()
+    @Inject(GARAGE_API_TOKENS.clock)
+    clock?: () => Date,
+  ) {
+    this.#identityBoundary = identityBoundary
+    this.#authorizationPort = authorizationPort
+    this.#auditSink = auditSink
+    this.#logger = logger.child({ component: 'garage-api' })
+    this.#garageDoorStateService = garageDoorStateService
+    this.#traceRegistry = traceRegistry
+    this.#clock = clock ?? (() => new Date())
+    this.#auditEventFactory =
+      auditEventFactory ?? new HouseholdAuditEventFactory({ clock: this.#clock })
+  }
+
+  async #recordAuditOrFailClosed(
+    event: HouseholdAuditEventT,
+    correlation: CorrelationContextT,
+    instance: string,
+    onBuffered?: (warning: ResponseWarningT) => void,
+  ): Promise<AuditRecordResult> {
+    try {
+      const result = await this.#auditSink.record(event)
+      if (result.status === 'buffered') {
+        onBuffered?.(result.responseWarning)
+      }
+      return result
+    } catch (error: unknown) {
+      this.#rethrowAuditOutageAs503(error, correlation, instance)
+      throw error
+    }
+  }
+
+  #rethrowAuditOutageAs503(
+    error: unknown,
+    correlation: CorrelationContextT,
+    instance: string,
+  ): void {
+    if (error instanceof AuditBufferOverflowError || error instanceof AuditSinkUnavailableError) {
+      throw new GarageApiProblemException(
+        createDegradedRefusalProblem({
+          declaredClass: GetGarageDoorState.degradedMode.class,
+          unavailableDependency: error.dependency,
+          detail:
+            'Household audit sink is unavailable and local outage buffer capacity is exhausted; refusing to proceed without durable audit.',
+          requestId: correlation.request_id,
+          correlationId: correlation.correlation_id,
+          instance,
+        }),
+      )
+    }
+  }
+
+  #resolveFallbackAuthzAudit(
+    trace: HouseholdAuditTrace,
+    decision: AuthorizationDecisionT,
+    resource: HouseholdResourceRefT,
+    correlation: CorrelationContextT,
+    instance: string,
+    onBuffered: (warning: ResponseWarningT) => void,
+  ): Promise<AuditRecordResult> {
+    const outcome =
+      decision.verdict === 'permit'
+        ? 'permitted'
+        : decision.verdict === 'deny'
+          ? 'denied'
+          : 'indeterminate'
+    const unavailableDependency =
+      decision.verdict === 'permit' ? undefined : decision.unavailable_dependency
+    const event = trace.authzDecided({
+      boundary: 'policy_decision_point',
+      outcome,
+      decidingControl: decision.deciding_control,
+      reasonCode: decision.reason_code,
+      decisionId: decision.decision_id,
+      action: GetGarageDoorState.capability,
+      resource,
+      occurredAt: decision.decided_at,
+      ...(decision.policy_model_version !== undefined
+        ? { policyModelVersion: decision.policy_model_version }
+        : {}),
+      ...(unavailableDependency !== undefined ? { unavailableDependency } : {}),
+    })
+    return this.#recordAuditOrFailClosed(event, correlation, instance, onBuffered)
+  }
+
+  public async handleGetGarageDoorState(
+    input: HandleGetGarageDoorStateInput,
+  ): Promise<HandleGetGarageDoorStateResult> {
+    const instance = stripQueryString(input.rawUrl.length > 0 ? input.rawUrl : '/')
+
+    // -----------------------------------------------------------------------
+    // Step A — Correlation + B3 Authentication + Spoofing Protection + Audit
+    // -----------------------------------------------------------------------
+    const initialCorrelation = resolveCallerCorrelationContext({
+      headers: input.headers,
+      correlationId: input.requestContext?.correlationId ?? '',
+      ...(input.requestContext?.requestId !== undefined
+        ? { requestId: input.requestContext.requestId }
+        : {}),
+      ...(input.requestContext?.causationId !== undefined
+        ? { causationId: input.requestContext.causationId }
+        : {}),
+      instance,
+    })
+
+    const identityOutcome = await this.#identityBoundary.verifyCallerIdentity({
+      headers: input.headers,
+      ...(input.remoteAddress !== undefined ? { remoteAddress: input.remoteAddress } : {}),
+      correlationId: initialCorrelation.correlation_id,
+      requestId: initialCorrelation.request_id,
+      ...(initialCorrelation.causation_id !== undefined
+        ? { causationId: initialCorrelation.causation_id }
+        : {}),
+      instance,
+    })
+
+    if (identityOutcome.outcome === 'unauthenticated') {
+      const correlation = identityOutcome.correlation ?? initialCorrelation
+      const unauthenticatedPrincipal = createUnauthenticatedPrincipal('user')
+
+      if (identityOutcome.reasonCode === 'IDENTITY_BOUNDARY_NOT_CONFIGURED') {
+        const failedEvent = this.#auditEventFactory.buildAuthnFailed({
+          boundary: 'control_plane',
+          requestId: correlation.request_id,
+          correlationId: correlation.correlation_id,
+          ...(correlation.causation_id !== undefined
+            ? { causationId: correlation.causation_id }
+            : {}),
+          principal: unauthenticatedPrincipal,
+          reasonCode: 'dependency_unavailable',
+          unavailableDependency: IDENTITY_BOUNDARY_DEPENDENCY,
+        })
+        await this.#recordAuditOrFailClosed(failedEvent, correlation, instance)
+
+        throw new GarageApiProblemException(
+          createDegradedRefusalProblem({
+            declaredClass: GetGarageDoorState.degradedMode.class,
+            decidingControl: 'authentication',
+            unavailableDependency: IDENTITY_BOUNDARY_DEPENDENCY,
+            detail: 'Identity verification boundary is not configured; failing closed.',
+            requestId: correlation.request_id,
+            correlationId: correlation.correlation_id,
+            instance,
+          }),
+        )
+      }
+
+      const authnReasonCode: AuthorizationReasonCodeT =
+        identityOutcome.problemCode === 'authentication.expired'
+          ? 'credential_expired'
+          : 'authentication_invalid'
+
+      const failedEvent = this.#auditEventFactory.buildAuthnFailed({
+        boundary: 'control_plane',
+        requestId: correlation.request_id,
+        correlationId: correlation.correlation_id,
+        ...(correlation.causation_id !== undefined
+          ? { causationId: correlation.causation_id }
+          : {}),
+        principal: unauthenticatedPrincipal,
+        reasonCode: authnReasonCode,
+      })
+      await this.#recordAuditOrFailClosed(failedEvent, correlation, instance)
+
+      const problem =
+        identityOutcome.problem ??
+        authenticationFailureToProblemDetails(identityOutcome, {
+          instance,
+          requestId: correlation.request_id,
+          correlationId: correlation.correlation_id,
+        })
+      throw new GarageApiProblemException(problem)
+    }
+
+    const correlation = identityOutcome.correlation ?? initialCorrelation
+    const principal: HouseholdPrincipalT =
+      identityOutcome.principal ??
+      createHouseholdPrincipal({
+        subjectId: identityOutcome.principalSub,
+        principalType: identityOutcome.principalType,
+        actorAttribution: identityOutcome.actor.kind,
+        ...(identityOutcome.actor.kind === 'delegated'
+          ? { delegatedActor: identityOutcome.actor.sub }
+          : {}),
+      })
+
+    const trace = this.#auditEventFactory.startTrace({
+      requestId: correlation.request_id,
+      correlationId: correlation.correlation_id,
+      ...(correlation.causation_id !== undefined
+        ? { initialCausationId: correlation.causation_id }
+        : {}),
+      principal,
+    })
+
+    let auditBufferedWarning: ResponseWarningT | undefined
+    const recordBufferedWarning = (warning: ResponseWarningT): void => {
+      auditBufferedWarning = warning
+    }
+
+    const authnSucceededEvent = trace.authnSucceeded({ boundary: 'control_plane' })
+    await this.#recordAuditOrFailClosed(
+      authnSucceededEvent,
+      correlation,
+      instance,
+      recordBufferedWarning,
+    )
+
+    // -----------------------------------------------------------------------
+    // Step B — Contract Input Validation (Fail-Closed, ZERO topology/HA reads)
+    // -----------------------------------------------------------------------
+    const hasQuery = hasUnexpectedQueryParameters(input.rawUrl, input.query)
+    const rawOperationInput: RawOperationInput = {
+      params: { doorId: input.rawDoorId },
+      ...(hasQuery ? { query: input.query ?? {} } : {}),
+      ...(input.body !== undefined ? { body: input.body } : {}),
+    }
+
+    const problemCorrelation = {
+      requestId: correlation.request_id,
+      correlationId: correlation.correlation_id,
+      instance,
+    } as const
+
+    const inputValidation = validateOperationInput(
+      GetGarageDoorState,
+      rawOperationInput,
+      problemCorrelation,
+    )
+
+    const isRawSubstrateId =
+      typeof input.rawDoorId === 'string' && RAW_SUBSTRATE_ENTITY_ID_RE.test(input.rawDoorId)
+
+    if (!inputValidation.ok) {
+      if (
+        isRawSubstrateId &&
+        !(inputValidation.problem.field_errors ?? []).some((fe) => fe.path === 'params.doorId')
+      ) {
+        const combinedFieldErrors: ProblemFieldErrorT[] = [
+          ...(inputValidation.problem.field_errors ?? []),
+          {
+            path: 'params.doorId',
+            code: 'invalid_format',
+            message:
+              'doorId must be a canonical provider-neutral platform resource identifier, not a raw device-substrate entity identifier.',
+          },
+        ]
+        throw new GarageApiProblemException(
+          createValidationProblem(
+            inputValidation.problem.detail,
+            combinedFieldErrors,
+            problemCorrelation,
+          ),
+        )
+      }
+      throw new GarageApiProblemException(inputValidation.problem)
+    }
+
+    if (isRawSubstrateId) {
+      throw new GarageApiProblemException(
+        createValidationProblem(
+          `Request failed contract validation for operation "${GetGarageDoorState.operationId}".`,
+          [
+            {
+              path: 'params.doorId',
+              code: 'invalid_format',
+              message:
+                'doorId must be a canonical provider-neutral platform resource identifier, not a raw device-substrate entity identifier.',
+            },
+          ],
+          problemCorrelation,
+        ),
+      )
+    }
+
+    const doorId: PlatformResourceIdT = inputValidation.value.params.doorId
+
+    // -----------------------------------------------------------------------
+    // Step C — Canonical Resource Binding + Authorization BEFORE Sensor Read
+    //          (NEVER return 404 before authorization!)
+    // -----------------------------------------------------------------------
+    const canonicalBinding =
+      this.#garageDoorStateService !== undefined
+        ? this.#garageDoorStateService.findCanonicalGarageDoor(doorId)
+        : undefined
+
+    const authzResource: HouseholdResourceRefT =
+      canonicalBinding !== undefined
+        ? canonicalBinding.resource
+        : Object.freeze({
+            kind: 'device',
+            id: doorId,
+            sensitivity: GetGarageDoorState.sensitivity,
+            capability_class: GARAGE_DOOR_CAPABILITY_CLASS,
+          })
+
+    const authzRequest: AuthorizationDecisionRequestT = {
+      contract_id: AUTHORIZATION_DECISION_REQUEST_ID,
+      contract_version: AUTHORIZATION_DECISION_REQUEST_VERSION,
+      principal,
+      action: GetGarageDoorState.capability,
+      resource: authzResource,
+      correlation: {
+        request_id: correlation.request_id,
+        correlation_id: correlation.correlation_id,
+        ...(trace.currentCausationId !== undefined
+          ? { causation_id: trace.currentCausationId }
+          : {}),
+      },
+      requested_at: this.#clock().toISOString(),
+    }
+
+    const registration = this.#traceRegistry?.register(
+      correlation.request_id,
+      trace,
+      (result: AuditRecordResult) => {
+        if (result.status === 'buffered') {
+          recordBufferedWarning(result.responseWarning)
+        }
+      },
+    )
+
+    let decision: AuthorizationDecisionT
+    try {
+      decision = await this.#authorizationPort.authorize(authzRequest)
+    } catch (error: unknown) {
+      this.#rethrowAuditOutageAs503(error, correlation, instance)
+      throw error
+    } finally {
+      registration?.unregister()
+    }
+
+    const authzAlreadyRecordedOnTrace = registration?.wasAuthzRecorded() === true
+    if (
+      !authzAlreadyRecordedOnTrace &&
+      !(this.#authorizationPort instanceof FailClosedHouseholdAuthorizationPort)
+    ) {
+      await this.#resolveFallbackAuthzAudit(
+        trace,
+        decision,
+        authzResource,
+        correlation,
+        instance,
+        recordBufferedWarning,
+      )
+    }
+
+    if (isHouseholdAuthorizationIndeterminate(decision)) {
+      const degradedEvent = trace.degradedRefused({
+        boundary: 'control_plane',
+        decidingControl: decision.deciding_control,
+        reasonCode: decision.reason_code,
+        operationId: GetGarageDoorState.operationId,
+        action: GetGarageDoorState.capability,
+        resource: authzResource,
+        outageMode: 'authz_unreachable',
+        declaredDegradedClass: GetGarageDoorState.degradedMode.class,
+        unavailableDependency: decision.unavailable_dependency,
+      })
+      await this.#recordAuditOrFailClosed(
+        degradedEvent,
+        correlation,
+        instance,
+        recordBufferedWarning,
+      )
+
+      throw new GarageApiProblemException(
+        createDegradedRefusalProblem({
+          declaredClass: GetGarageDoorState.degradedMode.class,
+          decidingControl: decision.deciding_control,
+          unavailableDependency: decision.unavailable_dependency,
+          detail: 'Household authorization dependency is unavailable; failing closed.',
+          requestId: correlation.request_id,
+          correlationId: correlation.correlation_id,
+          instance,
+        }),
+      )
+    }
+
+    if (!isHouseholdAuthorizationPermit(decision)) {
+      const isDelegationDenial = isDelegationDenialReason(decision.reason_code)
+      throw new GarageApiProblemException(
+        createDeniedProblem({
+          code: isDelegationDenial ? 'authorization.delegation_denied' : 'authorization.denied',
+          decidingControl: decision.deciding_control,
+          detail: isDelegationDenial
+            ? UNIFORM_DELEGATION_DENIED_DETAIL
+            : UNIFORM_AUTHZ_DENIED_DETAIL,
+          requestId: correlation.request_id,
+          correlationId: correlation.correlation_id,
+          instance,
+        }),
+      )
+    }
+
+    // Post-permit approval & canonical topology binding verification (BEFORE ANY sensor read!)
+    if (decision.bound_action !== undefined) {
+      const actionMismatch = decision.bound_action.action_type !== GetGarageDoorState.capability
+      const resourceMismatch = decision.bound_action.resource_id !== doorId
+      if (actionMismatch || resourceMismatch) {
+        const bindingFailureEvent = trace.bindingFailure({
+          boundary: 'action_mediation',
+          decisionId: decision.decision_id,
+          expectedAction: GetGarageDoorState.capability,
+          observedAction: decision.bound_action.action_type,
+          expectedResourceId: doorId,
+          observedResourceId: decision.bound_action.resource_id,
+          mismatchKind: actionMismatch ? 'action_type' : 'resource_id',
+          policyModelVersion: decision.policy_model_version,
+        })
+        await this.#recordAuditOrFailClosed(
+          bindingFailureEvent,
+          correlation,
+          instance,
+          recordBufferedWarning,
+        )
+
+        throw new GarageApiProblemException(
+          createBindingFailureProblem({
+            detail: 'Authorization decision binding verification failed.',
+            requestId: correlation.request_id,
+            correlationId: correlation.correlation_id,
+            instance,
+          }),
+        )
+      }
+    }
+
+    const decisionExpiresMs = Date.parse(decision.expires_at)
+    if (Number.isNaN(decisionExpiresMs) || decisionExpiresMs < this.#clock().getTime()) {
+      const bindingFailureEvent = trace.bindingFailure({
+        boundary: 'action_mediation',
+        decisionId: decision.decision_id,
+        expectedAction: GetGarageDoorState.capability,
+        observedAction: GetGarageDoorState.capability,
+        expectedResourceId: doorId,
+        observedResourceId: doorId,
+        mismatchKind: 'decision_expired',
+        policyModelVersion: decision.policy_model_version,
+      })
+      await this.#recordAuditOrFailClosed(
+        bindingFailureEvent,
+        correlation,
+        instance,
+        recordBufferedWarning,
+      )
+
+      throw new GarageApiProblemException(
+        createBindingFailureProblem({
+          detail: 'Authorization decision expired before household state execution.',
+          requestId: correlation.request_id,
+          correlationId: correlation.correlation_id,
+          instance,
+        }),
+      )
+    }
+
+    if (this.#garageDoorStateService === undefined) {
+      const degradedEvent = trace.degradedRefused({
+        boundary: 'control_plane',
+        decidingControl: 'authorization',
+        reasonCode: 'dependency_unavailable',
+        operationId: GetGarageDoorState.operationId,
+        action: GetGarageDoorState.capability,
+        resource: authzResource,
+        outageMode: 'vps_down',
+        declaredDegradedClass: GetGarageDoorState.degradedMode.class,
+        unavailableDependency: HOUSEHOLD_STATE_BOUNDARY_DEPENDENCY,
+      })
+      await this.#recordAuditOrFailClosed(
+        degradedEvent,
+        correlation,
+        instance,
+        recordBufferedWarning,
+      )
+
+      throw new GarageApiProblemException(
+        createDegradedRefusalProblem({
+          declaredClass: GetGarageDoorState.degradedMode.class,
+          unavailableDependency: HOUSEHOLD_STATE_BOUNDARY_DEPENDENCY,
+          detail: 'Household state boundary is not configured; failing closed.',
+          requestId: correlation.request_id,
+          correlationId: correlation.correlation_id,
+          instance,
+        }),
+      )
+    }
+
+    if (
+      canonicalBinding === undefined ||
+      canonicalBinding.device.id !== doorId ||
+      canonicalBinding.device.capability_class !== GARAGE_DOOR_CAPABILITY_CLASS ||
+      !canonicalBinding.boundEntities.every(
+        (entity) =>
+          entity.device_id === doorId && entity.capability_class === GARAGE_DOOR_CAPABILITY_CLASS,
+      )
+    ) {
+      const bindingFailureEvent = trace.bindingFailure({
+        boundary: 'action_mediation',
+        decisionId: decision.decision_id,
+        expectedAction: GetGarageDoorState.capability,
+        observedAction: GetGarageDoorState.capability,
+        expectedResourceId: doorId,
+        observedResourceId: doorId,
+        mismatchKind: 'resource_id',
+        policyModelVersion: decision.policy_model_version,
+      })
+      await this.#recordAuditOrFailClosed(
+        bindingFailureEvent,
+        correlation,
+        instance,
+        recordBufferedWarning,
+      )
+
+      throw new GarageApiProblemException(
+        createProblemDetails({
+          code: 'resource.not_found',
+          title: 'Household resource not found',
+          detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
+          requestId: correlation.request_id,
+          correlationId: correlation.correlation_id,
+          instance,
+        }),
+      )
+    }
+
+    // -----------------------------------------------------------------------
+    // Step D — Read Normalized Garage-Door State (STRICTLY After `permit`!)
+    // -----------------------------------------------------------------------
+    const stateResult = this.#garageDoorStateService.readGarageDoorStateByCanonicalId(doorId, {
+      correlation: problemCorrelation,
+    })
+
+    if (stateResult.kind !== 'state') {
+      const bindingFailureEvent = trace.bindingFailure({
+        boundary: 'action_mediation',
+        decisionId: decision.decision_id,
+        expectedAction: GetGarageDoorState.capability,
+        observedAction: GetGarageDoorState.capability,
+        expectedResourceId: doorId,
+        observedResourceId: doorId,
+        mismatchKind: 'resource_id',
+        policyModelVersion: decision.policy_model_version,
+      })
+      await this.#recordAuditOrFailClosed(
+        bindingFailureEvent,
+        correlation,
+        instance,
+        recordBufferedWarning,
+      )
+
+      throw new GarageApiProblemException(
+        createProblemDetails({
+          code: 'resource.not_found',
+          title: 'Household resource not found',
+          detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
+          requestId: correlation.request_id,
+          correlationId: correlation.correlation_id,
+          instance,
+        }),
+      )
+    }
+
+    // -----------------------------------------------------------------------
+    // Step E — Emit `household.state.read` + Validate Final v2.0.0 Response
+    // -----------------------------------------------------------------------
+    const { state } = stateResult
+    const stateReadEvent = trace.stateRead({
+      boundary: 'control_plane',
+      operationId: GetGarageDoorState.operationId,
+      resource: state.resource,
+      stateOutcome: state.outcome,
+      ...(state.outcome === 'known' ? { freshnessStatus: state.freshness.status } : {}),
+      decisionId: decision.decision_id,
+      decidingControl: decision.deciding_control,
+      reasonCode: decision.reason_code,
+      ...(state.outcome === 'unavailable'
+        ? { unavailableDependency: state.unavailable_dependency }
+        : {}),
+    })
+    await this.#recordAuditOrFailClosed(
+      stateReadEvent,
+      correlation,
+      instance,
+      recordBufferedWarning,
+    )
+
+    const responseCandidate = buildGarageDoorStateResourceResponse(stateResult, {
+      requestId: correlation.request_id,
+      correlationId: correlation.correlation_id,
+      causationId: stateReadEvent.event_id,
+      generatedAt: this.#clock().toISOString(),
+      ...(auditBufferedWarning !== undefined ? { extraWarnings: [auditBufferedWarning] } : {}),
+    })
+
+    const validatedResponse = validateOperationResponse(
+      GetGarageDoorState,
+      responseCandidate,
+      problemCorrelation,
+    )
+    if (!validatedResponse.ok) {
+      this.#logger.error('control_plane.garage_door.response_validation_failed', {
+        operationId: GetGarageDoorState.operationId,
+        deviceId: stateResult.provenance.deviceId,
+        requestId: correlation.request_id,
+        correlationId: correlation.correlation_id,
+        fieldErrorCount: validatedResponse.problem.field_errors?.length ?? 0,
+      })
+      throw new GarageApiProblemException(
+        createProblemDetails({
+          code: 'internal.unexpected',
+          detail: 'Garage door state response failed contract validation.',
+          requestId: correlation.request_id,
+          correlationId: correlation.correlation_id,
+          instance,
+        }),
+      )
+    }
+
+    this.#logger.info('control_plane.garage_door.state_read', {
+      operationId: GetGarageDoorState.operationId,
+      deviceId: stateResult.provenance.deviceId,
+      primaryEntityId: stateResult.provenance.primaryEntityId,
+      sourceEntityIds: stateResult.provenance.sourceEntities.map((entity) => entity.entityId),
+      stateOutcome: state.outcome,
+      ...(state.outcome === 'known'
+        ? {
+            position: state.value.position,
+            freshnessStatus: state.freshness.status,
+          }
+        : {}),
+      decisionId: decision.decision_id,
+      auditEventId: stateReadEvent.event_id,
+      requestId: correlation.request_id,
+      correlationId: correlation.correlation_id,
+      auditBuffered: auditBufferedWarning !== undefined,
+    })
+
+    return Object.freeze({
+      status: 200 as const,
+      body: validatedResponse.value,
+      correlationId: correlation.correlation_id,
+      requestId: correlation.request_id,
+      causationId: stateReadEvent.event_id,
+    })
+  }
+}

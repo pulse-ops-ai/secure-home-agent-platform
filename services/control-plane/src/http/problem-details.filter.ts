@@ -6,7 +6,7 @@ import {
   HttpStatus,
 } from '@nestjs/common'
 import { CorrelationId, type ProblemDetailsT } from '@secure-home/contracts'
-import { isProblemDetails } from '@secure-home/errors'
+import { isDegradedProblem, isProblemDetails } from '@secure-home/errors'
 import {
   redactSensitiveText,
   type RequestContextStore,
@@ -127,11 +127,18 @@ export class ProblemDetailsFilter implements ExceptionFilter {
     const instance = stripQueryString(request.url ?? '/')
 
     // Preserve canonical @secure-home/contracts RFC 9457 ProblemDetails payloads
-    // thrown by 4xx domain/authentication exceptions without rewriting their
-    // stable URN type, code, or deciding_control fields.
-    if (isHttp && status >= 400 && status < 500) {
+    // thrown by 4xx domain/authentication/authorization exceptions OR explicit
+    // 503 degraded-mode refusals (`isDegradedProblem`), without rewriting their
+    // stable URN type, code, deciding_control, or unavailable_dependency fields.
+    // All 500/internal and non-degraded 5xx exceptions ALWAYS use SAFE_SERVER_DETAILS
+    // below so internal details can never bypass 5xx safety (B4).
+    if (isHttp && ((status >= 400 && status < 500) || status === HttpStatus.SERVICE_UNAVAILABLE)) {
       const rawResponse = exception.getResponse()
-      if (isProblemDetails(rawResponse) && rawResponse.status === status) {
+      const allowCanonical =
+        isProblemDetails(rawResponse) &&
+        rawResponse.status === status &&
+        (status < 500 || isDegradedProblem(rawResponse))
+      if (allowCanonical) {
         const canonical = rawResponse
         const storeRequestId = this.contextStore.get()?.requestId
         const resolvedRequestId =
@@ -153,9 +160,24 @@ export class ProblemDetailsFilter implements ExceptionFilter {
           ...(resolvedCorrelationId !== undefined ? { correlation_id: resolvedCorrelationId } : {}),
         }
 
+        if (status >= 500) {
+          this.logger.error('http.request.server_error', {
+            method: request.method ?? 'UNKNOWN',
+            url: sanitizedCanonical.instance ?? instance,
+            statusCode: status,
+            problemCode: sanitizedCanonical.code,
+          })
+        }
+
         const canonicalReply = reply
           .code(sanitizedCanonical.status)
           .header('content-type', 'application/problem+json; charset=utf-8')
+        if (resolvedRequestId !== undefined) {
+          canonicalReply.header('x-request-id', resolvedRequestId)
+        }
+        if (resolvedCorrelationId !== undefined) {
+          canonicalReply.header('x-correlation-id', resolvedCorrelationId)
+        }
         if (sanitizedCanonical.status === 401) {
           canonicalReply.header('www-authenticate', 'Bearer realm="secure-home"')
         }

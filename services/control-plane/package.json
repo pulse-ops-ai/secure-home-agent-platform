@@ -22,14 +22,16 @@
     "typecheck": "tsc --noEmit",
     "test": "pnpm run deps && pnpm run build && vitest run --passWithNoTests",
     "build": "tsc -p tsconfig.build.json",
-    "deps": "pnpm --filter @secure-home/contracts run build && pnpm --filter @secure-home/events --filter @secure-home/errors --filter @secure-home/logging run build",
+    "deps": "pnpm --filter @secure-home/contracts run build && pnpm --filter @secure-home/events --filter @secure-home/errors --filter @secure-home/logging --filter @secure-home/query-model run build && pnpm --filter @secure-home/api-contracts run build",
     "start": "node dist/main.js",
-    "demo:garage-state": "node dist/household-state/garage-state-demo.js"
+    "demo:garage-state": "node dist/household-state/garage-state-demo.js",
+    "demo:garage-http": "node dist/garage-api/garage-http-demo.js"
   },
   "dependencies": {
     "@nestjs/common": "catalog:",
     "@nestjs/core": "catalog:",
     "@nestjs/platform-fastify": "catalog:",
+    "@secure-home/api-contracts": "workspace:*",
     "@secure-home/contracts": "workspace:*",
     "@secure-home/errors": "workspace:*",
     "@secure-home/events": "workspace:*",

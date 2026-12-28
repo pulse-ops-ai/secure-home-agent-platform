@@ -25,6 +25,7 @@ import {
   GarageDoorStateResourceResponse,
   HOUSEHOLD_STATE_ID,
   HOUSEHOLD_STATE_VERSION,
+  HouseholdResourceRef,
   HouseholdStateContract,
   RESPONSE_ENVELOPE_VERSION,
   type CorrelationIdT,
@@ -38,6 +39,7 @@ import {
 } from '@secure-home/contracts'
 import {
   ambiguousStateWarning,
+  createProblemDetails,
   createValidationProblem,
   type ProblemCorrelation,
 } from '@secure-home/errors'
@@ -54,6 +56,8 @@ import {
   HouseholdTopologyResolver,
   PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
   resolutionFailureToProblemDetails,
+  SENSITIVITY_RANK,
+  toHouseholdResourceRef,
   type EntityRole,
   type HouseholdTopology,
   type TopologyAmbiguousReasonCode,
@@ -259,11 +263,19 @@ function sanitizeQueryForUserDetail(rawQuery: string): string {
   return trimmed
 }
 
+export interface CanonicalGarageDoorBinding {
+  readonly device: TopologyDevice
+  readonly resource: HouseholdResourceRefT
+  readonly primaryEntity: TopologyEntity
+  readonly boundEntities: readonly TopologyEntity[]
+}
+
 export interface BuildGarageDoorStateResourceResponseMeta {
   readonly requestId: CorrelationIdT
   readonly correlationId: CorrelationIdT
   readonly causationId?: CorrelationIdT
   readonly generatedAt: string
+  readonly extraWarnings?: readonly ResponseWarningT[]
 }
 
 /**
@@ -284,7 +296,7 @@ export function buildGarageDoorStateResourceResponse(
       ...(meta.causationId !== undefined ? { causation_id: meta.causationId } : {}),
       generated_at: meta.generatedAt,
       schema_version: RESPONSE_ENVELOPE_VERSION,
-      warnings: [...result.warnings],
+      warnings: [...result.warnings, ...(meta.extraWarnings ?? [])],
     },
   })
 }
@@ -450,6 +462,206 @@ export class GarageDoorStateService {
     return Object.freeze(doors)
   }
 
+  /**
+   * Exact canonical platform `device.id` lookup for `capability:garage_door`
+   * devices ONLY — performs ZERO alias, display-name, entity-ID, or fuzzy
+   * resolution, and touches ZERO substrate readers.
+   */
+  public findCanonicalGarageDoor(
+    canonicalDoorId: PlatformResourceIdT,
+  ): CanonicalGarageDoorBinding | undefined {
+    const device = this.#resolver.index.devicesById.get(canonicalDoorId)
+    if (device === undefined || device.capability_class !== GARAGE_DOOR_CAPABILITY_CLASS) {
+      return undefined
+    }
+
+    const matchingEntities = (this.#resolver.index.entitiesByDeviceId.get(device.id) ?? []).filter(
+      (entity) =>
+        entity.device_id === device.id && entity.capability_class === GARAGE_DOOR_CAPABILITY_CLASS,
+    )
+    if (matchingEntities.length === 0) {
+      return undefined
+    }
+
+    let primaryEntity: TopologyEntity | undefined
+    if (device.primary_entity_id !== undefined) {
+      const explicitPrimary = this.#resolver.index.entitiesById.get(device.primary_entity_id)
+      if (
+        explicitPrimary !== undefined &&
+        explicitPrimary.device_id === device.id &&
+        explicitPrimary.capability_class === GARAGE_DOOR_CAPABILITY_CLASS
+      ) {
+        primaryEntity = explicitPrimary
+      }
+    }
+
+    if (primaryEntity === undefined) {
+      const primaries = matchingEntities.filter((entity) => entity.role === 'primary')
+      const pool = primaries.length > 0 ? primaries : matchingEntities
+      const sorted = [...pool].sort((a, b) =>
+        a.priority !== b.priority
+          ? a.priority - b.priority
+          : a.id < b.id
+            ? -1
+            : a.id > b.id
+              ? 1
+              : 0,
+      )
+      const first = sorted[0]
+      if (first === undefined) {
+        return undefined
+      }
+      const tiedCount = sorted.filter((entity) => entity.priority === first.priority).length
+      if (tiedCount > 1) {
+        return undefined
+      }
+      primaryEntity = first
+    }
+
+    const secondaryEntities = matchingEntities.filter((entity) => entity.id !== primaryEntity.id)
+    const boundEntities = collectGarageDoorEntities(primaryEntity, secondaryEntities)
+
+    let resource = toHouseholdResourceRef(device)
+    for (const entity of boundEntities) {
+      if (SENSITIVITY_RANK[resource.sensitivity] < SENSITIVITY_RANK[entity.sensitivity]) {
+        resource = HouseholdResourceRef.parse({
+          ...resource,
+          sensitivity: entity.sensitivity,
+        })
+      }
+    }
+
+    return Object.freeze({
+      device,
+      resource,
+      primaryEntity,
+      boundEntities,
+    })
+  }
+
+  /**
+   * Strict canonical-ID-only garage-door state read (used by
+   * `GET /v1/garage/doors/{doorId}/state`, Issue #35). Never executes alias,
+   * name, fuzzy, or disambiguation resolution and reads ONLY the canonical
+   * `capability:garage_door` entities bound to `canonicalDoorId`.
+   */
+  public readGarageDoorStateByCanonicalId(
+    canonicalDoorId: PlatformResourceIdT,
+    options?: {
+      readonly correlation?: ProblemCorrelation
+      readonly treatStaleAsProblem?: boolean
+    },
+  ): GarageDoorStateResolvedQueryResult | GarageDoorNotFoundResult {
+    const binding = this.findCanonicalGarageDoor(canonicalDoorId)
+    if (binding === undefined) {
+      const problem = createProblemDetails({
+        code: 'resource.not_found',
+        title: 'Household resource not found',
+        detail: PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
+        ...options?.correlation,
+      })
+      const answer = formatDeterministicGarageDoorAnswer({
+        kind: 'not_found',
+        reasonCode: 'unknown_reference',
+      })
+      return Object.freeze({
+        kind: 'not_found',
+        query: sanitizeQueryForUserDetail(canonicalDoorId),
+        reasonCode: 'unknown_reference',
+        warnings: Object.freeze([]),
+        problem,
+        answer,
+      })
+    }
+
+    return this.#readBoundGarageDoorEntities(binding, 'canonical_id', options)
+  }
+
+  #readBoundGarageDoorEntities(
+    binding: CanonicalGarageDoorBinding,
+    matchedBy: TopologyMatchSource,
+    options?: {
+      readonly correlation?: ProblemCorrelation
+      readonly treatStaleAsProblem?: boolean
+    },
+  ): GarageDoorStateResolvedQueryResult {
+    const { device, resource, primaryEntity, boundEntities } = binding
+    const substrateEntityIds = boundEntities.map((entity) => entity.substrate_entity_id)
+    const health = this.#reader.getHealth()
+
+    let missingSourceCount = 0
+    const sourceEntities: GarageDoorSourceEntityProvenance[] = boundEntities.map((entity) => {
+      const cached = this.#reader.getCachedState(entity.substrate_entity_id)
+      if (cached === undefined) {
+        missingSourceCount += 1
+        return Object.freeze({
+          entityId: entity.id,
+          role: entity.role,
+          priority: entity.priority,
+          hasCachedReading: false,
+        })
+      }
+      return Object.freeze({
+        entityId: entity.id,
+        role: entity.role,
+        priority: entity.priority,
+        hasCachedReading: true,
+        observedAt: cached.observedAt,
+        receivedAt: cached.receivedAt,
+        ...(cached.untrustedFutureSkewAtReceipt !== undefined
+          ? { untrustedFutureSkewAtReceipt: cached.untrustedFutureSkewAtReceipt }
+          : {}),
+        ...(cached.conflictingTieAtSameInstant !== undefined
+          ? { conflictingTieAtSameInstant: cached.conflictingTieAtSameInstant }
+          : {}),
+      })
+    })
+
+    const state = this.#reader.readGarageDoorState(resource, substrateEntityIds)
+    const contract = HouseholdStateContract.parse({
+      contract_id: HOUSEHOLD_STATE_ID,
+      contract_version: HOUSEHOLD_STATE_VERSION,
+      domain: 'garage_door',
+      state,
+    })
+
+    const warnings = buildWarningsForGarageDoorOutcome(state)
+    const problem = buildProblemDetailsForGarageDoorOutcome(state, {
+      ...(options?.treatStaleAsProblem !== undefined
+        ? { treatStaleAsProblem: options.treatStaleAsProblem }
+        : {}),
+      ...(options?.correlation !== undefined ? { correlation: options.correlation } : {}),
+    })
+
+    const provenance: GarageDoorInternalProvenance = Object.freeze({
+      deviceId: device.id,
+      primaryEntityId: primaryEntity.id,
+      matchedBy,
+      adapterDependency: HA_READONLY_ADAPTER_DEPENDENCY,
+      connectionState: health.state,
+      sourceEntities: Object.freeze(sourceEntities),
+      boundSourceCount: boundEntities.length,
+      missingSourceCount,
+    })
+
+    const answer = formatDeterministicGarageDoorAnswer({
+      kind: 'state',
+      deviceName: device.name,
+      state,
+    })
+
+    return Object.freeze({
+      kind: 'state',
+      contract,
+      state,
+      deviceName: device.name,
+      warnings,
+      ...(problem !== undefined ? { problem } : {}),
+      provenance,
+      answer,
+    })
+  }
+
   public readByReference(queryInput: string | GarageDoorReadQuery): GarageDoorStateQueryResult {
     const query: GarageDoorReadQuery =
       typeof queryInput === 'string' ? { reference: queryInput } : queryInput
@@ -513,80 +725,21 @@ export class GarageDoorStateService {
       resolution.entity,
       resolution.secondary_entities,
     )
-    const substrateEntityIds = boundEntities.map((entity) => entity.substrate_entity_id)
-    const health = this.#reader.getHealth()
-
-    let missingSourceCount = 0
-    const sourceEntities: GarageDoorSourceEntityProvenance[] = boundEntities.map((entity) => {
-      const cached = this.#reader.getCachedState(entity.substrate_entity_id)
-      if (cached === undefined) {
-        missingSourceCount += 1
-        return Object.freeze({
-          entityId: entity.id,
-          role: entity.role,
-          priority: entity.priority,
-          hasCachedReading: false,
-        })
-      }
-      return Object.freeze({
-        entityId: entity.id,
-        role: entity.role,
-        priority: entity.priority,
-        hasCachedReading: true,
-        observedAt: cached.observedAt,
-        receivedAt: cached.receivedAt,
-        ...(cached.untrustedFutureSkewAtReceipt !== undefined
-          ? { untrustedFutureSkewAtReceipt: cached.untrustedFutureSkewAtReceipt }
+    return this.#readBoundGarageDoorEntities(
+      {
+        device: resolution.device,
+        resource: resolution.resource,
+        primaryEntity: resolution.entity,
+        boundEntities,
+      },
+      resolution.matched_by,
+      {
+        ...(query.correlation !== undefined ? { correlation: query.correlation } : {}),
+        ...(query.treatStaleAsProblem !== undefined
+          ? { treatStaleAsProblem: query.treatStaleAsProblem }
           : {}),
-        ...(cached.conflictingTieAtSameInstant !== undefined
-          ? { conflictingTieAtSameInstant: cached.conflictingTieAtSameInstant }
-          : {}),
-      })
-    })
-
-    const state = this.#reader.readGarageDoorState(resolution.resource, substrateEntityIds)
-    const contract = HouseholdStateContract.parse({
-      contract_id: HOUSEHOLD_STATE_ID,
-      contract_version: HOUSEHOLD_STATE_VERSION,
-      domain: 'garage_door',
-      state,
-    })
-
-    const warnings = buildWarningsForGarageDoorOutcome(state)
-    const problem = buildProblemDetailsForGarageDoorOutcome(state, {
-      ...(query.treatStaleAsProblem !== undefined
-        ? { treatStaleAsProblem: query.treatStaleAsProblem }
-        : {}),
-      ...(query.correlation !== undefined ? { correlation: query.correlation } : {}),
-    })
-
-    const provenance: GarageDoorInternalProvenance = Object.freeze({
-      deviceId: resolution.device.id,
-      primaryEntityId: resolution.entity.id,
-      matchedBy: resolution.matched_by,
-      adapterDependency: HA_READONLY_ADAPTER_DEPENDENCY,
-      connectionState: health.state,
-      sourceEntities: Object.freeze(sourceEntities),
-      boundSourceCount: boundEntities.length,
-      missingSourceCount,
-    })
-
-    const answer = formatDeterministicGarageDoorAnswer({
-      kind: 'state',
-      deviceName: resolution.device.name,
-      state,
-    })
-
-    return Object.freeze({
-      kind: 'state',
-      contract,
-      state,
-      deviceName: resolution.device.name,
-      warnings,
-      ...(problem !== undefined ? { problem } : {}),
-      provenance,
-      answer,
-    })
+      },
+    )
   }
 
   public readById(

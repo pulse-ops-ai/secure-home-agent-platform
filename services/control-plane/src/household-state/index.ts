@@ -5,6 +5,7 @@ export {
   GarageDoorStateService,
   TopologyBackedHouseholdStateBoundary,
   type BuildGarageDoorStateResourceResponseMeta,
+  type CanonicalGarageDoorBinding,
   type FormatGarageDoorAnswerInput,
   type GarageDoorAmbiguousCandidate,
   type GarageDoorAnswerStatus,
