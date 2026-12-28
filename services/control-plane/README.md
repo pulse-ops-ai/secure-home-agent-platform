@@ -43,7 +43,7 @@ Household control plane.
 | Logging | `src/logging/` | Structured JSON Winston logger via `@secure-home/logging` with `AsyncLocalStorage` request context and key redaction |
 | Health & Readiness | `src/health/` | `GET /health` (liveness) and `GET /ready` (readiness, returns `503` while `starting`/`draining`/`stopped`) |
 | Identity Boundary | `src/identity/` | Fail-closed placeholder (`UnconfiguredIdentityBoundary`); never trusts network position or unverified edge headers |
-| Household State | `src/household-state/` | Honest `unavailable` placeholder (`UnconfiguredHouseholdStateBoundary`); no live Home Assistant wiring or persistence |
+| Household State | `src/household-state/` | Default honest `unavailable` placeholder (`UnconfiguredHouseholdStateBoundary`) plus opt-in topology-backed read-only garage-door state service (`GarageDoorStateService`, `TopologyBackedHouseholdStateBoundary`, `HouseholdStateModule.forLiveAdapter`) and offline executable demo (issues #26, #31) |
 | Home Assistant Read-Only Client (Offline) | `src/home-assistant/` | Strictly isolated offline read-only WebSocket client, opaque `HomeAssistantCredentialBox`, non-admin registry reads (`list_for_display`), and canonical `GarageDoorStateOutcome` normalizer (issue #29); not wired into default bootstrap until U10 / issue #15 |
 | Authorization Port | `src/authorization/` | Separate module; PDP request excludes payloads/commands; `FailClosedAuthorizationPort` denies and audits every denial |
 | Audit Port | `src/audit/` | Separate contract from logging; `InMemoryAuditPort` explicitly marked `ephemeral_bootstrap_memory` until U11 |
@@ -97,6 +97,48 @@ WebSocket client inside [`src/home-assistant/`](src/home-assistant/README.md):
   default control-plane startup, and keeps `UnconfiguredHouseholdStateBoundary`
   active until [U10](../../docs/architecture/unresolved-decisions.md#u10) and
   live integration (issue #15) are resolved.
+
+### Topology-Backed Garage-Door State Integration (`src/household-state/`)
+
+Issue #31 integrates [`src/topology/`](src/topology/README.md) (issue #30) and
+[`src/home-assistant/`](src/home-assistant/README.md) (issue #29) inside
+[`src/household-state/`](src/household-state/README.md) without duplicating
+normalization, resolution, or WebSocket transport logic:
+
+- **Deterministic composition (`garage-door-state.service.ts`):**
+  `GarageDoorStateService` and `TopologyBackedHouseholdStateBoundary` resolve
+  household references strictly against `capability:garage_door` via
+  `HouseholdTopologyResolver`, read normalized `GarageDoorStateOutcome` values
+  through the narrow read-only `GarageDoorSubstrateReader` seam satisfied by
+  `ReadOnlyHomeAssistantClient`, attach `@secure-home/errors` warnings and
+  RFC 9457 `ProblemDetails`, preserve canonical entity provenance without
+  leaking raw Home Assistant entity IDs, and generate deterministic,
+  non-hallucinating answers via `formatDeterministicGarageDoorAnswer`.
+- **Opt-in NestJS wiring (`household-state.module.ts`):** Default
+  `HouseholdStateModule` preserves `UnconfiguredHouseholdStateBoundary` for
+  offline bootstrap; callers opt in via `HouseholdStateModule.forLiveAdapter(...)`.
+- **Self-contained offline demonstration (`garage-state-demo.ts`):** Boots a
+  loopback `FakeHomeAssistantServer` with an ephemeral synthetic credential and
+  runs `"Is my garage closed?"` across all 12 scenarios (`closed` fresh/stale,
+  `open`, `opening`, `closing`, `stopped_or_partial`, `unknown`, `unavailable`,
+  missing companion sensor, contradictory sensors, disconnect/reconnect
+  recovery, and multi-garage disambiguation) with zero live Home Assistant
+  connections and zero actuation commands.
+
+Run the offline demonstration locally after building:
+
+```sh
+pnpm --filter @secure-home/control-plane... run build
+node services/control-plane/dist/household-state/garage-state-demo.js
+# or JSON output:
+node services/control-plane/dist/household-state/garage-state-demo.js --json
+# or via workspace package script:
+pnpm --filter @secure-home/control-plane run demo:garage-state
+```
+
+See [`src/household-state/README.md`](src/household-state/README.md) and
+[`openspec/changes/garage-state-normalization/proposal.md`](../../openspec/changes/garage-state-normalization/proposal.md)
+for details.
 
 ## What does not belong here
 

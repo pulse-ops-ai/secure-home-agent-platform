@@ -102,14 +102,16 @@ describe('control-plane architectural boundaries (issue #26 & issue #29)', () =>
     }
   })
 
-  it('keeps the home-assistant module free of actuation command builders in production source (issue #29)', () => {
-    for (const file of productionFiles(haSrcRoot)) {
-      const code = stripComments(readFileSync(file, 'utf8'))
-      for (const forbidden of ['call_service', 'fire_event', 'execute_script']) {
-        expect(
-          code.includes(forbidden),
-          `${relative(srcRoot, file)} must not reference actuation command "${forbidden}"`,
-        ).toBe(false)
+  it('keeps the home-assistant and household-state modules free of actuation command builders in production source (issue #29 & issue #31)', () => {
+    for (const dir of [haSrcRoot, join(srcRoot, 'household-state')]) {
+      for (const file of productionFiles(dir)) {
+        const code = stripComments(readFileSync(file, 'utf8'))
+        for (const forbidden of ['call_service', 'fire_event', 'execute_script']) {
+          expect(
+            code.includes(forbidden),
+            `${relative(srcRoot, file)} must not reference actuation command "${forbidden}"`,
+          ).toBe(false)
+        }
       }
     }
   })

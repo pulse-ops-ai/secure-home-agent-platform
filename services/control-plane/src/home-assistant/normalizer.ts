@@ -92,6 +92,7 @@ export interface NormalizeGarageDoorStateInput {
 type SingleReadingClassification =
   | {
       readonly kind: 'known'
+      readonly sourceKind: 'cover' | 'binary_sensor'
       readonly position: GarageDoorKnownPositionT
       readonly observedAt: string
       readonly receivedAt: string
@@ -112,6 +113,12 @@ type SingleReadingClassification =
       readonly candidates: readonly GarageDoorKnownPositionT[]
       readonly detail: string
     }
+
+const BINARY_OPEN_COMPATIBLE_COVER_POSITIONS: ReadonlySet<GarageDoorKnownPositionT> = new Set([
+  'opening',
+  'closing',
+  'stopped_or_partial',
+])
 
 const KNOWN_POSITION_SORT_ORDER: Readonly<Record<GarageDoorKnownPositionT, number>> = {
   open: 0,
@@ -269,6 +276,7 @@ function classifyCoverReading(reading: CachedHaEntityState): SingleReadingClassi
   if (rawState === 'opening') {
     return {
       kind: 'known',
+      sourceKind: 'cover',
       position: 'opening',
       observedAt: reading.observedAt,
       receivedAt: reading.receivedAt,
@@ -278,15 +286,17 @@ function classifyCoverReading(reading: CachedHaEntityState): SingleReadingClassi
   if (rawState === 'closing') {
     return {
       kind: 'known',
+      sourceKind: 'cover',
       position: 'closing',
       observedAt: reading.observedAt,
       receivedAt: reading.receivedAt,
     }
   }
 
-  if (rawState === 'stopped') {
+  if (rawState === 'stopped' || rawState === 'partial') {
     return {
       kind: 'known',
+      sourceKind: 'cover',
       position: 'stopped_or_partial',
       observedAt: reading.observedAt,
       receivedAt: reading.receivedAt,
@@ -312,6 +322,7 @@ function classifyCoverReading(reading: CachedHaEntityState): SingleReadingClassi
         // Never collapse a partially-open cover into "closed" or fully "open".
         return {
           kind: 'known',
+          sourceKind: 'cover',
           position: 'stopped_or_partial',
           observedAt: reading.observedAt,
           receivedAt: reading.receivedAt,
@@ -339,6 +350,7 @@ function classifyCoverReading(reading: CachedHaEntityState): SingleReadingClassi
 
     return {
       kind: 'known',
+      sourceKind: 'cover',
       position: rawState,
       observedAt: reading.observedAt,
       receivedAt: reading.receivedAt,
@@ -360,6 +372,7 @@ function classifyBinaryGarageDoorReading(
     case 'on':
       return {
         kind: 'known',
+        sourceKind: 'binary_sensor',
         position: 'open',
         observedAt: reading.observedAt,
         receivedAt: reading.receivedAt,
@@ -367,6 +380,7 @@ function classifyBinaryGarageDoorReading(
     case 'off':
       return {
         kind: 'known',
+        sourceKind: 'binary_sensor',
         position: 'closed',
         observedAt: reading.observedAt,
         receivedAt: reading.receivedAt,
@@ -644,20 +658,33 @@ export function normalizeGarageDoorState(
   }
 
   // Multi-sensor reconciliation (household-state@2.0.0):
-  // - Conflicting physical positions (>= 2 distinct GarageDoorKnownPosition values)
-  //   always yield `ambiguous` (`conflicting_sources`) with ONLY physical candidates.
-  // - Otherwise, any missing, unknown, unparseable, or future-skewed companion sensor
-  //   fails closed as `unknown` (`sensor_indeterminate`, or unified unknown reason
-  //   when all sensors are unknown) — never collapsing to `known/closed`.
+  // - Compatible cover + companion binary_sensor non-closed confirmation:
+  //   A binary garage-door contact/tilt sensor can only report `off` (`closed`)
+  //   or `on` (`open` / not-closed). When every cover reading agrees on a single
+  //   transitional or partial non-closed state (`opening`, `closing`, or
+  //   `stopped_or_partial`), every companion binary sensor reports `open`
+  //   (not-closed), and no individual sensor reported an internal ambiguity,
+  //   those physical readings are compatible rather than conflicting.
+  // - Any genuine physical conflict (>= 2 distinct non-compatible
+  //   GarageDoorKnownPosition values) always yields `ambiguous`
+  //   (`conflicting_sources`) with ONLY physical candidates.
+  // - Otherwise, any missing, unknown, unparseable, or future-skewed companion
+  //   sensor fails closed as `unknown` (`sensor_indeterminate`, or unified
+  //   unknown reason when all sensors are unknown) — never collapsing to
+  //   `known/closed`.
   // - Otherwise, any unavailable/offline companion sensor fails closed as
   //   `unavailable` (`device_offline`, naming `home-assistant-readonly-adapter`).
-  // - Only unanimous established physical observations reconcile to `known`.
+  // - Only unanimous (or compatible non-closed cover + binary_sensor)
+  //   established physical observations reconcile to `known`.
   const physicalPositions = new Set<GarageDoorKnownPositionT>()
   const knownReadings: Array<{
+    readonly sourceKind: 'cover' | 'binary_sensor'
     readonly position: GarageDoorKnownPositionT
     readonly observedAt: string
     readonly receivedAt: string
+    readonly untrustedFutureSkewAtReceipt?: boolean
   }> = []
+  let hasSingleReadingAmbiguous = false
   let hasUnknown = false
   let hasUnavailable = false
   let allUnavailable = true
@@ -684,6 +711,7 @@ export function normalizeGarageDoorState(
       case 'ambiguous':
         allUnavailable = false
         allUnknown = false
+        hasSingleReadingAmbiguous = true
         for (const candidate of classification.candidates) {
           physicalPositions.add(candidate)
         }
@@ -691,7 +719,29 @@ export function normalizeGarageDoorState(
     }
   }
 
-  if (physicalPositions.size >= 2) {
+  let compatibleNonClosedCoverPosition: GarageDoorKnownPositionT | undefined
+  if (!hasSingleReadingAmbiguous && physicalPositions.size === 2) {
+    const coverPositions = new Set<GarageDoorKnownPositionT>()
+    const binaryPositions = new Set<GarageDoorKnownPositionT>()
+    for (const reading of knownReadings) {
+      if (reading.sourceKind === 'cover') {
+        coverPositions.add(reading.position)
+      } else {
+        binaryPositions.add(reading.position)
+      }
+    }
+    if (coverPositions.size === 1 && binaryPositions.size === 1 && binaryPositions.has('open')) {
+      const candidateCoverPosition = Array.from(coverPositions)[0]
+      if (
+        candidateCoverPosition !== undefined &&
+        BINARY_OPEN_COMPATIBLE_COVER_POSITIONS.has(candidateCoverPosition)
+      ) {
+        compatibleNonClosedCoverPosition = candidateCoverPosition
+      }
+    }
+  }
+
+  if (physicalPositions.size >= 2 && compatibleNonClosedCoverPosition === undefined) {
     return GarageDoorStateOutcome.parse({
       outcome: 'ambiguous',
       resource: input.resource,
@@ -762,54 +812,74 @@ export function normalizeGarageDoorState(
     })
   }
 
-  if (physicalPositions.size === 1 && knownReadings.length === classifications.length) {
-    const agreed = knownReadings[0]
-    if (agreed !== undefined) {
-      // Conservative freshness: use the oldest observation across agreeing sensors
-      // so a stale sensor is never masked as fresh by a newer sibling.
-      let oldestObservedAt = agreed.observedAt
-      let oldestObservedMicros = parseIsoUtcMicros(oldestObservedAt)?.epochMicros
-      let latestReceivedAt = agreed.receivedAt
-      let latestReceivedMicros = parseIsoUtcMicros(latestReceivedAt)?.epochMicros
-      let oldestReceivedAt = agreed.receivedAt
+  const buildReconciledKnownOutcome = (
+    position: GarageDoorKnownPositionT,
+  ): GarageDoorStateOutcomeT => {
+    const firstReading = knownReadings[0]
+    // Conservative freshness: use the oldest observation across agreeing sensors
+    // (evaluated at exact microsecond precision) so a stale sensor is never
+    // masked as fresh by a newer sibling.
+    let oldestObservedAt = firstReading?.observedAt ?? evaluatedAt
+    let oldestObservedMicros = parseIsoUtcMicros(oldestObservedAt)?.epochMicros
+    let latestReceivedAt = firstReading?.receivedAt ?? evaluatedAt
+    let latestReceivedMicros = parseIsoUtcMicros(latestReceivedAt)?.epochMicros
+    let oldestReceivedAt = firstReading?.receivedAt ?? evaluatedAt
+    let anyUntrustedReceipt = firstReading?.untrustedFutureSkewAtReceipt === true
 
-      for (const reading of knownReadings) {
-        const obsMicros = parseIsoUtcMicros(reading.observedAt)?.epochMicros
-        if (
-          obsMicros !== undefined &&
-          (oldestObservedMicros === undefined || obsMicros < oldestObservedMicros)
-        ) {
-          oldestObservedAt = reading.observedAt
-          oldestObservedMicros = obsMicros
-          oldestReceivedAt = reading.receivedAt
-        }
-        const recMicros = parseIsoUtcMicros(reading.receivedAt)?.epochMicros
-        if (
-          recMicros !== undefined &&
-          (latestReceivedMicros === undefined || recMicros > latestReceivedMicros)
-        ) {
-          latestReceivedAt = reading.receivedAt
-          latestReceivedMicros = recMicros
-        }
+    for (const reading of knownReadings) {
+      if (reading.untrustedFutureSkewAtReceipt === true) {
+        anyUntrustedReceipt = true
       }
+      const obsMicros = parseIsoUtcMicros(reading.observedAt)?.epochMicros
+      if (
+        obsMicros !== undefined &&
+        (oldestObservedMicros === undefined || obsMicros < oldestObservedMicros)
+      ) {
+        oldestObservedAt = reading.observedAt
+        oldestObservedMicros = obsMicros
+        oldestReceivedAt = reading.receivedAt
+      }
+      const recMicros = parseIsoUtcMicros(reading.receivedAt)?.epochMicros
+      if (
+        recMicros !== undefined &&
+        (latestReceivedMicros === undefined || recMicros > latestReceivedMicros)
+      ) {
+        latestReceivedAt = reading.receivedAt
+        latestReceivedMicros = recMicros
+      }
+    }
 
-      return GarageDoorStateOutcome.parse({
-        outcome: 'known',
-        resource: input.resource,
-        value: { position: agreed.position },
-        freshness: {
-          status: computeStateFreshnessStatus(
-            oldestObservedAt,
-            input.now,
-            input.maxAgeSeconds,
-            maxFutureSkewSeconds,
-            { receivedAt: oldestReceivedAt },
-          ),
-          observed_at: oldestObservedAt,
-          received_at: latestReceivedAt,
-          max_age_seconds: input.maxAgeSeconds,
-        },
-      })
+    return GarageDoorStateOutcome.parse({
+      outcome: 'known',
+      resource: input.resource,
+      value: { position },
+      freshness: {
+        status: computeStateFreshnessStatus(
+          oldestObservedAt,
+          input.now,
+          input.maxAgeSeconds,
+          maxFutureSkewSeconds,
+          {
+            receivedAt: oldestReceivedAt,
+            ...(anyUntrustedReceipt ? { untrustedFutureSkewAtReceipt: true } : {}),
+          },
+        ),
+        observed_at: oldestObservedAt,
+        received_at: latestReceivedAt,
+        max_age_seconds: input.maxAgeSeconds,
+      },
+    })
+  }
+
+  if (knownReadings.length === classifications.length) {
+    if (physicalPositions.size === 1) {
+      const agreed = knownReadings[0]
+      if (agreed !== undefined) {
+        return buildReconciledKnownOutcome(agreed.position)
+      }
+    }
+    if (compatibleNonClosedCoverPosition !== undefined) {
+      return buildReconciledKnownOutcome(compatibleNonClosedCoverPosition)
     }
   }
 
