@@ -12,6 +12,7 @@ enumerated, and each owning member is asked — from its own directory — which
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -58,10 +59,11 @@ def _resolved_typescript(cwd: Path) -> str:
 
 
 def _compiler_command_members() -> list[str]:
-    """Members owning a frozen compiler command, minus the retired package.
+    """Members owning a compiler command: frozen 3.1 survivors plus current members.
 
-    Read from the task-3.1 inventory rather than rediscovered, so a member that
-    quietly stopped compiling cannot drop out of this proof.
+    Unioning the surviving task-3.1 inventory with current tracked workspace
+    manifests guarantees neither a baseline member can quietly drop out nor a
+    post-baseline member can escape the authoritative-compiler resolution proof.
     """
     members = set()
     for command in EVIDENCE["surface"]["compilerCommands"]:
@@ -69,6 +71,18 @@ def _compiler_command_members() -> list[str]:
         if manifest.startswith(RETIREMENT_SCOPE):
             continue
         members.add(str(Path(manifest).parent))
+
+    tracked = subprocess.run(
+        ["git", "ls-files", "*package.json"], capture_output=True, text=True, cwd=REPO, check=True
+    ).stdout.split()
+    for rel in tracked:
+        if rel == "package.json":
+            continue
+        scripts = json.loads((REPO / rel).read_text()).get("scripts") or {}
+        if any(
+            isinstance(body, str) and re.search(r"\btsc6?\b", body) for body in scripts.values()
+        ):
+            members.add(str(Path(rel).parent))
     return sorted(members)
 
 
