@@ -2,6 +2,9 @@
  * Unit, type-exhaustiveness, property, and hostile tests for the household
  * read-only contract slice (`household-domain-contracts`, Issue #28).
  */
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, expectTypeOf, it } from 'vitest'
 import { z } from 'zod'
 import {
@@ -15,9 +18,11 @@ import {
   BoundActionDigest,
   CollectionResponse,
   CorrelationContext,
+  DENIAL_PROBLEM_CODES,
   DegradedModeClassification,
   GARAGE_DOOR_KNOWN_POSITIONS,
   GARAGE_DOOR_POSITIONS,
+  GENERAL_PROBLEM_CODES,
   GarageDoorPosition,
   GarageDoorStateCollectionResponse,
   GarageDoorStateOutcome,
@@ -34,6 +39,7 @@ import {
   HouseholdResourceRef,
   HouseholdStateContract,
   OperationAcceptedResponse,
+  PROBLEM_CODES,
   PROBLEM_DETAILS_ID,
   PROBLEM_DETAILS_VERSION,
   PageCount,
@@ -43,10 +49,16 @@ import {
   ResourceResponse,
   ResponseEnvelopeContract,
   StateFreshness,
+  UNAVAILABLE_DEPENDENCY_PROBLEM_CODES,
+  createHouseholdStateOutcomeSchema,
   type AuthorizationDecisionT,
   type GarageDoorStateOutcomeT,
   type HouseholdPrincipalT,
+  type ProblemCodeT,
+  type ProblemDetailsT,
 } from './index.js'
+
+const schemasDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../schemas')
 
 const VALID_RESOURCE = {
   kind: 'device' as const,
@@ -302,6 +314,104 @@ describe('garage-door states and canonical household state outcomes (EX-HH-001, 
       }).success,
     ).toBe(false)
 
+    // Ambiguous with duplicate candidates (same state repeated) fails closed (v2.0.0).
+    expect(
+      GarageDoorStateOutcome.safeParse({
+        outcome: 'ambiguous',
+        resource: VALID_RESOURCE,
+        reason_code: 'conflicting_sensors',
+        candidate_states: ['closed', 'closed'],
+        detail: 'Duplicate identical readings are not conflicting candidates.',
+        evaluated_at: '2026-08-06T12:00:05Z',
+      }).success,
+    ).toBe(false)
+
+    expect(
+      GarageDoorStateOutcome.safeParse({
+        outcome: 'ambiguous',
+        resource: VALID_RESOURCE,
+        reason_code: 'conflicting_sensors',
+        candidate_states: ['closed', 'closed', 'open'],
+        detail: 'Duplicate entries violate uniqueItems.',
+        evaluated_at: '2026-08-06T12:00:05Z',
+      }).success,
+    ).toBe(false)
+
+    // Ambiguous candidate_states excludes non-physical outcomes (`unknown`, `unavailable`) (v2.0.0).
+    for (const nonPhysical of ['unknown', 'unavailable']) {
+      expect(
+        GarageDoorStateOutcome.safeParse({
+          outcome: 'ambiguous',
+          resource: VALID_RESOURCE,
+          reason_code: 'conflicting_sensors',
+          candidate_states: ['closed', nonPhysical],
+          detail: `Non-physical "${nonPhysical}" is a dedicated outcome, not a candidate position.`,
+          evaluated_at: '2026-08-06T12:00:05Z',
+        }).success,
+      ).toBe(false)
+    }
+
+    // Custom object-typed candidates enforce canonical deep uniqueness regardless of key order.
+    const ObjectCandidateOutcome = createHouseholdStateOutcomeSchema(
+      z.strictObject({ level: z.int() }),
+      z.strictObject({ mode: z.string(), level: z.int() }),
+      {
+        id: 'ObjectCandidateOutcomeTest',
+        title: 'Object candidate outcome test',
+        description: 'Fixture proving canonical deep uniqueness for object candidates.',
+      },
+    )
+    expect(
+      ObjectCandidateOutcome.safeParse({
+        outcome: 'ambiguous',
+        resource: VALID_RESOURCE,
+        reason_code: 'conflicting_sources',
+        candidate_states: [
+          { mode: 'auto', level: 1 },
+          { level: 1, mode: 'auto' },
+        ],
+        detail: 'Duplicate object with reordered keys.',
+        evaluated_at: '2026-08-06T12:00:05Z',
+      }).success,
+    ).toBe(false)
+    expect(
+      ObjectCandidateOutcome.safeParse({
+        outcome: 'ambiguous',
+        resource: VALID_RESOURCE,
+        reason_code: 'conflicting_sources',
+        candidate_states: [
+          { mode: 'auto', level: 1 },
+          { mode: 'manual', level: 2 },
+        ],
+        detail: 'Distinct object candidates.',
+        evaluated_at: '2026-08-06T12:00:05Z',
+      }).success,
+    ).toBe(true)
+
+    // Published household-state@2.0.0 and response-envelope@2.0.0 JSON Schemas enforce
+    // `uniqueItems: true` and restrict candidate_states items to GarageDoorKnownPosition.
+    for (const rel of ['household-state/2.0.0.json', 'response-envelope/2.0.0.json']) {
+      const schemaDoc = JSON.parse(readFileSync(resolve(schemasDir, rel), 'utf8')) as {
+        $defs: Record<string, Record<string, unknown>>
+      }
+      const knownPos = schemaDoc.$defs['GarageDoorKnownPosition'] as { enum?: string[] } | undefined
+      expect(knownPos?.enum).toEqual([...GARAGE_DOOR_KNOWN_POSITIONS])
+      expect(schemaDoc.$defs['GarageDoorPosition']).toBeUndefined()
+
+      const candidateSchema = Object.values(schemaDoc.$defs).find(
+        (def) =>
+          def['type'] === 'array' &&
+          def['minItems'] === 2 &&
+          (def['items'] as { $ref?: string } | undefined)?.$ref ===
+            '#/$defs/GarageDoorKnownPosition',
+      )
+      expect(
+        candidateSchema,
+        `${rel} must constrain candidate_states to GarageDoorKnownPosition`,
+      ).toBeDefined()
+      expect(candidateSchema?.['uniqueItems']).toBe(true)
+    }
+
     // Non-UTC naive timestamp rejected.
     expect(
       StateFreshness.safeParse({
@@ -486,6 +596,116 @@ describe('response envelopes, ProblemDetails, and schema meta self-validation (P
         },
       }).envelope.kind,
     ).toBe('operation_accepted')
+  })
+
+  it('enforces required deciding_control on denial codes and required unavailable_dependency on degraded/unavailable codes in both Zod and published JSON Schema (v2.0.0)', () => {
+    expectTypeOf<ProblemDetailsT['code']>().toEqualTypeOf<ProblemCodeT>()
+
+    const partitioned = [
+      ...DENIAL_PROBLEM_CODES,
+      ...UNAVAILABLE_DEPENDENCY_PROBLEM_CODES,
+      ...GENERAL_PROBLEM_CODES,
+    ]
+    expect(new Set(partitioned).size).toBe(partitioned.length)
+    expect([...partitioned].sort()).toEqual([...PROBLEM_CODES].sort())
+
+    const baseProblem = {
+      contract_id: PROBLEM_DETAILS_ID,
+      contract_version: PROBLEM_DETAILS_VERSION,
+      type: 'urn:secure-home:problem:test:case',
+      title: 'Test problem',
+      status: 403,
+      detail: 'Direct schema validation check.',
+    }
+
+    // Every denial code rejects missing deciding_control and accepts explicit deciding_control.
+    for (const code of DENIAL_PROBLEM_CODES) {
+      expect(
+        ProblemDetails.safeParse({ ...baseProblem, code }).success,
+        `denial code ${code} without deciding_control must fail`,
+      ).toBe(false)
+
+      expect(
+        ProblemDetails.safeParse({
+          ...baseProblem,
+          code,
+          deciding_control: code.startsWith('authentication.')
+            ? 'authentication'
+            : code === 'safety.policy_denied'
+              ? 'safety_policy'
+              : code === 'sandbox.capability_denied'
+                ? 'sandbox_capability'
+                : 'authorization',
+        }).success,
+        `denial code ${code} with deciding_control must pass`,
+      ).toBe(true)
+    }
+
+    // Every degraded/unavailable code rejects missing or empty unavailable_dependency and accepts non-empty value.
+    for (const code of UNAVAILABLE_DEPENDENCY_PROBLEM_CODES) {
+      expect(
+        ProblemDetails.safeParse({ ...baseProblem, status: 503, code }).success,
+        `unavailable code ${code} without unavailable_dependency must fail`,
+      ).toBe(false)
+
+      expect(
+        ProblemDetails.safeParse({
+          ...baseProblem,
+          status: 503,
+          code,
+          unavailable_dependency: '',
+        }).success,
+        `unavailable code ${code} with empty unavailable_dependency must fail`,
+      ).toBe(false)
+
+      expect(
+        ProblemDetails.safeParse({
+          ...baseProblem,
+          status: 503,
+          code,
+          unavailable_dependency: 'policy-decision-point',
+        }).success,
+        `unavailable code ${code} with unavailable_dependency must pass`,
+      ).toBe(true)
+    }
+
+    // General codes accept omission of both deciding_control and unavailable_dependency.
+    for (const code of GENERAL_PROBLEM_CODES) {
+      expect(
+        ProblemDetails.safeParse({ ...baseProblem, status: 400, code }).success,
+        `general code ${code} without optional control/dependency must pass`,
+      ).toBe(true)
+    }
+
+    // Published problem-details/2.0.0.json structurally enforces the same code-discriminated invariants.
+    const problemSchema = JSON.parse(
+      readFileSync(resolve(schemasDir, 'problem-details/2.0.0.json'), 'utf8'),
+    ) as {
+      oneOf?: { $ref: string }[]
+      $defs: Record<
+        string,
+        { required?: string[]; enum?: string[]; properties?: Record<string, { $ref?: string }> }
+      >
+    }
+
+    expect(problemSchema.oneOf).toEqual([
+      { $ref: '#/$defs/DenialProblemDetails' },
+      { $ref: '#/$defs/UnavailableDependencyProblemDetails' },
+      { $ref: '#/$defs/GeneralProblemDetails' },
+    ])
+    expect(problemSchema.$defs['DenialProblemCode']?.enum).toEqual([...DENIAL_PROBLEM_CODES])
+    expect(problemSchema.$defs['DenialProblemDetails']?.required).toContain('deciding_control')
+    expect(problemSchema.$defs['UnavailableDependencyProblemCode']?.enum).toEqual([
+      ...UNAVAILABLE_DEPENDENCY_PROBLEM_CODES,
+    ])
+    expect(problemSchema.$defs['UnavailableDependencyProblemDetails']?.required).toContain(
+      'unavailable_dependency',
+    )
+    expect(problemSchema.$defs['GeneralProblemCode']?.enum).toEqual([...GENERAL_PROBLEM_CODES])
+    expect(problemSchema.$defs['GeneralProblemDetails']?.required).not.toContain('deciding_control')
+    expect(problemSchema.$defs['GeneralProblemDetails']?.required).not.toContain(
+      'unavailable_dependency',
+    )
   })
 
   it('prohibits BOUNDED as an effective degraded posture in ProblemDetails and DegradedModeClassification', () => {

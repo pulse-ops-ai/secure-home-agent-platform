@@ -19,7 +19,7 @@ import {
 } from '@secure-home/contracts'
 import { createValidationProblem, type ProblemCorrelation } from '@secure-home/errors'
 import { HouseholdEventType, type HouseholdEventTypeT } from '@secure-home/events'
-import type { AnyProjectionConfig } from '@secure-home/query-model'
+import { createQueryInputSchema, type AnyProjectionConfig } from '@secure-home/query-model'
 
 export const HTTP_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'] as const
 export type HttpMethod = (typeof HTTP_METHODS)[number]
@@ -345,6 +345,9 @@ export const validateOperationContractInput = (
   }
 
   if (input.query !== undefined) assertPublishableSchema('query', input.query, violations)
+  if (input.projection !== undefined) {
+    assertPublishableSchema('projection', createQueryInputSchema(input.projection), violations)
+  }
   if (input.body !== undefined) assertPublishableSchema('body', input.body, violations)
   assertPublishableSchema('response', input.response, violations)
 

@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { ResourceResponse } from '@secure-home/contracts'
+import { describeProjectionMetadata } from '@secure-home/query-model'
 import {
   GarageDoorProjectionConfig,
   GarageDoorStateParams,
@@ -168,13 +169,62 @@ describe('GetGarageDoorState operation contract and runtime validation (EX-HH-00
         meta: VALID_META,
       }).ok,
     ).toBe(false)
+
+    // Invalid ambiguous responses (duplicate candidates or non-physical candidates) fail closed.
+    for (const badCandidates of [
+      ['closed', 'closed'],
+      ['closed', 'unknown'],
+      ['closed', 'unavailable'],
+    ]) {
+      expect(
+        validateOperationResponse(GetGarageDoorState, {
+          kind: 'resource',
+          data: {
+            outcome: 'ambiguous',
+            resource: VALID_RESOURCE,
+            reason_code: 'conflicting_sensors',
+            candidate_states: badCandidates,
+            detail: 'Invalid candidate list.',
+            evaluated_at: '2026-08-06T12:00:01Z',
+          },
+          meta: VALID_META,
+        }).ok,
+      ).toBe(false)
+    }
   })
 
-  it('keeps MCP exposure explicitly disabled on the initial read-only catalog', () => {
+  it('keeps MCP exposure explicitly disabled and attaches GarageDoorProjectionConfig to catalog metadata', () => {
     expect(GetGarageDoorState.mcp.eligible).toBe(false)
+    expect(GetGarageDoorState.projection).toBe(GarageDoorProjectionConfig)
     expect(HOUSEHOLD_OPERATION_CATALOG.mcpAllowlist).toEqual([])
     expect(HOUSEHOLD_OPERATION_CATALOG.getCatalogOverview().mcpEligibleCount).toBe(0)
     expect(GarageDoorProjectionConfig.resource).toBe('garage-door')
+
+    const opMeta = HOUSEHOLD_OPERATION_CATALOG.getOperationMetadata('garage.getDoorState')
+    expect(opMeta?.queryCapabilities).toEqual(
+      describeProjectionMetadata(GarageDoorProjectionConfig),
+    )
+    expect(opMeta?.queryCapabilities?.selectableFields).toEqual([
+      'id',
+      'area_id',
+      'outcome',
+      'position',
+      'freshness_status',
+      'observed_at',
+    ])
+    expect(opMeta?.queryCapabilities?.sortableFields).toEqual(['id', 'area_id', 'observed_at'])
+    expect(opMeta?.queryCapabilities?.filterableFields['observed_at']).toEqual([
+      'lt',
+      'lte',
+      'gt',
+      'gte',
+      'between',
+    ])
+    expect(opMeta?.queryCapabilities?.includes['area']).toEqual({
+      maxDepth: 1,
+      cost: 1,
+      description: 'Enclosing household area summary.',
+    })
   })
 })
 
@@ -364,16 +414,48 @@ describe('deterministic single-source OpenAPI 3.1.0 projection (EX-HH-006, PROP-
     expect(getOp?.requestBody).toBeUndefined()
     expect(getOp?.parameters).toEqual([
       expect.objectContaining({ name: 'doorId', in: 'path', required: true }),
+      expect.objectContaining({ name: 'fields', in: 'query', required: false }),
+      expect.objectContaining({ name: 'filters', in: 'query', required: false }),
+      expect.objectContaining({ name: 'sort', in: 'query', required: false }),
+      expect.objectContaining({ name: 'includes', in: 'query', required: false }),
+      expect.objectContaining({ name: 'pageSize', in: 'query', required: false }),
+      expect.objectContaining({ name: 'cursor', in: 'query', required: false }),
+      expect.objectContaining({ name: 'countMode', in: 'query', required: false }),
     ])
+    expect(getOp?.['x-query-capabilities']).toEqual(
+      describeProjectionMetadata(GarageDoorProjectionConfig),
+    )
     expect(getOp?.['x-capability']).toBe('household.garage.read')
     expect(getOp?.['x-sensitivity']).toBe('household-sensitive')
     expect(getOp?.['x-mcp']).toEqual(GetGarageDoorState.mcp)
 
-    // Single-source proof: core schemas projected straight into components.schemas.
+    // Single-source proof: core and projection-derived schemas projected straight into components.schemas.
     expect(first.components.schemas['GarageDoorStateOutcome']).toBeDefined()
     expect(first.components.schemas['HouseholdResourceRef']).toBeDefined()
     expect(first.components.schemas['StateFreshness']).toBeDefined()
     expect(first.components.schemas['ProblemDetails']).toBeDefined()
+    expect(first.components.schemas['garage-door_query_input']).toBeDefined()
+    expect(first.components.schemas['OpaqueCursor']).toBeDefined()
+    expect(first.components.schemas['CountMode']).toBeDefined()
+
+    const queryParamMap = new Map((getOp?.parameters ?? []).map((p) => [`${p.in}:${p.name}`, p]))
+    expect(queryParamMap.get('query:cursor')?.schema).toEqual({
+      $ref: '#/components/schemas/OpaqueCursor',
+    })
+    expect(queryParamMap.get('query:countMode')?.schema).toEqual({
+      $ref: '#/components/schemas/CountMode',
+    })
+    expect(queryParamMap.get('query:pageSize')?.schema).toMatchObject({
+      type: 'integer',
+      minimum: 1,
+      maximum: 50,
+    })
+    expect(first.components.schemas['DenialProblemDetails']).toMatchObject({
+      required: expect.arrayContaining(['code', 'deciding_control']),
+    })
+    expect(first.components.schemas['UnavailableDependencyProblemDetails']).toMatchObject({
+      required: expect.arrayContaining(['code', 'unavailable_dependency']),
+    })
     expect(GarageDoorStateParams.parse({ doorId: 'door:garage-main' }).doorId).toBe(
       'door:garage-main',
     )

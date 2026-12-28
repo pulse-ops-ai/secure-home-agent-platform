@@ -3,7 +3,14 @@
  * (`household-domain-contracts`, Issue #28: EX-HH-004, PROP-HH-002, ADV-006, MUT-004).
  */
 import { describe, expect, it } from 'vitest'
-import { PROBLEM_CODES, ProblemDetails } from '@secure-home/contracts'
+import {
+  DENIAL_PROBLEM_CODES,
+  PROBLEM_CODES,
+  PROBLEM_DETAILS_ID,
+  PROBLEM_DETAILS_VERSION,
+  ProblemDetails,
+  UNAVAILABLE_DEPENDENCY_PROBLEM_CODES,
+} from '@secure-home/contracts'
 import {
   PROBLEM_TAXONOMY,
   ambiguousStateWarning,
@@ -153,6 +160,52 @@ describe('fail-closed problem construction guards (EX-HH-004, ADV-006)', () => {
         detail: 'Missing dependency name',
       }),
     ).toThrow(/unavailableDependency/)
+  })
+
+  it('keeps PROBLEM_TAXONOMY requirement flags in 1-to-1 sync with ProblemDetails 2.0.0 schema variants', () => {
+    const taxonomyDenialCodes = Object.values(PROBLEM_TAXONOMY)
+      .filter((entry) => entry.requiresDecidingControl)
+      .map((entry) => entry.code)
+      .sort()
+    expect(taxonomyDenialCodes).toEqual([...DENIAL_PROBLEM_CODES].sort())
+
+    const taxonomyUnavailableCodes = Object.values(PROBLEM_TAXONOMY)
+      .filter((entry) => entry.requiresUnavailableDependency)
+      .map((entry) => entry.code)
+      .sort()
+    expect(taxonomyUnavailableCodes).toEqual([...UNAVAILABLE_DEPENDENCY_PROBLEM_CODES].sort())
+
+    // Direct schema parse without createProblemDetails enforces the same invariants.
+    expect(
+      ProblemDetails.safeParse({
+        contract_id: PROBLEM_DETAILS_ID,
+        contract_version: PROBLEM_DETAILS_VERSION,
+        type: 'urn:secure-home:problem:authorization:denied',
+        title: 'Authorization denied',
+        status: 403,
+        code: 'authorization.denied',
+        detail: 'Missing deciding_control',
+      }).success,
+    ).toBe(false)
+
+    expect(
+      ProblemDetails.safeParse({
+        contract_id: PROBLEM_DETAILS_ID,
+        contract_version: PROBLEM_DETAILS_VERSION,
+        type: 'urn:secure-home:problem:degraded:dependency-unavailable',
+        title: 'Required dependency unavailable',
+        status: 503,
+        code: 'degraded.dependency_unavailable',
+        detail: 'Missing unavailable_dependency',
+      }).success,
+    ).toBe(false)
+
+    const built = createDeniedProblem({
+      code: 'authorization.denied',
+      decidingControl: 'authorization',
+      detail: 'Denied by policy.',
+    })
+    expect(built.contract_version).toBe(PROBLEM_DETAILS_VERSION)
   })
 
   it('builds field-level RFC 9457 validation problems', () => {

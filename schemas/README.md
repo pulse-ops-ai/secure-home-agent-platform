@@ -3,7 +3,7 @@
 The **canonical, published** contract definitions for the platform's core
 objects — versioned, language-neutral, and the surface external consumers read.
 
-> **Status: runner slice (11 schemas) and household read-only slice (8 schemas) generated.**
+> **Status: runner slice (11 schemas) and household read-only slice (11 schemas across 8 contracts) generated.**
 > Directories `run/`, `action/`, and `automation/` remain documented placeholders
 > for future slices.
 
@@ -35,11 +35,11 @@ objects — versioned, language-neutral, and the surface external consumers read
 | [`early-termination-record/`](early-termination-record/) | early terminal run record | `1.0.0.json` generated | [ADR-0006](../docs/decisions/ADR-0006-separate-agent-implementation-profile-run-and-automation.md) |
 | [`household-resource/`](household-resource/) | canonical household resource ref & sensitivity | `1.0.0.json` generated (#28) | [ADR-0008](../docs/decisions/ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md), [ADR-0012](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) |
 | [`household-principal/`](household-principal/) | caller principal, acting context & correlation | `1.0.0.json` generated (#28) | [ADR-0004](../docs/decisions/ADR-0004-treat-agents-as-clients.md), [ADR-0012](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) |
-| [`household-state/`](household-state/) | read-only household state outcome & garage door | `1.0.0.json` generated (#28) | [ADR-0009](../docs/decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md), [ADR-0012](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) |
+| [`household-state/`](household-state/) | read-only household state outcome & garage door | `1.0.0.json`, `2.0.0.json` generated (#28) | [ADR-0009](../docs/decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md), [ADR-0012](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) |
 | [`authorization-decision-request/`](authorization-decision-request/) | payload-free authorization decision request | `1.0.0.json` generated (#28) | [ADR-0008](../docs/decisions/ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md) |
 | [`authorization-decision/`](authorization-decision/) | discriminated authorization decision | `1.0.0.json` generated (#28) | [ADR-0005](../docs/decisions/ADR-0005-separate-capability-authorization-and-safety.md), [ADR-0008](../docs/decisions/ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md), [ADR-0009](../docs/decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md) |
-| [`problem-details/`](problem-details/) | RFC 9457 ProblemDetails & degraded diagnostics | `1.0.0.json` generated (#28) | [ADR-0005](../docs/decisions/ADR-0005-separate-capability-authorization-and-safety.md), [ADR-0009](../docs/decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md), [ADR-0012](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) |
-| [`response-envelope/`](response-envelope/) | Resource, Collection & OperationAccepted envelopes | `1.0.0.json` generated (#28) | [ADR-0012](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) |
+| [`problem-details/`](problem-details/) | RFC 9457 ProblemDetails & degraded diagnostics | `1.0.0.json`, `2.0.0.json` generated (#28) | [ADR-0005](../docs/decisions/ADR-0005-separate-capability-authorization-and-safety.md), [ADR-0009](../docs/decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md), [ADR-0012](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) |
+| [`response-envelope/`](response-envelope/) | Resource, Collection & OperationAccepted envelopes | `1.0.0.json`, `2.0.0.json` generated (#28) | [ADR-0012](../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) |
 | [`household-audit-event/`](household-audit-event/) | household audit & outcome events | `1.0.0.json` generated (#28) | [ADR-0004](../docs/decisions/ADR-0004-treat-agents-as-clients.md), [ADR-0008](../docs/decisions/ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md), [ADR-0009](../docs/decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md) |
 | [`run/`](run/) | one invocation of one profile (placeholder) | placeholder | [ADR-0006](../docs/decisions/ADR-0006-separate-agent-implementation-profile-run-and-automation.md) |
 | [`action/`](action/) | a requested household action (actuation slice) | placeholder | [ADR-0005](../docs/decisions/ADR-0005-separate-capability-authorization-and-safety.md) |

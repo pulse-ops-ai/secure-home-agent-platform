@@ -3,7 +3,7 @@
 The canonical schema for **RFC 9457 ProblemDetails** error responses and
 degraded-mode diagnostics.
 
-> **Status: `1.0.0.json` generated** from the authored Zod contract in
+> **Status: `1.0.0.json` (superseded, retained) and `2.0.0.json` (current) generated** from the authored Zod contract in
 > [`packages/contracts`](../../packages/contracts/) (`household-domain-contracts`,
 > Issue #28) — regenerate via `pnpm --filter @secure-home/contracts run generate`;
 > never hand-edit. The `$id` embeds the exact contract version and is recorded
@@ -17,6 +17,11 @@ degraded-mode diagnostics.
   `degraded_mode`, `effective_degraded_posture`, and structured `field_errors`.
 - Distinct codes separating `unknown`, `unavailable`, `ambiguous`, `stale`,
   `denied`, `binding_failure`, and `dependency_unavailable`.
+- In `2.0.0`, code-discriminated `oneOf` variants enforce required
+  `deciding_control` on denial codes (`authentication.*`, `authorization.*`,
+  `safety.policy_denied`, `sandbox.capability_denied`) and required
+  `unavailable_dependency` on degraded/unavailable codes (`degraded.*`,
+  `state.unavailable`) directly in the published JSON Schema.
 
 ## What does not belong here
 

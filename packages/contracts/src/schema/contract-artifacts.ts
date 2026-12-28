@@ -35,6 +35,12 @@ import {
   ResponseEnvelopeContract,
 } from '../household/index.js'
 import {
+  RESPONSE_ENVELOPE_V1_VERSION,
+  ResponseEnvelopeContractV1,
+} from '../household/envelopes-v1.js'
+import { PROBLEM_DETAILS_V1_VERSION, ProblemDetailsV1 } from '../household/problem-details-v1.js'
+import { HOUSEHOLD_STATE_V1_VERSION, HouseholdStateContractV1 } from '../household/state-v1.js'
+import {
   LAUNCH_ASSERTION_ID,
   LAUNCH_ASSERTION_VERSION,
   LaunchAssertion,
@@ -88,6 +94,13 @@ export const CONTRACT_ARTIFACTS: readonly ContractArtifact[] = [
     version: HOUSEHOLD_PRINCIPAL_VERSION,
     schema: HouseholdPrincipalContract,
   },
+  // Superseded 1.0.0 retained and still generated: the ledger appends,
+  // never rewrites, and published versions stay published.
+  {
+    id: HOUSEHOLD_STATE_ID,
+    version: HOUSEHOLD_STATE_V1_VERSION,
+    schema: HouseholdStateContractV1,
+  },
   {
     id: HOUSEHOLD_STATE_ID,
     version: HOUSEHOLD_STATE_VERSION,
@@ -105,8 +118,18 @@ export const CONTRACT_ARTIFACTS: readonly ContractArtifact[] = [
   },
   {
     id: PROBLEM_DETAILS_ID,
+    version: PROBLEM_DETAILS_V1_VERSION,
+    schema: ProblemDetailsV1,
+  },
+  {
+    id: PROBLEM_DETAILS_ID,
     version: PROBLEM_DETAILS_VERSION,
     schema: ProblemDetails,
+  },
+  {
+    id: RESPONSE_ENVELOPE_ID,
+    version: RESPONSE_ENVELOPE_V1_VERSION,
+    schema: ResponseEnvelopeContractV1,
   },
   {
     id: RESPONSE_ENVELOPE_ID,

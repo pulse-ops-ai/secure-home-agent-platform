@@ -10,7 +10,7 @@ import { ResponseWarning } from './problem-details.js'
 import { GarageDoorStateOutcome } from './state.js'
 
 export const RESPONSE_ENVELOPE_ID = 'response-envelope' as const
-export const RESPONSE_ENVELOPE_VERSION = '1.0.0' as const
+export const RESPONSE_ENVELOPE_VERSION = '2.0.0' as const
 
 export const OpaqueCursor = z
   .string()
@@ -405,7 +405,7 @@ const EXAMPLE_GARAGE_RESPONSE_META = {
   request_id: 'req-01j0000000000000000000001',
   correlation_id: 'corr-01j0000000000000000000001',
   generated_at: '2026-08-06T12:00:01Z',
-  schema_version: '1.0.0',
+  schema_version: RESPONSE_ENVELOPE_VERSION,
   warnings: [],
 }
 
@@ -504,7 +504,7 @@ export const ResponseEnvelopeContract = z
             request_id: 'req-01j0000000000000000000001',
             correlation_id: 'corr-01j0000000000000000000001',
             generated_at: '2026-08-06T12:00:01Z',
-            schema_version: '1.0.0',
+            schema_version: RESPONSE_ENVELOPE_VERSION,
             warnings: [],
           },
         },

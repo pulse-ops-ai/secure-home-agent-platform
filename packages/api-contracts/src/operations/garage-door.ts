@@ -93,6 +93,7 @@ export const GetGarageDoorState = defineOperation({
   description:
     'Returns the canonical read-only state outcome for a single garage door, keeping known (fresh/stale), unknown, unavailable, and ambiguous strictly distinct.',
   params: GarageDoorStateParams,
+  projection: GarageDoorProjectionConfig,
   response: GarageDoorStateResourceResponse,
   responseStatus: 200,
   errorResponses: [
