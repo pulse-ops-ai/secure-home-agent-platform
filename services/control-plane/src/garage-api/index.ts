@@ -35,6 +35,6 @@ export {
   GarageApiAuditTraceRegistry,
   GarageApiProblemException,
   type CreateGarageApiAuthorizationAuditRecorderOptions,
-  type RequestAuditTraceRegistration,
+  type RunWithTraceResult,
   type SubstrateReadMetricsSnapshot,
 } from './tokens.js'

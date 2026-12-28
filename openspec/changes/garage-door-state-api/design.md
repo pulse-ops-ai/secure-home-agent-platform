@@ -50,18 +50,21 @@ services/control-plane/src/garage-api/
 
 ## Decisions
 
-### D1: Compose `GarageApiAuditTraceRegistry` with `#33`'s dynamic `trace` + `onRecorded` recorder
+### D1: Compose `AsyncLocalStorage`-backed `GarageApiAuditTraceRegistry` with `#33`'s dynamic `trace` + `onRecorded` recorder
 
-- **Decision:** Register each authenticated request's `HouseholdAuditTrace` and
-  `audit.buffered` callback in a prototype-safe `Map` keyed by `request_id`
-  (cleaned up in `finally`), and bind `#33`'s
-  `createHouseholdAuditSinkAuthorizationRecorder` directly to that registry.
-- **Rationale:** Ensures `household.authz.decided` is emitted once onto the
-  exact causal chain started by `household.authn.succeeded`, advances
-  `trace.currentCausationId` for subsequent `household.state.read` /
-  `household.degraded.refused` / `household.authz.binding_failure` events,
-  propagates `audit.buffered` warnings back to the HTTP response, and propagates
-  `AuditBufferOverflowError` fail-closed.
+- **Decision:** Bind each authenticated request's `HouseholdAuditTrace` and
+  `audit.buffered` callback inside `AsyncLocalStorage<ActiveRequestAuditState>`
+  (`runWithTrace(...)`), verifying `store.trace.requestId === requestId`, and
+  connect `#33`'s `createHouseholdAuditSinkAuthorizationRecorder` directly to
+  that registry.
+- **Rationale:** Guarantees strict per-request isolation even when concurrent
+  HTTP requests share identical caller-supplied `x-request-id` headers (zero
+  cross-request bleed, zero HTTP 500 trace collisions, and zero duplicate
+  `household.authz.decided` events), advances `trace.currentCausationId` for
+  subsequent `household.state.read` / `household.degraded.refused` /
+  `household.authz.binding_failure` events, propagates `audit.buffered` warnings
+  back to the HTTP response, and propagates `AuditBufferOverflowError`
+  fail-closed.
 
 ### D2: Add canonical-ID-only `findCanonicalGarageDoor` / `readGarageDoorStateByCanonicalId` on `GarageDoorStateService`
 

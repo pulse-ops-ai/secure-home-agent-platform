@@ -47,7 +47,7 @@ import {
   TOPOLOGY_SCHEMA_VERSION,
   type HouseholdTopology,
 } from '../topology/index.js'
-import { startGovernedControlPlane } from './garage-api.module.js'
+import { type RunningGovernedControlPlane, startGovernedControlPlane } from './garage-api.module.js'
 import { CountingGarageDoorSubstrateReader } from './tokens.js'
 
 export interface GarageHttpDemoScenarioRecord {
@@ -425,6 +425,7 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
   // - `agent:expired-delegate` expired at 11:30:00Z (expired)
   let currentTimeMs = Date.parse('2026-08-06T12:00:10.000Z')
   const now = (): Date => new Date(currentTimeMs)
+  let activeSubId: number | undefined
 
   const initialTs = '2026-08-06T12:00:00.000Z'
   const haServer = new FakeHomeAssistantServer({
@@ -453,54 +454,42 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         device_class: 'garage_door',
       }),
     ],
-  })
-
-  const { url: haUrl } = await haServer.start()
-
-  const haClient = new ReadOnlyHomeAssistantClient({
-    config: {
-      url: haUrl,
-      credential: credentialBox,
-      maxAgeSeconds: 60,
-      maxFutureSkewSeconds: 5,
-      autoReconnect: true,
-      reconnectBaseDelayMs: 25,
-      reconnectMaxDelayMs: 50,
-      heartbeatIntervalMs: 30_000,
-      heartbeatTimeoutMs: 5_000,
+    onGetStates: ({ subscriptionId, reply }) => {
+      activeSubId = subscriptionId
+      reply()
     },
-    now,
   })
-  const countingReader = new CountingGarageDoorSubstrateReader(haClient)
 
   const tokenIssuer = createSyntheticTokenIssuer({
     algorithm: 'EdDSA',
     now,
-    defaultTtlSeconds: 7_200,
+    defaultTtlSeconds: 28_800,
   })
 
   const tokens = {
-    homeowner: tokenIssuer.issueUserToken({ sub: 'user:homeowner', ttlSeconds: 7_200 }),
-    neighbor: tokenIssuer.issueUserToken({ sub: 'user:neighbor', ttlSeconds: 7_200 }),
+    homeowner: tokenIssuer.issueUserToken({ sub: 'user:homeowner', ttlSeconds: 28_800 }),
+    neighbor: tokenIssuer.issueUserToken({ sub: 'user:neighbor', ttlSeconds: 28_800 }),
+    guestActive: tokenIssuer.issueUserToken({ sub: 'user:guest-active', ttlSeconds: 28_800 }),
+    guestExpired: tokenIssuer.issueUserToken({ sub: 'user:guest-expired', ttlSeconds: 28_800 }),
     expiredHomeowner: tokenIssuer.issueUserToken({ sub: 'user:homeowner', ttlSeconds: -120 }),
     delegatedAgent: tokenIssuer.issueDelegatedAgentToken({
       sub: 'agent:home-status',
       actorSub: 'user:homeowner',
-      ttlSeconds: 7_200,
+      ttlSeconds: 28_800,
     }),
     autonomousAgent: tokenIssuer.issueAutonomousAgentToken({
       sub: 'agent:home-status',
-      ttlSeconds: 7_200,
+      ttlSeconds: 28_800,
     }),
     rogueAgent: tokenIssuer.issueDelegatedAgentToken({
       sub: 'agent:rogue',
       actorSub: 'user:homeowner',
-      ttlSeconds: 7_200,
+      ttlSeconds: 28_800,
     }),
     expiredDelegateAgent: tokenIssuer.issueDelegatedAgentToken({
       sub: 'agent:expired-delegate',
       actorSub: 'user:homeowner',
-      ttlSeconds: 7_200,
+      ttlSeconds: 28_800,
     }),
   } as const
 
@@ -508,6 +497,8 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
     ephemeralHaAuth,
     tokens.homeowner,
     tokens.neighbor,
+    tokens.guestActive,
+    tokens.guestExpired,
     tokens.expiredHomeowner,
     tokens.delegatedAgent,
     tokens.autonomousAgent,
@@ -515,153 +506,175 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
     tokens.expiredDelegateAgent,
   ])
 
-  await haClient.connect()
-
-  const controlPlane = await startGovernedControlPlane({
-    silentLogs: true,
-    identity: {
-      verifier: tokenIssuer.verifierConfig,
-      normalization: tokenIssuer.defaultNormalizationPolicy,
-    },
-    topology: createGovernedDemoTopology(),
-    reader: countingReader,
-    authorization: {
-      kind: 'openfga_reference',
-      tuples: HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
-    },
-    audit: {
-      bufferCapacity: 4,
-    },
-    clock: now,
-  })
-
   const scenarios: GarageHttpDemoScenarioRecord[] = []
   const rawPayloadsForLeakScan: string[] = []
   let allContractsValid = true
   let allZeroReadDenialsVerified = true
   let allAuditTracesJoined = true
 
-  const invokeHttp = async (params: {
-    readonly id: string
-    readonly title: string
-    readonly path: string
-    readonly caller: string
-    readonly bearerJws?: string
-    readonly extraHeaders?: Readonly<Record<string, string>>
-    readonly expectZeroReads?: boolean
-    readonly expectAuditEvents?: boolean
-    readonly evaluate: (ctx: {
-      readonly status: number
-      readonly body: unknown
-      readonly responseText: string
-      readonly echoedCorrelationId: string | null
-      readonly substrateReadCount: number
-      readonly auditEvents: readonly HouseholdAuditEventT[]
-      readonly auditCausalChainValid: boolean
-    }) => {
-      readonly passed: boolean
-      readonly outcome: string
-      readonly position?: string
-      readonly freshness?: 'fresh' | 'stale'
-      readonly reasonCode?: string
-      readonly problemCode?: string
-      readonly warningCodes: readonly string[]
-    }
-  }): Promise<{
-    readonly status: number
-    readonly body: unknown
-    readonly correlationId: string
-    readonly auditEvents: readonly HouseholdAuditEventT[]
-  }> => {
-    const correlationId = `corr-demo-${params.id.replace(/[^a-z0-9-]/gi, '-')}`
-    countingReader.reset()
-
-    const headers: Record<string, string> = {
-      'x-correlation-id': correlationId,
-      ...(params.bearerJws !== undefined ? { authorization: `Bearer ${params.bearerJws}` } : {}),
-      ...(params.extraHeaders ?? {}),
-    }
-
-    const res = await fetch(`${controlPlane.url}${params.path}`, {
-      method: 'GET',
-      headers,
-    })
-    const responseText = await res.text()
-    rawPayloadsForLeakScan.push(responseText)
-
-    const body: unknown = JSON.parse(responseText)
-    const echoedCorrelationId = res.headers.get('x-correlation-id')
-    const metrics = countingReader.getMetrics()
-    const substrateReadCount = metrics.totalStateReadCalls
-
-    if (res.status === 200) {
-      const valid = validateOperationResponse(GetGarageDoorState, body)
-      if (!valid.ok) {
-        allContractsValid = false
-      }
-    } else {
-      if (!ProblemDetails.safeParse(body).success) {
-        allContractsValid = false
-      }
-    }
-
-    if (params.expectZeroReads === true && substrateReadCount !== 0) {
-      allZeroReadDenialsVerified = false
-    }
-
-    const auditEvents = await controlPlane.auditSink.queryByCorrelationId(correlationId)
-    rawPayloadsForLeakScan.push(JSON.stringify(auditEvents))
-
-    const auditCausalChainValid =
-      params.expectAuditEvents === false
-        ? true
-        : verifyCausalChain(auditEvents, correlationId) && echoedCorrelationId === correlationId
-
-    if (params.expectAuditEvents !== false && !auditCausalChainValid) {
-      allAuditTracesJoined = false
-    }
-
-    const evalResult = params.evaluate({
-      status: res.status,
-      body,
-      responseText,
-      echoedCorrelationId,
-      substrateReadCount,
-      auditEvents,
-      auditCausalChainValid,
-    })
-
-    const scenarioPassed =
-      evalResult.passed &&
-      (params.expectZeroReads !== true || substrateReadCount === 0) &&
-      (params.expectAuditEvents === false || auditCausalChainValid)
-
-    scenarios.push(
-      Object.freeze({
-        id: params.id,
-        title: params.title,
-        method: 'GET' as const,
-        path: params.path,
-        caller: params.caller,
-        httpStatus: res.status,
-        correlationId,
-        outcome: evalResult.outcome,
-        ...(evalResult.position !== undefined ? { position: evalResult.position } : {}),
-        ...(evalResult.freshness !== undefined ? { freshness: evalResult.freshness } : {}),
-        ...(evalResult.reasonCode !== undefined ? { reasonCode: evalResult.reasonCode } : {}),
-        ...(evalResult.problemCode !== undefined ? { problemCode: evalResult.problemCode } : {}),
-        warningCodes: Object.freeze([...evalResult.warningCodes]),
-        substrateReadCount,
-        auditEventTypes: Object.freeze(auditEvents.map((e) => e.event_type)),
-        auditCausalChainValid,
-        passed: scenarioPassed,
-      }),
-    )
-
-    return { status: res.status, body, correlationId, auditEvents }
-  }
+  let haClient: ReadOnlyHomeAssistantClient | undefined
+  let controlPlane: RunningGovernedControlPlane | undefined
 
   try {
+    const { url: haUrl } = await haServer.start()
+
+    haClient = new ReadOnlyHomeAssistantClient({
+      config: {
+        url: haUrl,
+        credential: credentialBox,
+        maxAgeSeconds: 60,
+        maxFutureSkewSeconds: 5,
+        autoReconnect: true,
+        reconnectBaseDelayMs: 25,
+        reconnectMaxDelayMs: 50,
+        heartbeatIntervalMs: 30_000,
+        heartbeatTimeoutMs: 5_000,
+      },
+      now,
+    })
+    const countingReader = new CountingGarageDoorSubstrateReader(haClient)
+
+    await haClient.connect()
+
+    controlPlane = await startGovernedControlPlane({
+      silentLogs: true,
+      identity: {
+        verifier: tokenIssuer.verifierConfig,
+        normalization: tokenIssuer.defaultNormalizationPolicy,
+      },
+      topology: createGovernedDemoTopology(),
+      reader: countingReader,
+      authorization: {
+        kind: 'openfga_reference',
+        tuples: HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+      },
+      audit: {
+        bufferCapacity: 4,
+      },
+      clock: now,
+    })
+
+    const activeControlPlane = controlPlane
+
+    const invokeHttp = async (params: {
+      readonly id: string
+      readonly title: string
+      readonly path: string
+      readonly caller: string
+      readonly bearerJws?: string
+      readonly extraHeaders?: Readonly<Record<string, string>>
+      readonly expectZeroReads?: boolean
+      readonly expectAuditEvents?: boolean
+      readonly evaluate: (ctx: {
+        readonly status: number
+        readonly body: unknown
+        readonly responseText: string
+        readonly echoedCorrelationId: string | null
+        readonly substrateReadCount: number
+        readonly auditEvents: readonly HouseholdAuditEventT[]
+        readonly auditCausalChainValid: boolean
+      }) => {
+        readonly passed: boolean
+        readonly outcome: string
+        readonly position?: string
+        readonly freshness?: 'fresh' | 'stale'
+        readonly reasonCode?: string
+        readonly problemCode?: string
+        readonly warningCodes: readonly string[]
+      }
+    }): Promise<{
+      readonly status: number
+      readonly body: unknown
+      readonly correlationId: string
+      readonly auditEvents: readonly HouseholdAuditEventT[]
+    }> => {
+      const correlationId = `corr-demo-${params.id.replace(/[^a-z0-9-]/gi, '-')}`
+      countingReader.reset()
+
+      const headers: Record<string, string> = {
+        'x-correlation-id': correlationId,
+        ...(params.bearerJws !== undefined ? { authorization: `Bearer ${params.bearerJws}` } : {}),
+        ...(params.extraHeaders ?? {}),
+      }
+
+      const res = await fetch(`${activeControlPlane.url}${params.path}`, {
+        method: 'GET',
+        headers,
+      })
+      const responseText = await res.text()
+      rawPayloadsForLeakScan.push(responseText)
+
+      const body: unknown = JSON.parse(responseText)
+      const echoedCorrelationId = res.headers.get('x-correlation-id')
+      const metrics = countingReader.getMetrics()
+      const substrateReadCount = metrics.totalStateReadCalls
+
+      if (res.status === 200) {
+        const valid = validateOperationResponse(GetGarageDoorState, body)
+        if (!valid.ok) {
+          allContractsValid = false
+        }
+      } else {
+        if (!ProblemDetails.safeParse(body).success) {
+          allContractsValid = false
+        }
+      }
+
+      if (params.expectZeroReads === true && substrateReadCount !== 0) {
+        allZeroReadDenialsVerified = false
+      }
+
+      const auditEvents = await activeControlPlane.auditSink.queryByCorrelationId(correlationId)
+      rawPayloadsForLeakScan.push(JSON.stringify(auditEvents))
+
+      const auditCausalChainValid =
+        params.expectAuditEvents === false
+          ? true
+          : verifyCausalChain(auditEvents, correlationId) && echoedCorrelationId === correlationId
+
+      if (params.expectAuditEvents !== false && !auditCausalChainValid) {
+        allAuditTracesJoined = false
+      }
+
+      const evalResult = params.evaluate({
+        status: res.status,
+        body,
+        responseText,
+        echoedCorrelationId,
+        substrateReadCount,
+        auditEvents,
+        auditCausalChainValid,
+      })
+
+      const scenarioPassed =
+        evalResult.passed &&
+        (params.expectZeroReads !== true || substrateReadCount === 0) &&
+        (params.expectAuditEvents === false || auditCausalChainValid)
+
+      scenarios.push(
+        Object.freeze({
+          id: params.id,
+          title: params.title,
+          method: 'GET' as const,
+          path: params.path,
+          caller: params.caller,
+          httpStatus: res.status,
+          correlationId,
+          outcome: evalResult.outcome,
+          ...(evalResult.position !== undefined ? { position: evalResult.position } : {}),
+          ...(evalResult.freshness !== undefined ? { freshness: evalResult.freshness } : {}),
+          ...(evalResult.reasonCode !== undefined ? { reasonCode: evalResult.reasonCode } : {}),
+          ...(evalResult.problemCode !== undefined ? { problemCode: evalResult.problemCode } : {}),
+          warningCodes: Object.freeze([...evalResult.warningCodes]),
+          substrateReadCount,
+          auditEventTypes: Object.freeze(auditEvents.map((e) => e.event_type)),
+          auditCausalChainValid,
+          passed: scenarioPassed,
+        }),
+      )
+
+      return { status: res.status, body, correlationId, auditEvents }
+    }
     // 1. Authorized fresh closed — human homeowner
     await invokeHttp({
       id: '01-homeowner-closed-fresh',
@@ -1435,10 +1448,350 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         return { passed: ok, outcome: 'denied', problemCode: prob.code, warningCodes: [] }
       },
     })
+
+    // 16. Time-bounded guest access: active guest permitted before expiry, expired guest denied (0 reads)
+    await invokeHttp({
+      id: '16a-guest-active-before-expiry',
+      title: 'Active guest (user:guest-active before 18:00Z) -> 200 permitted',
+      path: '/v1/garage/doors/door:garage-main/state',
+      caller: 'user:guest-active',
+      bearerJws: tokens.guestActive,
+      evaluate: ({ status, body }) => {
+        const res = body as GarageDoorStateResourceResponseT
+        const ok = status === 200 && res.data.outcome === 'known'
+        return {
+          passed: ok,
+          outcome: res.data.outcome,
+          ...(res.data.outcome === 'known'
+            ? { position: res.data.value.position, freshness: res.data.freshness.status }
+            : {}),
+          warningCodes: res.meta.warnings.map((w) => w.code),
+        }
+      },
+    })
+    await invokeHttp({
+      id: '16b-guest-expired-denied',
+      title: 'Expired guest (user:guest-expired) -> 403 denied (0 reads)',
+      path: '/v1/garage/doors/door:garage-main/state',
+      caller: 'user:guest-expired',
+      bearerJws: tokens.guestExpired,
+      expectZeroReads: true,
+      evaluate: ({ status, body }) => {
+        const prob = body as ProblemDetailsT
+        const ok = status === 403 && prob.code === 'authorization.denied'
+        return { passed: ok, outcome: 'denied', problemCode: prob.code, warningCodes: [] }
+      },
+    })
+
+    // 17. All 4 Track 2 state-integrity regressions verified end-to-end over real HTTP
+    // 17a (Track 2 R1): Mismatched entity_id in state_changed frame rejected (door left stays open)
+    {
+      const openTs = '2026-08-06T12:04:10.000Z'
+      currentTimeMs = Date.parse('2026-08-06T12:04:15.000Z')
+      await pushAndWait(
+        haServer,
+        haClient,
+        'cover.left_garage_door',
+        makeHaState('cover.left_garage_door', 'open', openTs, {
+          device_class: 'garage',
+          current_position: 100,
+        }),
+        openTs,
+      )
+      await pushAndWait(
+        haServer,
+        haClient,
+        'binary_sensor.left_garage_door_contact',
+        makeHaState('binary_sensor.left_garage_door_contact', 'on', openTs, {
+          device_class: 'garage_door',
+        }),
+        openTs,
+      )
+      haServer.sendRawFrameToAll({
+        id: activeSubId,
+        type: 'event',
+        event: {
+          event_type: 'state_changed',
+          time_fired: '2026-08-06T12:04:12.000+00:00',
+          data: {
+            entity_id: 'cover.left_garage_door',
+            new_state: makeHaState(
+              'cover.right_garage_door',
+              'closed',
+              '2026-08-06T12:04:12.000+00:00',
+              { device_class: 'garage', current_position: 0 },
+            ),
+          },
+        },
+      })
+      await haClient.ping()
+      await invokeHttp({
+        id: '17a-track2-mismatched-entity-id',
+        title: 'Track 2 R1: Mismatched entity_id frame rejected -> door:garage-left remains open',
+        path: '/v1/garage/doors/door:garage-left/state',
+        caller: 'user:homeowner',
+        bearerJws: tokens.homeowner,
+        evaluate: ({ status, body }) => {
+          const res = body as GarageDoorStateResourceResponseT
+          const ok =
+            status === 200 &&
+            res.data.outcome === 'known' &&
+            res.data.value.position === 'open' &&
+            res.data.freshness.status === 'fresh'
+          return {
+            passed: ok,
+            outcome: res.data.outcome,
+            ...(res.data.outcome === 'known'
+              ? { position: res.data.value.position, freshness: res.data.freshness.status }
+              : {}),
+            warningCodes: res.meta.warnings.map((w) => w.code),
+          }
+        },
+      })
+    }
+
+    // 17b (Track 2 R2): Future-dated +10m reading stays unknown even after local clock catches up
+    {
+      const futureTs = '2026-08-06T12:15:00.000Z'
+      currentTimeMs = Date.parse('2026-08-06T12:05:00.000Z')
+      await pushAndWait(
+        haServer,
+        haClient,
+        'cover.main_garage_door',
+        makeHaState('cover.main_garage_door', 'closed', futureTs, {
+          device_class: 'garage',
+          current_position: 0,
+        }),
+        '2026-08-06T12:05:00.000Z',
+      )
+      await pushAndWait(
+        haServer,
+        haClient,
+        'binary_sensor.main_garage_door_contact',
+        makeHaState('binary_sensor.main_garage_door_contact', 'off', futureTs, {
+          device_class: 'garage_door',
+        }),
+        '2026-08-06T12:05:00.000Z',
+      )
+      // Advance local clock past futureTs -> MUST stay unknown!
+      currentTimeMs = Date.parse('2026-08-06T12:15:05.000Z')
+      await invokeHttp({
+        id: '17b-track2-future-skew-catchup',
+        title: 'Track 2 R2: Future-dated +10m sensor stays unknown after clock catch-up',
+        path: '/v1/garage/doors/door:garage-main/state',
+        caller: 'user:homeowner',
+        bearerJws: tokens.homeowner,
+        evaluate: ({ status, body }) => {
+          const res = body as GarageDoorStateResourceResponseT
+          const ok =
+            status === 200 &&
+            res.data.outcome === 'unknown' &&
+            res.data.reason_code === 'sensor_indeterminate'
+          return {
+            passed: ok,
+            outcome: res.data.outcome,
+            ...(res.data.outcome !== 'known' ? { reasonCode: res.data.reason_code } : {}),
+            warningCodes: res.meta.warnings.map((w) => w.code),
+          }
+        },
+      })
+    }
+
+    // 17c (Track 2 R3): Refresh snapshot omission + delayed pre-snapshot closed event does NOT resurrect
+    {
+      currentTimeMs = Date.parse('2026-08-06T12:15:20.000Z')
+      haServer.setStates([
+        makeHaState('binary_sensor.main_garage_door_contact', 'off', '2026-08-06T12:15:15.000Z', {
+          device_class: 'garage_door',
+        }),
+        makeHaState('cover.left_garage_door', 'open', '2026-08-06T12:15:15.000Z', {
+          device_class: 'garage',
+          current_position: 100,
+        }),
+        makeHaState('binary_sensor.left_garage_door_contact', 'on', '2026-08-06T12:15:15.000Z', {
+          device_class: 'garage_door',
+        }),
+        makeHaState('cover.right_garage_door', 'closed', '2026-08-06T12:15:15.000Z', {
+          device_class: 'garage',
+          current_position: 0,
+        }),
+        makeHaState('binary_sensor.right_garage_door_contact', 'off', '2026-08-06T12:15:15.000Z', {
+          device_class: 'garage_door',
+        }),
+      ])
+      await haClient.refreshStates()
+      currentTimeMs = Date.parse('2026-08-06T12:15:22.000Z')
+      haServer.pushStateChange(
+        'cover.main_garage_door',
+        makeHaState('cover.main_garage_door', 'closed', '2026-08-06T12:15:12.000Z', {
+          device_class: 'garage',
+          current_position: 0,
+        }),
+        '2026-08-06T12:15:12.000Z',
+      )
+      await haClient.ping()
+      await invokeHttp({
+        id: '17c-track2-snapshot-omission-no-resurrect',
+        title: 'Track 2 R3: Delayed pre-snapshot closed event cannot resurrect omitted entity',
+        path: '/v1/garage/doors/door:garage-main/state',
+        caller: 'user:homeowner',
+        bearerJws: tokens.homeowner,
+        evaluate: ({ status, body }) => {
+          const res = body as GarageDoorStateResourceResponseT
+          const ok =
+            status === 200 &&
+            res.data.outcome === 'unknown' &&
+            res.data.reason_code === 'sensor_indeterminate'
+          return {
+            passed: ok,
+            outcome: res.data.outcome,
+            ...(res.data.outcome !== 'known' ? { reasonCode: res.data.reason_code } : {}),
+            warningCodes: res.meta.warnings.map((w) => w.code),
+          }
+        },
+      })
+    }
+
+    // 17d (Track 2 R4a): Microsecond same-ms ordering (...100999Z vs ...100001Z) preserved
+    {
+      currentTimeMs = Date.parse('2026-08-06T12:15:30.000Z')
+      const newerMicros = '2026-08-06T12:15:28.100999Z'
+      const olderSameMsMicros = '2026-08-06T12:15:28.100001Z'
+      await pushAndWait(
+        haServer,
+        haClient,
+        'cover.left_garage_door',
+        makeHaState('cover.left_garage_door', 'open', newerMicros, {
+          device_class: 'garage',
+          current_position: 100,
+        }),
+        newerMicros,
+      )
+      await pushAndWait(
+        haServer,
+        haClient,
+        'binary_sensor.left_garage_door_contact',
+        makeHaState('binary_sensor.left_garage_door_contact', 'on', newerMicros, {
+          device_class: 'garage_door',
+        }),
+        newerMicros,
+      )
+      haServer.pushStateChange(
+        'cover.left_garage_door',
+        makeHaState('cover.left_garage_door', 'closed', olderSameMsMicros, {
+          device_class: 'garage',
+          current_position: 0,
+        }),
+        olderSameMsMicros,
+      )
+      haServer.pushStateChange(
+        'binary_sensor.left_garage_door_contact',
+        makeHaState('binary_sensor.left_garage_door_contact', 'off', olderSameMsMicros, {
+          device_class: 'garage_door',
+        }),
+        olderSameMsMicros,
+      )
+      await haClient.ping()
+      await invokeHttp({
+        id: '17d-track2-microsecond-ordering',
+        title: 'Track 2 R4a: Microsecond same-ms ordering (...100999Z > ...100001Z) preserved',
+        path: '/v1/garage/doors/door:garage-left/state',
+        caller: 'user:homeowner',
+        bearerJws: tokens.homeowner,
+        evaluate: ({ status, body }) => {
+          const res = body as GarageDoorStateResourceResponseT
+          const ok =
+            status === 200 &&
+            res.data.outcome === 'known' &&
+            res.data.value.position === 'open' &&
+            res.data.freshness.observed_at === newerMicros
+          return {
+            passed: ok,
+            outcome: res.data.outcome,
+            ...(res.data.outcome === 'known'
+              ? { position: res.data.value.position, freshness: res.data.freshness.status }
+              : {}),
+            warningCodes: res.meta.warnings.map((w) => w.code),
+          }
+        },
+      })
+    }
+
+    // 17e (Track 2 R4b): Exact-microsecond conflicting tie fails closed as ambiguous
+    {
+      const tieMicros = '2026-08-06T12:15:29.101500Z'
+      await pushAndWait(
+        haServer,
+        haClient,
+        'cover.right_garage_door',
+        makeHaState('cover.right_garage_door', 'open', tieMicros, {
+          device_class: 'garage',
+          current_position: 100,
+        }),
+        tieMicros,
+      )
+      const tieNotice = waitForStateNotification(
+        haClient,
+        (event) =>
+          event.entityId === 'cover.right_garage_door' &&
+          event.current?.conflictingTieAtSameInstant === true,
+      )
+      haServer.pushStateChange(
+        'cover.right_garage_door',
+        makeHaState('cover.right_garage_door', 'closed', tieMicros, {
+          device_class: 'garage',
+          current_position: 0,
+        }),
+        tieMicros,
+      )
+      await tieNotice
+      await invokeHttp({
+        id: '17e-track2-microsecond-conflicting-tie',
+        title: 'Track 2 R4b: Exact-microsecond conflicting tie fails closed -> ambiguous',
+        path: '/v1/garage/doors/door:garage-right/state',
+        caller: 'user:homeowner',
+        bearerJws: tokens.homeowner,
+        evaluate: ({ status, body }) => {
+          const res = body as GarageDoorStateResourceResponseT
+          const ok =
+            status === 200 &&
+            res.data.outcome === 'ambiguous' &&
+            res.data.reason_code === 'conflicting_sources' &&
+            res.data.candidate_states.includes('open') &&
+            res.data.candidate_states.includes('closed')
+          return {
+            passed: ok,
+            outcome: res.data.outcome,
+            ...(res.data.outcome !== 'known' ? { reasonCode: res.data.reason_code } : {}),
+            warningCodes: res.meta.warnings.map((w) => w.code),
+          }
+        },
+      })
+    }
+
+    // 16c: Advance clock to guest expiry boundary (18:00:00Z) -> previously permitted guest immediately denied (0 reads, zero caching)
+    currentTimeMs = Date.parse('2026-08-06T18:00:00.000Z')
+    await invokeHttp({
+      id: '16c-guest-active-at-expiry-denied',
+      title: 'Active guest at expiry boundary (18:00:00Z) -> 403 denied (0 reads, zero cache)',
+      path: '/v1/garage/doors/door:garage-main/state',
+      caller: 'user:guest-active (at expiry)',
+      bearerJws: tokens.guestActive,
+      expectZeroReads: true,
+      evaluate: ({ status, body }) => {
+        const prob = body as ProblemDetailsT
+        const ok = status === 403 && prob.code === 'authorization.denied'
+        return { passed: ok, outcome: 'denied', problemCode: prob.code, warningCodes: [] }
+      },
+    })
   } finally {
-    await controlPlane.close('demo_complete')
-    await haClient.close()
-    await haServer.stop()
+    if (controlPlane !== undefined) {
+      await controlPlane.close('demo_complete').catch(() => undefined)
+    }
+    if (haClient !== undefined) {
+      await haClient.close().catch(() => undefined)
+    }
+    await haServer.stop().catch(() => undefined)
   }
 
   const receivedHaCommandTypes = haServer.getReceivedCommandTypes()

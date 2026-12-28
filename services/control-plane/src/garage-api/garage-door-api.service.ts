@@ -11,6 +11,7 @@
  *   Step E — `household.state.read` audit emission, `audit.buffered` warning propagation,
  *            fail-closed `AuditBufferOverflowError` handling, and response contract validation.
  */
+import { randomUUID } from 'node:crypto'
 import { Inject, Injectable, Optional } from '@nestjs/common'
 import {
   GetGarageDoorState,
@@ -46,6 +47,7 @@ import { type RequestContext, type StructuredLogger } from '@secure-home/logging
 import {
   AuditBufferOverflowError,
   AuditSinkUnavailableError,
+  containsForbiddenAuditSecret,
   createHouseholdPrincipal,
   createUnauthenticatedPrincipal,
   HOUSEHOLD_AUDIT_TOKENS,
@@ -58,6 +60,7 @@ import {
   FailClosedHouseholdAuthorizationPort,
   isHouseholdAuthorizationIndeterminate,
   isHouseholdAuthorizationPermit,
+  parseStrictIsoTimestampMs,
   type HouseholdAuthorizationPort,
 } from '../authorization/index.js'
 import {
@@ -104,6 +107,69 @@ export interface HandleGetGarageDoorStateResult {
   readonly correlationId: CorrelationIdT
   readonly requestId: CorrelationIdT
   readonly causationId: CorrelationIdT
+}
+
+const CORRELATION_HEADER_NAMES: ReadonlySet<string> = new Set([
+  'x-request-id',
+  'x-correlation-id',
+  'x-causation-id',
+])
+
+function headerValueContainsSecret(value: string | readonly string[] | undefined): boolean {
+  if (typeof value === 'string') {
+    return containsForbiddenAuditSecret(value)
+  }
+  if (Array.isArray(value)) {
+    return value.some((entry) => typeof entry === 'string' && containsForbiddenAuditSecret(entry))
+  }
+  return false
+}
+
+/**
+ * Strips any secret-shaped caller correlation headers (`x-request-id`,
+ * `x-correlation-id`, `x-causation-id`) before forwarding headers to
+ * `IdentityBoundaryPort` while leaving `authorization` and any spoofed
+ * identity headers completely untouched for B3 verification.
+ */
+function stripSecretCorrelationHeaders(headers: HeaderMap): HeaderMap {
+  const sanitized = Object.create(null) as Record<string, string | readonly string[] | undefined>
+  for (const [name, value] of Object.entries(headers)) {
+    const lower = name.trim().toLowerCase()
+    if (CORRELATION_HEADER_NAMES.has(lower) && headerValueContainsSecret(value)) {
+      continue
+    }
+    Object.defineProperty(sanitized, name, {
+      value,
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    })
+  }
+  return Object.freeze(sanitized)
+}
+
+/**
+ * Replaces any secret-shaped `request_id` or `correlation_id` with a fresh
+ * UUID and drops any secret-shaped `causation_id` so audit redaction never
+ * fails closed with an unexpected 500 and secret values are never echoed.
+ */
+function sanitizeAuditCorrelationContext(correlation: CorrelationContextT): CorrelationContextT {
+  const safeRequestId = containsForbiddenAuditSecret(correlation.request_id)
+    ? randomUUID()
+    : correlation.request_id
+  const safeCorrelationId = containsForbiddenAuditSecret(correlation.correlation_id)
+    ? randomUUID()
+    : correlation.correlation_id
+  const safeCausationId =
+    correlation.causation_id !== undefined &&
+    !containsForbiddenAuditSecret(correlation.causation_id)
+      ? correlation.causation_id
+      : undefined
+  return Object.freeze({
+    request_id: safeRequestId,
+    correlation_id: safeCorrelationId,
+    ...(safeCausationId !== undefined ? { causation_id: safeCausationId } : {}),
+  })
 }
 
 function hasUnexpectedQueryParameters(rawUrl: string, query: unknown): boolean {
@@ -244,20 +310,29 @@ export class GarageDoorApiService {
     // -----------------------------------------------------------------------
     // Step A — Correlation + B3 Authentication + Spoofing Protection + Audit
     // -----------------------------------------------------------------------
-    const initialCorrelation = resolveCallerCorrelationContext({
-      headers: input.headers,
-      correlationId: input.requestContext?.correlationId ?? '',
-      ...(input.requestContext?.requestId !== undefined
-        ? { requestId: input.requestContext.requestId }
-        : {}),
-      ...(input.requestContext?.causationId !== undefined
-        ? { causationId: input.requestContext.causationId }
-        : {}),
-      instance,
-    })
+    const safeHeaders = stripSecretCorrelationHeaders(input.headers)
+    const initialCorrelation = sanitizeAuditCorrelationContext(
+      resolveCallerCorrelationContext({
+        headers: safeHeaders,
+        correlationId:
+          input.requestContext?.correlationId !== undefined &&
+          !containsForbiddenAuditSecret(input.requestContext.correlationId)
+            ? input.requestContext.correlationId
+            : '',
+        ...(input.requestContext?.requestId !== undefined &&
+        !containsForbiddenAuditSecret(input.requestContext.requestId)
+          ? { requestId: input.requestContext.requestId }
+          : {}),
+        ...(input.requestContext?.causationId !== undefined &&
+        !containsForbiddenAuditSecret(input.requestContext.causationId)
+          ? { causationId: input.requestContext.causationId }
+          : {}),
+        instance,
+      }),
+    )
 
     const identityOutcome = await this.#identityBoundary.verifyCallerIdentity({
-      headers: input.headers,
+      headers: safeHeaders,
       ...(input.remoteAddress !== undefined ? { remoteAddress: input.remoteAddress } : {}),
       correlationId: initialCorrelation.correlation_id,
       requestId: initialCorrelation.request_id,
@@ -268,7 +343,9 @@ export class GarageDoorApiService {
     })
 
     if (identityOutcome.outcome === 'unauthenticated') {
-      const correlation = identityOutcome.correlation ?? initialCorrelation
+      const correlation = sanitizeAuditCorrelationContext(
+        identityOutcome.correlation ?? initialCorrelation,
+      )
       const unauthenticatedPrincipal = createUnauthenticatedPrincipal('user')
 
       if (identityOutcome.reasonCode === 'IDENTITY_BOUNDARY_NOT_CONFIGURED') {
@@ -315,17 +392,24 @@ export class GarageDoorApiService {
       })
       await this.#recordAuditOrFailClosed(failedEvent, correlation, instance)
 
-      const problem =
+      const baseProblem =
         identityOutcome.problem ??
         authenticationFailureToProblemDetails(identityOutcome, {
           instance,
           requestId: correlation.request_id,
           correlationId: correlation.correlation_id,
         })
-      throw new GarageApiProblemException(problem)
+      const sanitizedProblem = {
+        ...baseProblem,
+        request_id: correlation.request_id,
+        correlation_id: correlation.correlation_id,
+      }
+      throw new GarageApiProblemException(sanitizedProblem)
     }
 
-    const correlation = identityOutcome.correlation ?? initialCorrelation
+    const correlation = sanitizeAuditCorrelationContext(
+      identityOutcome.correlation ?? initialCorrelation,
+    )
     const principal: HouseholdPrincipalT =
       identityOutcome.principal ??
       createHouseholdPrincipal({
@@ -463,39 +547,75 @@ export class GarageDoorApiService {
       requested_at: this.#clock().toISOString(),
     }
 
-    const registration = this.#traceRegistry?.register(
-      correlation.request_id,
-      trace,
-      (result: AuditRecordResult) => {
-        if (result.status === 'buffered') {
-          recordBufferedWarning(result.responseWarning)
-        }
-      },
-    )
-
     let decision: AuthorizationDecisionT
+    let authzAlreadyRecordedOnTrace = false
     try {
-      decision = await this.#authorizationPort.authorize(authzRequest)
+      if (this.#traceRegistry !== undefined) {
+        const traced = await this.#traceRegistry.runWithTrace(
+          trace,
+          (result: AuditRecordResult) => {
+            if (result.status === 'buffered') {
+              recordBufferedWarning(result.responseWarning)
+            }
+          },
+          () => this.#authorizationPort.authorize(authzRequest),
+        )
+        decision = traced.value
+        authzAlreadyRecordedOnTrace = traced.authzRecorded
+      } else {
+        decision = await this.#authorizationPort.authorize(authzRequest)
+      }
     } catch (error: unknown) {
       this.#rethrowAuditOutageAs503(error, correlation, instance)
       throw error
-    } finally {
-      registration?.unregister()
     }
 
-    const authzAlreadyRecordedOnTrace = registration?.wasAuthzRecorded() === true
-    if (
-      !authzAlreadyRecordedOnTrace &&
-      !(this.#authorizationPort instanceof FailClosedHouseholdAuthorizationPort)
-    ) {
-      await this.#resolveFallbackAuthzAudit(
-        trace,
-        decision,
-        authzResource,
-        correlation,
-        instance,
-        recordBufferedWarning,
-      )
+    let authzCausationOverride: string | undefined
+    if (!authzAlreadyRecordedOnTrace) {
+      if (this.#authorizationPort instanceof FailClosedHouseholdAuthorizationPort) {
+        // `FailClosedHouseholdAuthorizationPort` may have emitted its own
+        // `household.authz.decided` event directly to `this.#auditSink` when
+        // wired without `createGarageApiAuthorizationAuditRecorder`. Locate
+        // that emitted event to keep `causation_id` chained cleanly; if absent,
+        // emit the fallback decision onto `trace`.
+        let recordedAuthzEventId: string | undefined
+        try {
+          const existingEvents = await this.#auditSink.queryByCorrelationId(
+            correlation.correlation_id,
+          )
+          const matched = existingEvents.find(
+            (event) =>
+              event.event_type === 'household.authz.decided' &&
+              event.decision_id === decision.decision_id &&
+              event.request_id === correlation.request_id,
+          )
+          recordedAuthzEventId = matched?.event_id
+        } catch (error: unknown) {
+          this.#rethrowAuditOutageAs503(error, correlation, instance)
+        }
+
+        if (recordedAuthzEventId !== undefined) {
+          authzCausationOverride = recordedAuthzEventId
+        } else {
+          await this.#resolveFallbackAuthzAudit(
+            trace,
+            decision,
+            authzResource,
+            correlation,
+            instance,
+            recordBufferedWarning,
+          )
+        }
+      } else {
+        await this.#resolveFallbackAuthzAudit(
+          trace,
+          decision,
+          authzResource,
+          correlation,
+          instance,
+          recordBufferedWarning,
+        )
+      }
     }
 
     if (isHouseholdAuthorizationIndeterminate(decision)) {
@@ -509,6 +629,7 @@ export class GarageDoorApiService {
         outageMode: 'authz_unreachable',
         declaredDegradedClass: GetGarageDoorState.degradedMode.class,
         unavailableDependency: decision.unavailable_dependency,
+        ...(authzCausationOverride !== undefined ? { causationId: authzCausationOverride } : {}),
       })
       await this.#recordAuditOrFailClosed(
         degradedEvent,
@@ -546,7 +667,39 @@ export class GarageDoorApiService {
       )
     }
 
-    // Post-permit approval & canonical topology binding verification (BEFORE ANY sensor read!)
+    // Post-permit approval, correlation, temporal, & canonical topology binding
+    // verification (STRICTLY BEFORE ANY sensor read!).
+    if (
+      decision.correlation.request_id !== correlation.request_id ||
+      decision.correlation.correlation_id !== correlation.correlation_id
+    ) {
+      const bindingFailureEvent = trace.bindingFailure({
+        boundary: 'action_mediation',
+        decisionId: decision.decision_id,
+        expectedAction: GetGarageDoorState.capability,
+        observedAction: GetGarageDoorState.capability,
+        expectedResourceId: doorId,
+        observedResourceId: doorId,
+        mismatchKind: 'context_digest',
+        policyModelVersion: decision.policy_model_version,
+      })
+      await this.#recordAuditOrFailClosed(
+        bindingFailureEvent,
+        correlation,
+        instance,
+        recordBufferedWarning,
+      )
+
+      throw new GarageApiProblemException(
+        createBindingFailureProblem({
+          detail: 'Authorization decision correlation binding verification failed.',
+          requestId: correlation.request_id,
+          correlationId: correlation.correlation_id,
+          instance,
+        }),
+      )
+    }
+
     if (decision.bound_action !== undefined) {
       const actionMismatch = decision.bound_action.action_type !== GetGarageDoorState.capability
       const resourceMismatch = decision.bound_action.resource_id !== doorId
@@ -579,8 +732,8 @@ export class GarageDoorApiService {
       }
     }
 
-    const decisionExpiresMs = Date.parse(decision.expires_at)
-    if (Number.isNaN(decisionExpiresMs) || decisionExpiresMs < this.#clock().getTime()) {
+    const decisionExpiresMs = parseStrictIsoTimestampMs(decision.expires_at)
+    if (decisionExpiresMs === undefined || decisionExpiresMs <= this.#clock().getTime()) {
       const bindingFailureEvent = trace.bindingFailure({
         boundary: 'action_mediation',
         decisionId: decision.decision_id,

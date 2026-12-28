@@ -5,6 +5,8 @@ import {
   type StructuredLogger,
 } from '@secure-home/logging'
 
+import { containsForbiddenAuditSecret } from '../audit/audit-redaction.js'
+
 interface FastifyRequestLike {
   readonly method: string
   readonly url: string
@@ -49,7 +51,11 @@ export function sanitizeCorrelationHeader(
       : Array.isArray(raw) && typeof raw[0] === 'string'
         ? raw[0].trim()
         : undefined
-  if (candidate === undefined || !SAFE_CORRELATION_HEADER_PATTERN.test(candidate)) {
+  if (
+    candidate === undefined ||
+    !SAFE_CORRELATION_HEADER_PATTERN.test(candidate) ||
+    containsForbiddenAuditSecret(candidate)
+  ) {
     return undefined
   }
   return candidate

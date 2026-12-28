@@ -449,7 +449,7 @@ export async function createGovernedControlPlaneApp(
     logger,
   })
 
-  const adapter = new FastifyAdapter({ logger: false })
+  const adapter = new FastifyAdapter({ logger: false, exposeHeadRoutes: false })
   const nestLogger = new NestStructuredLogger(logger.child({ component: 'nestjs' }))
 
   let app: NestFastifyApplication

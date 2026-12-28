@@ -156,6 +156,9 @@ export class ProblemDetailsFilter implements ExceptionFilter {
           ...canonical,
           detail: redactSensitiveText(canonical.detail),
           instance: stripQueryString(canonical.instance ?? instance),
+          ...(canonical.unavailable_dependency !== undefined
+            ? { unavailable_dependency: redactSensitiveText(canonical.unavailable_dependency) }
+            : {}),
           ...(resolvedRequestId !== undefined ? { request_id: resolvedRequestId } : {}),
           ...(resolvedCorrelationId !== undefined ? { correlation_id: resolvedCorrelationId } : {}),
         }

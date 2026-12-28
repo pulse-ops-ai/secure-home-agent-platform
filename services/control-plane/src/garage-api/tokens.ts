@@ -1,8 +1,9 @@
 /**
- * DI tokens, canonical RFC 9457 exception wrapper, per-request audit trace
- * correlation registry, and read-only substrate spy instrumentation for the
- * governed `GET /v1/garage/doors/{doorId}/state` module (Issue #35).
+ * DI tokens, canonical RFC 9457 exception wrapper, per-request AsyncLocalStorage
+ * audit trace correlation registry, and read-only substrate spy instrumentation
+ * for the governed `GET /v1/garage/doors/{doorId}/state` module (Issue #35).
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { HttpException } from '@nestjs/common'
 import {
   ProblemDetails,
@@ -60,50 +61,48 @@ interface ActiveRequestAuditState {
   authzRecorded: boolean
 }
 
-export interface RequestAuditTraceRegistration {
-  wasAuthzRecorded(): boolean
-  unregister(): void
+export interface RunWithTraceResult<T> {
+  readonly value: T
+  readonly authzRecorded: boolean
 }
 
 /**
- * Prototype-safe per-request `HouseholdAuditTrace` registry keyed by
- * `request_id` so the injected `HouseholdAuthorizationPort` records its
- * `household.authz.decided` event directly onto the exact same causal audit
- * trace started by caller authentication (`household.authn.succeeded`) and
- * forwards `audit.buffered` status back to the active request.
+ * `AsyncLocalStorage`-backed per-request `HouseholdAuditTrace` registry so
+ * concurrent requests sharing identical caller-supplied `x-request-id` headers
+ * remain strictly isolated with zero cross-request bleed, zero HTTP 500 trace
+ * collisions, and zero duplicate `household.authz.decided` events.
  */
 export class GarageApiAuditTraceRegistry {
-  readonly #active = new Map<string, ActiveRequestAuditState>()
+  readonly #storage = new AsyncLocalStorage<ActiveRequestAuditState>()
 
-  public register(
-    requestId: string,
+  public async runWithTrace<T>(
     trace: HouseholdAuditTrace,
     onAuditRecorded: (result: AuditRecordResult) => void,
-  ): RequestAuditTraceRegistration {
+    fn: () => Promise<T>,
+  ): Promise<RunWithTraceResult<T>> {
     const state: ActiveRequestAuditState = {
       trace,
       onAuditRecorded,
       authzRecorded: false,
     }
-    this.#active.set(requestId, state)
-
+    const value = await this.#storage.run(state, fn)
     return Object.freeze({
-      wasAuthzRecorded: (): boolean => state.authzRecorded,
-      unregister: (): void => {
-        if (this.#active.get(requestId) === state) {
-          this.#active.delete(requestId)
-        }
-      },
+      value,
+      authzRecorded: state.authzRecorded,
     })
   }
 
   public getTrace(requestId: string): HouseholdAuditTrace | undefined {
-    return this.#active.get(requestId)?.trace
+    const state = this.#storage.getStore()
+    if (state === undefined || state.trace.requestId !== requestId) {
+      return undefined
+    }
+    return state.trace
   }
 
   public notifyAuthzRecorded(requestId: string, result: AuditRecordResult): void {
-    const state = this.#active.get(requestId)
-    if (state === undefined) {
+    const state = this.#storage.getStore()
+    if (state === undefined || state.trace.requestId !== requestId) {
       return
     }
     state.authzRecorded = true

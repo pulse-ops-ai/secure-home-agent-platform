@@ -238,7 +238,7 @@ export {
   type GovernedGarageApiWiring,
   type HandleGetGarageDoorStateInput,
   type HandleGetGarageDoorStateResult,
-  type RequestAuditTraceRegistration,
+  type RunWithTraceResult,
   type RunningGovernedControlPlane,
   type SubstrateReadMetricsSnapshot,
 } from './garage-api/index.js'

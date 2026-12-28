@@ -32,12 +32,21 @@ import {
 import { type HouseholdAuditEventT } from '@secure-home/events'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { HOUSEHOLD_AUDIT_TOKENS, type HouseholdAuditSink } from '../audit/index.js'
+import {
+  BufferedHouseholdAuditSink,
+  HOUSEHOLD_AUDIT_TOKENS,
+  InMemoryAuditBuffer,
+  InMemoryAuditPort,
+  InMemoryHouseholdAuditSink,
+  type HouseholdAuditSink,
+} from '../audit/index.js'
 import {
   buildAuthorizationAuditEntry,
+  FailClosedHouseholdAuthorizationPort,
   finalizeAuthorizationDecision,
   HOUSEHOLD_AUTHORIZATION_MODEL_VERSION,
   HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+  OpenFgaReferenceAuthorizationAdapter,
   type AuthorizationAuditRecorder,
   type HouseholdAuthorizationPort,
 } from '../authorization/index.js'
@@ -53,7 +62,12 @@ import {
   type HaStateChangeNotification,
 } from '../home-assistant/index.js'
 import { createSyntheticTokenIssuer, type SyntheticTokenIssuer } from '../identity/test-issuer.js'
-import { PUBLIC_RESOURCE_NOT_FOUND_DETAIL } from '../topology/index.js'
+import {
+  parseHouseholdTopology,
+  PUBLIC_RESOURCE_NOT_FOUND_DETAIL,
+  TOPOLOGY_SCHEMA_VERSION,
+  type HouseholdTopology,
+} from '../topology/index.js'
 import {
   type GovernedAuthorizationOption,
   type RunningGovernedControlPlane,
@@ -224,8 +238,10 @@ async function createGovernedHarness(
   options: {
     readonly initialNowIso?: string
     readonly initialStates?: readonly HaEntityState[]
+    readonly topology?: HouseholdTopology
     readonly authorization?: GovernedAuthorizationOption
     readonly bufferCapacity?: number
+    readonly auditSink?: HouseholdAuditSink
   } = {},
 ): Promise<GovernedHttpHarness> {
   const haAuthToken = `test-ha-${randomBytes(16).toString('hex')}`
@@ -337,7 +353,7 @@ async function createGovernedHarness(
       verifier: issuer.verifierConfig,
       normalization: issuer.defaultNormalizationPolicy,
     },
-    topology: createGovernedDemoTopology(),
+    topology: options.topology ?? createGovernedDemoTopology(),
     reader,
     authorization: options.authorization ?? {
       kind: 'openfga_reference',
@@ -345,6 +361,7 @@ async function createGovernedHarness(
     },
     audit: {
       ...(options.bufferCapacity !== undefined ? { bufferCapacity: options.bufferCapacity } : {}),
+      ...(options.auditSink !== undefined ? { sink: options.auditSink } : {}),
     },
     clock: now,
   })
@@ -407,9 +424,10 @@ describe('Governed GET /v1/garage/doors/{doorId}/state API (Issue #35)', () => {
     expect(getOp?.['x-mcp']).toMatchObject({ eligible: false })
     expect(GetGarageDoorState.mcp.eligible).toBe(false)
 
-    // Verify live Fastify route rejects non-GET methods and any convenience/actuation paths with ZERO reads.
+    // Verify live Fastify route rejects non-GET methods (including implicit HEAD) and any convenience/actuation paths with ZERO reads.
     const h = await createGovernedHarness()
     const disallowedCalls: ReadonlyArray<{ readonly method: string; readonly path: string }> = [
+      { method: 'HEAD', path: '/v1/garage/doors/door:garage-main/state' },
       { method: 'POST', path: '/v1/garage/doors/door:garage-main/state' },
       { method: 'PUT', path: '/v1/garage/doors/door:garage-main/state' },
       { method: 'DELETE', path: '/v1/garage/doors/door:garage-main/state' },
@@ -1698,7 +1716,7 @@ describe('Governed GET /v1/garage/doors/{doorId}/state API (Issue #35)', () => {
     expect(report.zeroSubstrateLeakage).toBe(true)
     expect(report.zeroSecretLeakage).toBe(true)
     expect(report.passedScenarios).toBe(report.totalScenarios)
-    expect(report.totalScenarios).toBeGreaterThanOrEqual(25)
+    expect(report.totalScenarios).toBeGreaterThanOrEqual(40)
 
     const formatted = formatGarageHttpDemoReport(report)
     expect(formatted).toContain('GET /v1/garage/doors/{doorId}/state')
@@ -1706,6 +1724,441 @@ describe('Governed GET /v1/garage/doors/{doorId}/state API (Issue #35)', () => {
     expect(formatted).toContain('zero_read_denials=true')
     expect(formatted).toContain('audit_traces_joined=true')
     expect(formatted).toContain('zero_actuation=true')
+  })
+
+  it('rejects PlatformResourceId-shaped aliases and non-device canonical IDs (home/area/entity) with ZERO reads and no redirect (N6)', async () => {
+    const aliasTopology = parseHouseholdTopology({
+      schema_version: TOPOLOGY_SCHEMA_VERSION,
+      homes: [
+        {
+          id: 'home:primary',
+          name: 'Primary Residence',
+          aliases: ['home'],
+          sensitivity: 'household-sensitive',
+        },
+      ],
+      areas: [
+        {
+          id: 'area:garage',
+          home_id: 'home:primary',
+          name: 'Garage',
+          aliases: [],
+          sensitivity: 'household-sensitive',
+          substrate_area_id: 'ha_area_garage',
+        },
+      ],
+      devices: [
+        {
+          id: 'door:garage-main',
+          home_id: 'home:primary',
+          area_id: 'area:garage',
+          name: 'Main Garage Door',
+          // PlatformResourceId-shaped alias MUST NEVER be resolved on canonical-ID-only route!
+          aliases: ['door:alias-garage', 'garage door'],
+          capability_class: 'capability:garage_door',
+          sensitivity: 'household-sensitive',
+          primary_entity_id: 'entity:garage-main-cover',
+          entity_ids: ['entity:garage-main-cover', 'entity:garage-main-contact'],
+          substrate_device_id: 'ha_dev_garage_main',
+        },
+      ],
+      entities: [
+        {
+          id: 'entity:garage-main-cover',
+          home_id: 'home:primary',
+          area_id: 'area:garage',
+          device_id: 'door:garage-main',
+          name: 'Main Garage Door Cover',
+          aliases: [],
+          capability_class: 'capability:garage_door',
+          sensitivity: 'household-sensitive',
+          substrate_entity_id: 'cover.main_garage_door',
+          role: 'primary',
+          priority: 0,
+        },
+        {
+          id: 'entity:garage-main-contact',
+          home_id: 'home:primary',
+          area_id: 'area:garage',
+          device_id: 'door:garage-main',
+          name: 'Main Garage Door Contact Sensor',
+          aliases: [],
+          capability_class: 'capability:garage_door',
+          sensitivity: 'household-sensitive',
+          substrate_entity_id: 'binary_sensor.main_garage_door_contact',
+          role: 'sensor',
+          priority: 10,
+        },
+      ],
+    })
+
+    const h = await createGovernedHarness({ topology: aliasTopology })
+
+    for (const nonCanonicalDoorTarget of [
+      'door:alias-garage',
+      'home:primary',
+      'area:garage',
+      'entity:garage-main-cover',
+    ] as const) {
+      h.reader.reset()
+      const res = await fetch(
+        `${h.controlPlane.url}/v1/garage/doors/${nonCanonicalDoorTarget}/state`,
+        {
+          headers: { authorization: `Bearer ${h.tokens.homeowner}` },
+        },
+      )
+      expect(res.status, nonCanonicalDoorTarget).toBe(403)
+      expect(h.reader.getMetrics().totalStateReadCalls, nonCanonicalDoorTarget).toBe(0)
+      const prob = (await res.json()) as ProblemDetailsT
+      expect(prob.code).toBe('authorization.denied')
+    }
+  })
+
+  it('isolates concurrent HTTP requests sharing identical x-request-id across principals and retries with zero 500s and zero duplicate authz audit events (B1, N6)', async () => {
+    // Wrap OpenFGA reference adapter with staggered async latency so concurrent
+    // requests sharing identical `x-request-id` genuinely overlap inside `authorize()`.
+    let callIdx = 0
+    const createAsyncStaggeredPort = (
+      auditRecorder: AuthorizationAuditRecorder,
+    ): HouseholdAuthorizationPort => {
+      const inner = new OpenFgaReferenceAuthorizationAdapter({
+        auditRecorder,
+        tuples: HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+        clock: () => new Date('2026-08-06T12:00:10.000Z'),
+      })
+      return {
+        configured: inner.configured,
+        policyModelVersion: inner.policyModelVersion,
+        unresolvedDecisions: inner.unresolvedDecisions,
+        async authorize(request): Promise<AuthorizationDecisionT> {
+          const delayMs = callIdx % 2 === 0 ? 35 : 5
+          callIdx += 1
+          await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, delayMs))
+          return inner.authorize(request)
+        },
+      }
+    }
+
+    const h = await createGovernedHarness({
+      authorization: { kind: 'custom', port: createAsyncStaggeredPort },
+    })
+    const baseUrl = h.controlPlane.url
+
+    // 1. Cross-principal concurrency sharing identical x-request-id
+    const sharedReqId = 'req-dup-concurrent-cross-1'
+    const [homeownerRes, neighborRes, agentRes] = await Promise.all([
+      fetch(`${baseUrl}/v1/garage/doors/door:garage-main/state`, {
+        headers: {
+          authorization: `Bearer ${h.tokens.homeowner}`,
+          'x-request-id': sharedReqId,
+          'x-correlation-id': 'corr-concurrent-homeowner',
+        },
+      }),
+      fetch(`${baseUrl}/v1/garage/doors/door:garage-main/state`, {
+        headers: {
+          authorization: `Bearer ${h.tokens.neighbor}`,
+          'x-request-id': sharedReqId,
+          'x-correlation-id': 'corr-concurrent-neighbor',
+        },
+      }),
+      fetch(`${baseUrl}/v1/garage/doors/door:garage-main/state`, {
+        headers: {
+          authorization: `Bearer ${h.tokens.delegatedAgentForHomeowner}`,
+          'x-request-id': sharedReqId,
+          'x-correlation-id': 'corr-concurrent-agent',
+        },
+      }),
+    ])
+
+    expect(homeownerRes.status).toBe(200)
+    expect(neighborRes.status).toBe(403)
+    expect(agentRes.status).toBe(200)
+
+    const ownerEvents = await h.controlPlane.auditSink.queryByCorrelationId(
+      'corr-concurrent-homeowner',
+    )
+    const neighborEvents = await h.controlPlane.auditSink.queryByCorrelationId(
+      'corr-concurrent-neighbor',
+    )
+    const agentEvents = await h.controlPlane.auditSink.queryByCorrelationId('corr-concurrent-agent')
+
+    assertCausalAuditChain(ownerEvents, 'corr-concurrent-homeowner', [
+      'household.authn.succeeded',
+      'household.authz.decided',
+      'household.state.read',
+    ])
+    assertCausalAuditChain(neighborEvents, 'corr-concurrent-neighbor', [
+      'household.authn.succeeded',
+      'household.authz.decided',
+    ])
+    assertCausalAuditChain(agentEvents, 'corr-concurrent-agent', [
+      'household.authn.succeeded',
+      'household.authz.decided',
+      'household.state.read',
+    ])
+    expect(ownerEvents.every((e) => e.principal.sub === 'user:homeowner')).toBe(true)
+    expect(neighborEvents.every((e) => e.principal.sub === 'user:neighbor')).toBe(true)
+    expect(agentEvents.every((e) => e.principal.sub === 'agent:home-status')).toBe(true)
+
+    // 2. Same-principal concurrent retries sharing identical x-request-id -> zero duplicate authz events
+    const sharedRetryReqId = 'req-dup-concurrent-retry-1'
+    const retryCorrIds = ['corr-retry-1', 'corr-retry-2', 'corr-retry-3'] as const
+    const retryResponses = await Promise.all(
+      retryCorrIds.map((corrId) =>
+        fetch(`${baseUrl}/v1/garage/doors/door:garage-main/state`, {
+          headers: {
+            authorization: `Bearer ${h.tokens.homeowner}`,
+            'x-request-id': sharedRetryReqId,
+            'x-correlation-id': corrId,
+          },
+        }),
+      ),
+    )
+
+    for (const r of retryResponses) {
+      expect(r.status).toBe(200)
+    }
+    for (const corrId of retryCorrIds) {
+      const events = await h.controlPlane.auditSink.queryByCorrelationId(corrId)
+      expect(events.filter((e) => e.event_type === 'household.authz.decided')).toHaveLength(1)
+      assertCausalAuditChain(events, corrId, [
+        'household.authn.succeeded',
+        'household.authz.decided',
+        'household.state.read',
+      ])
+    }
+  })
+
+  it('sanitizes secret-shaped x-correlation-id, x-request-id, and x-causation-id before authn/audit with zero secret echo and zero 500s (B2, N6)', async () => {
+    const h = await createGovernedHarness()
+    const baseUrl = h.controlPlane.url
+
+    // Dynamically assemble secret-shaped probes so static secret scanners see zero literals.
+    const secretProbes: readonly string[] = [
+      ['gh', 'p_', 'A'.repeat(24)].join(''),
+      ['sk', '-', 'B'.repeat(24)].join(''),
+      [
+        'ey',
+        'JhbGciOiJFZERTQSJ9',
+        '.',
+        'eyJzdWIiOiJ1c2VyOmF0dGFja2VyIn0',
+        '.',
+        'c2lnbmF0dXJlMTIzNA',
+      ].join(''),
+    ]
+
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+    for (const probe of secretProbes) {
+      // 1. Unauthenticated request carrying secret-shaped correlation headers -> clean 401 + household.authn.failed
+      h.reader.reset()
+      const unauthRes = await fetch(`${baseUrl}/v1/garage/doors/door:garage-main/state`, {
+        headers: {
+          'x-correlation-id': probe,
+          'x-request-id': probe,
+          'x-causation-id': probe,
+        },
+      })
+      const unauthText = await unauthRes.text()
+      expect(unauthRes.status).toBe(401)
+      expect(h.reader.getMetrics().totalStateReadCalls).toBe(0)
+      expect(unauthText).not.toContain(probe)
+
+      const echoedUnauthCorr = unauthRes.headers.get('x-correlation-id') ?? ''
+      const echoedUnauthReq = unauthRes.headers.get('x-request-id') ?? ''
+      expect(echoedUnauthCorr).toMatch(uuidRe)
+      expect(echoedUnauthReq).toMatch(uuidRe)
+      expect(echoedUnauthCorr).not.toBe(probe)
+
+      const unauthProb = JSON.parse(unauthText) as ProblemDetailsT
+      expect(ProblemDetails.safeParse(unauthProb).success).toBe(true)
+      expect(unauthProb.code).toBe('authentication.required')
+      expect(unauthProb.correlation_id).toBe(echoedUnauthCorr)
+
+      const unauthEvents = await h.controlPlane.auditSink.queryByCorrelationId(echoedUnauthCorr)
+      expect(JSON.stringify(unauthEvents)).not.toContain(probe)
+      assertCausalAuditChain(unauthEvents, echoedUnauthCorr, ['household.authn.failed'])
+      expect(unauthEvents[0]?.causation_id).toBeUndefined()
+
+      // 2. Authenticated request carrying secret-shaped correlation headers -> clean 200 + 3-event trace
+      const authRes = await fetch(`${baseUrl}/v1/garage/doors/door:garage-main/state`, {
+        headers: {
+          authorization: `Bearer ${h.tokens.homeowner}`,
+          'x-correlation-id': probe,
+          'x-request-id': probe,
+          'x-causation-id': probe,
+        },
+      })
+      const authText = await authRes.text()
+      expect(authRes.status).toBe(200)
+      expect(authText).not.toContain(probe)
+
+      const echoedAuthCorr = authRes.headers.get('x-correlation-id') ?? ''
+      const echoedAuthReq = authRes.headers.get('x-request-id') ?? ''
+      expect(echoedAuthCorr).toMatch(uuidRe)
+      expect(echoedAuthReq).toMatch(uuidRe)
+
+      const authBody = JSON.parse(authText) as GarageDoorStateResourceResponseT
+      expect(validateOperationResponse(GetGarageDoorState, authBody).ok).toBe(true)
+      expect(authBody.meta.correlation_id).toBe(echoedAuthCorr)
+      expect(authBody.meta.request_id).toBe(echoedAuthReq)
+
+      const authEvents = await h.controlPlane.auditSink.queryByCorrelationId(echoedAuthCorr)
+      expect(JSON.stringify(authEvents)).not.toContain(probe)
+      assertCausalAuditChain(authEvents, echoedAuthCorr, [
+        'household.authn.succeeded',
+        'household.authz.decided',
+        'household.state.read',
+      ])
+      expect(authEvents[0]?.causation_id).toBeUndefined()
+    }
+  })
+
+  it('enforces strict half-open permit expiry (expires_at <= now), decision correlation binding, and FailClosedHouseholdAuthorizationPort causal chaining (N2, N3)', async () => {
+    // 1. N2a: Permit with expires_at === now MUST fail closed with binding_failure (decision_expired) & ZERO reads
+    const createEqualExpiryPort = (
+      auditRecorder: AuthorizationAuditRecorder,
+    ): HouseholdAuthorizationPort => ({
+      configured: true,
+      policyModelVersion: HOUSEHOLD_AUTHORIZATION_MODEL_VERSION,
+      unresolvedDecisions: [],
+      async authorize(request): Promise<AuthorizationDecisionT> {
+        const nowIso = '2026-08-06T12:00:10.000Z'
+        const decision = finalizeAuthorizationDecision({
+          contract_id: AUTHORIZATION_DECISION_ID,
+          contract_version: AUTHORIZATION_DECISION_VERSION,
+          decision_id: `dec-eq-exp-${request.correlation.request_id}`,
+          correlation: request.correlation,
+          verdict: 'permit',
+          deciding_control: 'authorization',
+          reason_code: 'relationship_permitted',
+          policy_model_version: HOUSEHOLD_AUTHORIZATION_MODEL_VERSION,
+          decided_at: nowIso,
+          expires_at: nowIso, // === now -> MUST fail closed under strict <= boundary!
+        })
+        await auditRecorder.recordDecision(buildAuthorizationAuditEntry(request, decision))
+        return decision
+      },
+    })
+
+    const eqExpHarness = await createGovernedHarness({
+      authorization: { kind: 'custom', port: createEqualExpiryPort },
+    })
+    eqExpHarness.reader.reset()
+    const corrEqExp = 'corr-n2-equal-expiry'
+    const eqExpRes = await fetch(
+      `${eqExpHarness.controlPlane.url}/v1/garage/doors/door:garage-main/state`,
+      {
+        headers: {
+          authorization: `Bearer ${eqExpHarness.tokens.homeowner}`,
+          'x-correlation-id': corrEqExp,
+        },
+      },
+    )
+    expect(eqExpRes.status).toBe(403)
+    expect(eqExpHarness.reader.getMetrics().totalStateReadCalls).toBe(0)
+    const eqExpProb = (await eqExpRes.json()) as ProblemDetailsT
+    expect(eqExpProb.code).toBe('authorization.binding_failure')
+    const eqExpEvents = await eqExpHarness.controlPlane.auditSink.queryByCorrelationId(corrEqExp)
+    assertCausalAuditChain(eqExpEvents, corrEqExp, [
+      'household.authn.succeeded',
+      'household.authz.decided',
+      'household.authz.binding_failure',
+    ])
+    if (eqExpEvents[2]?.event_type === 'household.authz.binding_failure') {
+      expect(eqExpEvents[2].mismatch_kind).toBe('decision_expired')
+    }
+
+    // 2. N2b: Permit carrying mismatched decision.correlation.request_id MUST fail closed with binding_failure & ZERO reads
+    const createMismatchedCorrPort = (
+      auditRecorder: AuthorizationAuditRecorder,
+    ): HouseholdAuthorizationPort => ({
+      configured: true,
+      policyModelVersion: HOUSEHOLD_AUTHORIZATION_MODEL_VERSION,
+      unresolvedDecisions: [],
+      async authorize(request): Promise<AuthorizationDecisionT> {
+        const decision = finalizeAuthorizationDecision({
+          contract_id: AUTHORIZATION_DECISION_ID,
+          contract_version: AUTHORIZATION_DECISION_VERSION,
+          decision_id: `dec-mismatch-${request.correlation.request_id}`,
+          correlation: {
+            request_id: 'req-different-other-request',
+            correlation_id: request.correlation.correlation_id,
+          },
+          verdict: 'permit',
+          deciding_control: 'authorization',
+          reason_code: 'relationship_permitted',
+          policy_model_version: HOUSEHOLD_AUTHORIZATION_MODEL_VERSION,
+          decided_at: '2026-08-06T12:00:10.000Z',
+          expires_at: '2026-08-06T12:05:10.000Z',
+        })
+        await auditRecorder.recordDecision(buildAuthorizationAuditEntry(request, decision))
+        return decision
+      },
+    })
+
+    const mismatchHarness = await createGovernedHarness({
+      authorization: { kind: 'custom', port: createMismatchedCorrPort },
+    })
+    mismatchHarness.reader.reset()
+    const corrMismatch = 'corr-n2-corr-mismatch'
+    const mismatchRes = await fetch(
+      `${mismatchHarness.controlPlane.url}/v1/garage/doors/door:garage-main/state`,
+      {
+        headers: {
+          authorization: `Bearer ${mismatchHarness.tokens.homeowner}`,
+          'x-correlation-id': corrMismatch,
+        },
+      },
+    )
+    expect(mismatchRes.status).toBe(403)
+    expect(mismatchHarness.reader.getMetrics().totalStateReadCalls).toBe(0)
+    const mismatchProb = (await mismatchRes.json()) as ProblemDetailsT
+    expect(mismatchProb.code).toBe('authorization.binding_failure')
+    const mismatchEvents =
+      await mismatchHarness.controlPlane.auditSink.queryByCorrelationId(corrMismatch)
+    assertCausalAuditChain(mismatchEvents, corrMismatch, [
+      'household.authn.succeeded',
+      'household.authz.decided',
+      'household.authz.binding_failure',
+    ])
+
+    // 3. N3: Direct `FailClosedHouseholdAuthorizationPort` wired directly with a shared
+    //    `BufferedHouseholdAuditSink` (without trace registry recorder) STILL produces an
+    //    unbroken causal chain `authn.succeeded -> authz.decided -> degraded.refused`!
+    const sharedPrimary = new InMemoryHouseholdAuditSink()
+    const sharedBuffer = new InMemoryAuditBuffer()
+    const sharedBufferedSink = new BufferedHouseholdAuditSink({
+      primary: sharedPrimary,
+      buffer: sharedBuffer,
+    })
+    const directFailClosedPort = new FailClosedHouseholdAuthorizationPort(
+      new InMemoryAuditPort(),
+      sharedBufferedSink,
+    )
+    const directFcHarness = await createGovernedHarness({
+      authorization: { kind: 'custom', port: directFailClosedPort },
+      auditSink: sharedBufferedSink,
+    })
+    directFcHarness.reader.reset()
+    const corrN3 = 'corr-n3-direct-fail-closed'
+    const n3Res = await fetch(
+      `${directFcHarness.controlPlane.url}/v1/garage/doors/door:garage-main/state`,
+      {
+        headers: {
+          authorization: `Bearer ${directFcHarness.tokens.homeowner}`,
+          'x-correlation-id': corrN3,
+        },
+      },
+    )
+    expect(n3Res.status).toBe(503)
+    expect(directFcHarness.reader.getMetrics().totalStateReadCalls).toBe(0)
+    const n3Events = await sharedBufferedSink.queryByCorrelationId(corrN3)
+    assertCausalAuditChain(n3Events, corrN3, [
+      'household.authn.succeeded',
+      'household.authz.decided',
+      'household.degraded.refused',
+    ])
   })
 
   it('executes the built dist/garage-api/garage-http-demo.js CLI cleanly in human and --json modes', async () => {
