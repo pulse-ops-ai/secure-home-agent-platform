@@ -89,9 +89,14 @@ const UNRELATED_ENERGY_SENTINELS: readonly string[] = Object.freeze([
   'reserve_pct',
   'self_powered',
   'grid_export',
-  '1840',
-  '-920',
-  '-1490',
+])
+
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
+
+const UNRELATED_ENERGY_NUMERIC_PATTERNS: readonly RegExp[] = Object.freeze([
+  /(?<![0-9a-fA-F])1840(?![0-9a-fA-F])/,
+  /(?<![0-9a-fA-F])-920(?![0-9a-fA-F])/,
+  /(?<![0-9a-fA-F])-1490(?![0-9a-fA-F])/,
 ])
 
 const DEMO_DOORS: readonly HomeStatusDoorCatalogEntry[] = Object.freeze([
@@ -452,6 +457,13 @@ describe('Governed Solar Generation API — End-to-End HTTP, SDK & Agent Suite (
     expect(combinedOutput).not.toContain(harness.gridwiseToken)
     for (const sentinel of UNRELATED_ENERGY_SENTINELS) {
       expect(combinedOutput, `must not leak "${sentinel}"`).not.toContain(sentinel)
+    }
+    const uuidScrubbedOutput = combinedOutput.replace(UUID_RE, '<uuid>')
+    for (const numericPattern of UNRELATED_ENERGY_NUMERIC_PATTERNS) {
+      expect(
+        uuidScrubbedOutput,
+        `must not leak unrelated numeric value matching ${String(numericPattern)}`,
+      ).not.toMatch(numericPattern)
     }
 
     // Verify every single request hitting FakeGridwiseServer was strictly GET /status/current
@@ -926,8 +938,9 @@ describe('Governed Solar Generation API — End-to-End HTTP, SDK & Agent Suite (
     )
     expect(postReadOverflowRes.status).toBe(503)
     const overflowBodyText = await postReadOverflowRes.text()
-    expect(overflowBodyText).not.toContain('4250')
-    expect(overflowBodyText).not.toContain('4.25')
+    const uuidScrubbedOverflowBody = overflowBodyText.replace(UUID_RE, '<uuid>')
+    expect(uuidScrubbedOverflowBody).not.toMatch(/(?<![0-9a-fA-F])4250(?![0-9a-fA-F])/)
+    expect(uuidScrubbedOverflowBody).not.toContain('4.25')
     expect((ProblemDetails.parse(JSON.parse(overflowBodyText)) as ProblemDetailsT).code).toBe(
       'degraded.dependency_unavailable',
     )

@@ -41,9 +41,14 @@ const UNRELATED_ENERGY_FIELD_SENTINELS: readonly string[] = Object.freeze([
   'reserve_pct',
   'self_powered',
   'grid_export',
-  '1840',
-  '-920',
-  '-1490',
+])
+
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
+
+const UNRELATED_ENERGY_NUMERIC_PATTERNS: readonly RegExp[] = Object.freeze([
+  /(?<![0-9a-fA-F])1840(?![0-9a-fA-F])/,
+  /(?<![0-9a-fA-F])-920(?![0-9a-fA-F])/,
+  /(?<![0-9a-fA-F])-1490(?![0-9a-fA-F])/,
 ])
 
 const activeServers: FakeGridwiseServer[] = []
@@ -534,6 +539,13 @@ describe('ReadOnlyGridwiseClient + FakeGridwiseServer — loopback integration &
       expect(fullAuditText, `must not retain unrelated energy field "${unrelated}"`).not.toContain(
         unrelated,
       )
+    }
+    const uuidScrubbedAuditText = fullAuditText.replace(UUID_RE, '<uuid>')
+    for (const numericPattern of UNRELATED_ENERGY_NUMERIC_PATTERNS) {
+      expect(
+        uuidScrubbedAuditText,
+        `must not retain unrelated numeric value matching ${String(numericPattern)}`,
+      ).not.toMatch(numericPattern)
     }
   })
 

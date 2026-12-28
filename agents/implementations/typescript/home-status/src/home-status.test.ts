@@ -1569,6 +1569,8 @@ describe('@secure-home/agent-home-status — Profile v1.1.0 & Solar Generation C
       'Curtail solar generation',
       'Limit solar output to 2000 W',
       'Change my solar output setting',
+      'Reduce solar output to 1000 W',
+      'Increase solar generation limit',
     ]
     for (const prompt of actuationPrompts) {
       const res = await refusalAgent.ask(prompt, v1_1Run)
