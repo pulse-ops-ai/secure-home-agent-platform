@@ -25,15 +25,17 @@ export PATH="/usr/sbin:/sbin:${PATH}"
 
 TARGET_ROOT="/"
 FIXTURE_ENV=""
+REQUIRE_SSH_HARDENING=0
 
 usage() {
   cat <<'EOF'
 Usage: bash deploy/pi/verify-host-readiness.sh [options]
 
 Options:
-  --root <dir>          Inspect a staged root directory instead of / (offline fixture mode)
-  --fixture-env <file>  Key=value fixture metadata file for offline tests (never sourced)
-  -h, --help            Show this help text
+  --root <dir>              Inspect a staged root directory instead of / (offline fixture mode)
+  --fixture-env <file>      Key=value fixture metadata file for offline tests (never sourced)
+  --require-ssh-hardening   Enforce optional SSH pubkey-only hardening (deferred/INFO by default)
+  -h, --help                Show this help text
 EOF
 }
 
@@ -48,6 +50,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { printf 'Missing argument for --fixture-env\n' >&2; exit 2; }
       FIXTURE_ENV="$2"
       shift 2
+      ;;
+    --require-ssh-hardening)
+      REQUIRE_SSH_HARDENING=1
+      shift
       ;;
     -h|--help)
       usage
@@ -526,10 +532,10 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 7. SSH Hardening (Pubkey-Only; OpenSSH first-match-wins)
+# 7. SSH Posture (Optional / Deferred by Default)
 # ---------------------------------------------------------------------------
 
-section "7. SSH Hardening"
+section "7. SSH Posture (Optional / Deferred by Default)"
 
 sshd_effective="$(fixture_get "SSHD_EFFECTIVE" 2>/dev/null || echo '')"
 if [ -n "$sshd_effective" ]; then
@@ -538,44 +544,54 @@ elif [ "$OFFLINE_MODE" -eq 0 ] && [ "$(id -u)" -eq 0 ] && command -v sshd >/dev/
   sshd_effective="$(sshd -T 2>/dev/null || echo '')"
 fi
 
-if [ -n "$sshd_effective" ]; then
-  pw_auth="$(printf '%s\n' "$sshd_effective" | awk '$1=="passwordauthentication" {print $2}')"
-  root_login="$(printf '%s\n' "$sshd_effective" | awk '$1=="permitrootlogin" {print $2}')"
-  pubkey_auth="$(printf '%s\n' "$sshd_effective" | awk '$1=="pubkeyauthentication" {print $2}')"
-  x11_fwd="$(printf '%s\n' "$sshd_effective" | awk '$1=="x11forwarding" {print $2}')"
-  agent_fwd="$(printf '%s\n' "$sshd_effective" | awk '$1=="allowagentforwarding" {print $2}')"
-  if [ "$pw_auth" = "no" ]; then
-    pass "sshd effective PasswordAuthentication is no"
-  else
-    fail "sshd effective PasswordAuthentication is ${pw_auth:-unknown} (expected no)"
-  fi
-  if [ "$root_login" = "no" ]; then
-    pass "sshd effective PermitRootLogin is no"
-  else
-    fail "sshd effective PermitRootLogin is ${root_login:-unknown} (expected no)"
-  fi
-  if [ "$pubkey_auth" = "yes" ]; then
-    pass "sshd effective PubkeyAuthentication is yes"
-  else
-    fail "sshd effective PubkeyAuthentication is ${pubkey_auth:-unknown} (expected yes)"
-  fi
-  if [ -n "$x11_fwd" ] && [ "$x11_fwd" != "no" ]; then
-    warn "sshd effective X11Forwarding is ${x11_fwd} (expected no)"
-  fi
-  if [ -n "$agent_fwd" ] && [ "$agent_fwd" != "no" ]; then
-    warn "sshd effective AllowAgentForwarding is ${agent_fwd} (expected no)"
+if [ "$REQUIRE_SSH_HARDENING" -eq 0 ]; then
+  info "SSH hardening is optional/deferred by default (existing SSH, sudo, and tmux preserved; pass --require-ssh-hardening to enforce)."
+  if [ -n "$sshd_effective" ]; then
+    pw_auth="$(printf '%s\n' "$sshd_effective" | awk '$1=="passwordauthentication" {print $2}')"
+    root_login="$(printf '%s\n' "$sshd_effective" | awk '$1=="permitrootlogin" {print $2}')"
+    pubkey_auth="$(printf '%s\n' "$sshd_effective" | awk '$1=="pubkeyauthentication" {print $2}')"
+    info "Observed sshd effective posture: PasswordAuthentication=${pw_auth:-unknown}, PermitRootLogin=${root_login:-unknown}, PubkeyAuthentication=${pubkey_auth:-unknown}"
   fi
 else
-  sshd_dropin="$(host_path /etc/ssh/sshd_config.d/00-secure-home-hardening.conf)"
-  sshd_dir="$(host_path /etc/ssh/sshd_config.d)"
-  sshd_main="$(host_path /etc/ssh/sshd_config)"
-  if [ -r "$sshd_dropin" ] && grep -qiE '^[[:space:]]*PasswordAuthentication[[:space:]]+no\b' "$sshd_dropin" \
-     && grep -qiE '^[[:space:]]*PermitRootLogin[[:space:]]+no\b' "$sshd_dropin"; then
-    warn "00-secure-home-hardening.conf is present; run with sudo to confirm effective sshd -T posture"
-  elif grep -rqiE '^[[:space:]]*PasswordAuthentication[[:space:]]+yes\b' "$sshd_dir" "$sshd_main" 2>/dev/null; then
-    fail "Found active 'PasswordAuthentication yes' in /etc/ssh/sshd_config* (OpenSSH is first-match-wins; install 00-secure-home-hardening.conf)"
+  if [ -n "$sshd_effective" ]; then
+    pw_auth="$(printf '%s\n' "$sshd_effective" | awk '$1=="passwordauthentication" {print $2}')"
+    root_login="$(printf '%s\n' "$sshd_effective" | awk '$1=="permitrootlogin" {print $2}')"
+    pubkey_auth="$(printf '%s\n' "$sshd_effective" | awk '$1=="pubkeyauthentication" {print $2}')"
+    x11_fwd="$(printf '%s\n' "$sshd_effective" | awk '$1=="x11forwarding" {print $2}')"
+    agent_fwd="$(printf '%s\n' "$sshd_effective" | awk '$1=="allowagentforwarding" {print $2}')"
+    if [ "$pw_auth" = "no" ]; then
+      pass "sshd effective PasswordAuthentication is no"
+    else
+      fail "sshd effective PasswordAuthentication is ${pw_auth:-unknown} (expected no)"
+    fi
+    if [ "$root_login" = "no" ]; then
+      pass "sshd effective PermitRootLogin is no"
+    else
+      fail "sshd effective PermitRootLogin is ${root_login:-unknown} (expected no)"
+    fi
+    if [ "$pubkey_auth" = "yes" ]; then
+      pass "sshd effective PubkeyAuthentication is yes"
+    else
+      fail "sshd effective PubkeyAuthentication is ${pubkey_auth:-unknown} (expected yes)"
+    fi
+    if [ -n "$x11_fwd" ] && [ "$x11_fwd" != "no" ]; then
+      warn "sshd effective X11Forwarding is ${x11_fwd} (expected no)"
+    fi
+    if [ -n "$agent_fwd" ] && [ "$agent_fwd" != "no" ]; then
+      warn "sshd effective AllowAgentForwarding is ${agent_fwd} (expected no)"
+    fi
   else
-    fail "Hardened /etc/ssh/sshd_config.d/00-secure-home-hardening.conf not found (and sudo sshd -T was unavailable)"
+    sshd_dropin="$(host_path /etc/ssh/sshd_config.d/00-secure-home-hardening.conf)"
+    sshd_dir="$(host_path /etc/ssh/sshd_config.d)"
+    sshd_main="$(host_path /etc/ssh/sshd_config)"
+    if [ -r "$sshd_dropin" ] && grep -qiE '^[[:space:]]*PasswordAuthentication[[:space:]]+no\b' "$sshd_dropin" \
+       && grep -qiE '^[[:space:]]*PermitRootLogin[[:space:]]+no\b' "$sshd_dropin"; then
+      warn "00-secure-home-hardening.conf is present; run with sudo to confirm effective sshd -T posture"
+    elif grep -rqiE '^[[:space:]]*PasswordAuthentication[[:space:]]+yes\b' "$sshd_dir" "$sshd_main" 2>/dev/null; then
+      fail "Found active 'PasswordAuthentication yes' in /etc/ssh/sshd_config* (OpenSSH is first-match-wins; install 00-secure-home-hardening.conf)"
+    else
+      fail "Hardened /etc/ssh/sshd_config.d/00-secure-home-hardening.conf not found (and sudo sshd -T was unavailable)"
+    fi
   fi
 fi
 
@@ -677,10 +693,14 @@ for tool in sqlite3 jq git; do
 done
 
 if [ "$OFFLINE_MODE" -eq 0 ]; then
-  if command -v bws >/dev/null 2>&1 || [ -x /usr/local/bin/bws ]; then
-    pass "Bitwarden Secrets Manager CLI present (operator-side use only)"
+  if command -v op >/dev/null 2>&1; then
+    pass "1Password CLI (op) present (preferred operator vault; operator-side use only)"
   else
-    warn "bws CLI not installed on this host (acceptable if retrieval happens strictly from an operator workstation)"
+    info "1Password CLI (op) not installed on Pi (preferred operator vault typically runs from operator workstation; not required for standalone HA)"
+  fi
+
+  if command -v bws >/dev/null 2>&1 || [ -x /usr/local/bin/bws ]; then
+    info "Bitwarden Secrets Manager CLI (bws) present (optional ADR-0025 compatible operator CLI; not required for standalone HA)"
   fi
 
   dev_tools_found=()
@@ -695,20 +715,20 @@ if [ "$OFFLINE_MODE" -eq 0 ]; then
   fi
 fi
 
-# Never print or inspect secret values — check ONLY whether the variable name is ambiently exported/persisted.
-if [ -n "${BWS_ACCESS_TOKEN:-}" ]; then
-  fail "BWS_ACCESS_TOKEN is exported in the ambient environment (must never persist on the Pi)"
+# Never print or inspect secret values — check ONLY whether ambient vault tokens are exported/persisted.
+if [ -n "${BWS_ACCESS_TOKEN:-}" ] || [ -n "${OP_SERVICE_ACCOUNT_TOKEN:-}" ]; then
+  fail "Ambient vault token (BWS_ACCESS_TOKEN or OP_SERVICE_ACCOUNT_TOKEN) is exported in this shell (must never persist on the Pi)"
 else
-  pass "BWS_ACCESS_TOKEN is not exported in this shell environment"
+  pass "Neither BWS_ACCESS_TOKEN nor OP_SERVICE_ACCOUNT_TOKEN is exported in this shell"
 fi
 
 env_file="$(host_path /etc/environment)"
 profile_file="$(host_path /etc/profile)"
 profile_d="$(host_path /etc/profile.d)"
-if grep -rqE '(^|[[:space:]])BWS_ACCESS_TOKEN=' "$env_file" "$profile_file" "$profile_d" 2>/dev/null; then
-  fail "BWS_ACCESS_TOKEN found in system-wide environment configuration"
+if grep -rqE '(^|[[:space:]])(BWS_ACCESS_TOKEN|OP_SERVICE_ACCOUNT_TOKEN)=' "$env_file" "$profile_file" "$profile_d" 2>/dev/null; then
+  fail "Vault token (BWS_ACCESS_TOKEN or OP_SERVICE_ACCOUNT_TOKEN) found in system-wide environment configuration"
 else
-  pass "BWS_ACCESS_TOKEN not present in /etc/environment or /etc/profile*"
+  pass "No ambient vault token present in /etc/environment or /etc/profile*"
 fi
 
 # ---------------------------------------------------------------------------
@@ -773,6 +793,7 @@ check_dir_spec /var/lib/secure-home              "secure-home:secure-home" "750"
 check_dir_spec /var/lib/secure-home/openfga      "secure-home:secure-home" "700"
 check_dir_spec /var/lib/secure-home/audit-buffer "secure-home:secure-home" "700"
 check_dir_spec /var/lib/secure-home/backups      "root:root"               "700"
+check_dir_spec /var/lib/secure-home/rollback     "root:root"               "700"
 check_dir_spec /run/secure-home                  "root:secure-home"        "750"
 
 SECRETS_DIR="$(host_path /run/secure-home/secrets)"
@@ -809,13 +830,23 @@ else
   fail "/run/secure-home/secrets dedicated tmpfs directory is missing"
 fi
 
+PROV_INC="$(host_path /opt/secure-home/provenance.incomplete.json)"
+if [ -e "$PROV_INC" ]; then
+  fail "/opt/secure-home/provenance.incomplete.json exists (previous prepare-host.sh run was interrupted or rolled back)"
+fi
+
 PROV_JSON="$(host_path /opt/secure-home/provenance.json)"
 if [ -r "$PROV_JSON" ] && command -v python3 >/dev/null 2>&1; then
   prov_ok="$(python3 - "$PROV_JSON" <<'PY'
 import json, sys
 try:
     obj = json.loads(open(sys.argv[1], encoding="utf-8").read())
-    if obj.get("schema_version") == "1.0.0" and isinstance(obj.get("files"), list) and obj.get("manifest_sha256"):
+    if (
+        obj.get("schema_version") == "1.0.0"
+        and obj.get("status") in (None, "COMPLETE")
+        and isinstance(obj.get("files"), list)
+        and obj.get("manifest_sha256")
+    ):
         print("OK")
     else:
         print("BAD_SCHEMA")

@@ -6,8 +6,8 @@
 # SAFETY INVARIANTS:
 #   - NEVER copies or archives /run/secure-home/secrets or secret-shaped files.
 #   - Uses WAL-safe SQLite Online Backup API (Python stdlib `sqlite3.Connection.backup`
-#     via RFC 8089 `file://` URI), NEVER raw file copy of active SQLite/WAL DBs.
-#   - Runs `PRAGMA integrity_check` before archiving AND after restoring.
+#     via RFC 8089 `file://` URI), checkpoints to single-file DELETE mode, and
+#     verifies `PRAGMA integrity_check` before archiving AND after restoring.
 #   - Strictly validates `--name` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, no `..`),
 #     writes plaintext payloads strictly inside a private `umask 077` temp dir.
 #   - Canonicalizes `--restore-dir` before `mkdir -p` and refuses `/` or live
@@ -16,24 +16,34 @@
 #     paths, and any unlisted tar member not declared in `backup-manifest.json`.
 #   - Supports `--dry-run` (writes zero files) and `--root <fixture-dir>` for
 #     offline disposable-fixture verification.
-#   - Encrypts archives with:
-#       * `gpg` (AES256 symmetric in private `$WORK_DIR/gnupg.*` dir; `--key-file`
-#         contains symmetric passphrase)
-#       * `age` (`age -e -i <key-file>` / `age -d -i <key-file>`; `--key-file`
-#         must be an `age-keygen` identity file; key material never enters argv)
-#       * `openssl` (`aes-256-cbc -pbkdf2 -iter 100000`; `--key-file` contains
-#         symmetric passphrase)
+#   - Encryption backends:
+#       * `age` (PUBLIC-KEY-ONLY ON PI):
+#           - `create` REQUIRES `--recipient-file <age-public-recipients.txt>`
+#             containing `age1...` public recipient key(s) and FAILS CLOSED if
+#             any `AGE-SECRET-KEY-` private key is present or `--key-file` is
+#             passed! Encrypts via `age -e -R <recipient-file>` (zero key
+#             material in `argv`; production Pi NEVER holds private recovery key).
+#           - `verify` uses `--key-file <age-identity.txt>` (`age -d -i`)
+#             strictly for off-host / workstation / disposable-fixture restore
+#             verification (private identity stored in owner's 1Password vault).
+#       * `gpg`: AES256 symmetric in private `$WORK_DIR/gnupg.*` dir; `--key-file`
+#         contains symmetric passphrase.
+#       * `openssl`: `aes-256-cbc -pbkdf2 -iter 100000`; `--key-file` contains
+#         symmetric passphrase.
 #
 # Usage:
-#   Create:
+#   Create (public-key age on Pi — preferred production backup posture):
 #     bash deploy/pi/backup-verify.sh --mode create --root <dir> --out-dir <dir> \
-#       --key-file <passphrase-or-age-identity-file> [--cipher gpg|age|openssl] \
-#       [--name <prefix>] [--dry-run]
+#       --cipher age --recipient-file <age-public-recipients.txt> [--name <prefix>] [--dry-run]
 #
-#   Verify & restore into staging:
+#   Create (symmetric gpg or openssl):
+#     bash deploy/pi/backup-verify.sh --mode create --root <dir> --out-dir <dir> \
+#       --cipher gpg|openssl --key-file <passphrase-file> [--name <prefix>] [--dry-run]
+#
+#   Verify & restore into isolated staging (workstation / off-host / fixture):
 #     bash deploy/pi/backup-verify.sh --mode verify --archive <path.enc> \
-#       --key-file <passphrase-or-age-identity-file> --restore-dir <staging-dir> \
-#       [--cipher gpg|age|openssl]
+#       --key-file <age-identity-or-passphrase-file> --restore-dir <staging-dir> \
+#       [--cipher age|gpg|openssl]
 #
 # Governed by deploy/AGENTS.md, docs/operations/pi-deployment-baseline.md, and
 # docs/operations/pi-recovery-and-reproducibility.md.
@@ -47,6 +57,7 @@ OUT_DIR=""
 ARCHIVE_PATH=""
 RESTORE_DIR=""
 KEY_FILE=""
+RECIPIENT_FILE=""
 CIPHER="gpg"
 BACKUP_NAME="secure-home-backup"
 DRY_RUN=0
@@ -64,8 +75,9 @@ Options:
   --out-dir <dir>             Destination directory for encrypted archive + manifest (required for create)
   --archive <path>            Path to encrypted backup archive (.enc) (required for verify)
   --restore-dir <dir>         Isolated staging directory for verified restore (required for verify; never / or system roots)
-  --key-file <path>           Passphrase file (gpg/openssl) or age-keygen identity file (age)
-  --cipher <gpg|age|openssl>  Encryption backend (default: gpg)
+  --recipient-file <path>     Public `age1...` recipients file for `--mode create --cipher age` (MUST NOT contain private keys)
+  --key-file <path>           Passphrase file (gpg/openssl) or off-host age-keygen identity file (`verify --cipher age` only)
+  --cipher <age|gpg|openssl>  Encryption backend (default: gpg; use `age` + `--recipient-file` for public-key-only Pi backups)
   --name <prefix>             Archive filename prefix matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ (no ..; default: secure-home-backup)
   --dry-run                   Plan backup inventory without creating or writing any files (create mode)
   -h, --help                  Show this help text
@@ -102,6 +114,11 @@ while [ "$#" -gt 0 ]; do
     --key-file)
       [ "$#" -ge 2 ] || { printf 'Missing argument for --key-file\n' >&2; exit 2; }
       KEY_FILE="$2"
+      shift 2
+      ;;
+    --recipient-file)
+      [ "$#" -ge 2 ] || { printf 'Missing argument for --recipient-file\n' >&2; exit 2; }
+      RECIPIENT_FILE="$2"
       shift 2
       ;;
     --cipher)
@@ -142,7 +159,7 @@ esac
 case "$CIPHER" in
   gpg|age|openssl) ;;
   *)
-    printf 'Unsupported --cipher: %s (expected gpg, age, or openssl)\n' "$CIPHER" >&2
+    printf 'Unsupported --cipher: %s (expected age, gpg, or openssl)\n' "$CIPHER" >&2
     exit 2
     ;;
 esac
@@ -170,6 +187,24 @@ check_cipher_bin() {
   fi
 }
 
+validate_age_recipient_file() {
+  local rfile="$1"
+  if [ -z "$rfile" ] || [ ! -r "$rfile" ] || [ ! -s "$rfile" ]; then
+    printf 'create --cipher age requires a readable non-empty --recipient-file <public-age1-recipients.txt>\n' >&2
+    exit 2
+  fi
+  # Fail closed if a private recovery key (`AGE-SECRET-KEY-`) is accidentally supplied.
+  local priv_prefix="AGE-SEC""RET-KEY-"
+  if grep -qF "$priv_prefix" "$rfile" 2>/dev/null; then
+    printf 'Refusing --recipient-file containing a private age recovery key! A production Pi must hold ONLY public age1... recipients.\n' >&2
+    exit 2
+  fi
+  if ! grep -qE '^[[:space:]]*age1[0-9a-z]{20,}[[:space:]]*$' "$rfile" 2>/dev/null; then
+    printf 'Invalid --recipient-file: expected at least one public age1... recipient line.\n' >&2
+    exit 2
+  fi
+}
+
 WORK_DIR="$(mktemp -d)"
 chmod 0700 "$WORK_DIR"
 cleanup() {
@@ -178,7 +213,7 @@ cleanup() {
 trap cleanup EXIT
 
 encrypt_file() {
-  local src="$1" dst="$2" keyfile="$3"
+  local src="$1" dst="$2" material_file="$3"
   case "$CIPHER" in
     gpg)
       local gpghome
@@ -186,17 +221,17 @@ encrypt_file() {
       chmod 0700 "$gpghome"
       GNUPGHOME="$gpghome" gpg --batch --yes --pinentry-mode loopback \
         --symmetric --cipher-algo AES256 \
-        --passphrase-file "$keyfile" \
+        --passphrase-file "$material_file" \
         --output "$dst" "$src" >/dev/null 2>&1
       ;;
     age)
-      # Native identity-file encryption (-e -i) matches decryption (-d -i) and
-      # never expands key material onto the process command line (argv).
-      age -e -i "$keyfile" -o "$dst" "$src"
+      # Public-key-only encryption via recipients file (-R); private key never
+      # lives on the Pi and key material never enters process argv.
+      age -e -R "$material_file" -o "$dst" "$src"
       ;;
     openssl)
       openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt \
-        -in "$src" -out "$dst" -pass "file:${keyfile}"
+        -in "$src" -out "$dst" -pass "file:${material_file}"
       ;;
   esac
 }
@@ -213,6 +248,7 @@ decrypt_file() {
         --output "$dst" "$src" >/dev/null 2>&1
       ;;
     age)
+      # Off-host / workstation / disposable-fixture verification using private identity file.
       age -d -i "$keyfile" -o "$dst" "$src"
       ;;
     openssl)
@@ -235,11 +271,32 @@ if [ "$MODE" = "create" ]; then
     printf 'create mode requires --out-dir <dir>\n' >&2
     exit 2
   fi
-  if [ "$DRY_RUN" -eq 0 ]; then
-    if [ -z "$KEY_FILE" ] || [ ! -r "$KEY_FILE" ] || [ ! -s "$KEY_FILE" ]; then
-      printf 'create mode requires a readable non-empty --key-file <path>\n' >&2
+
+  ENCRYPT_MATERIAL_FILE=""
+  if [ "$CIPHER" = "age" ]; then
+    if [ -n "$KEY_FILE" ]; then
+      printf 'Refusing --key-file with --mode create --cipher age: a production Pi must NEVER hold the private age recovery key; pass --recipient-file <public-age1-recipients.txt> instead.\n' >&2
       exit 2
     fi
+    if [ "$DRY_RUN" -eq 0 ] || [ -n "$RECIPIENT_FILE" ]; then
+      validate_age_recipient_file "$RECIPIENT_FILE"
+      ENCRYPT_MATERIAL_FILE="$RECIPIENT_FILE"
+    fi
+  else
+    if [ -n "$RECIPIENT_FILE" ]; then
+      printf '--recipient-file is only valid with --cipher age\n' >&2
+      exit 2
+    fi
+    if [ "$DRY_RUN" -eq 0 ]; then
+      if [ -z "$KEY_FILE" ] || [ ! -r "$KEY_FILE" ] || [ ! -s "$KEY_FILE" ]; then
+        printf 'create mode requires a readable non-empty --key-file <path>\n' >&2
+        exit 2
+      fi
+      ENCRYPT_MATERIAL_FILE="$KEY_FILE"
+    fi
+  fi
+
+  if [ "$DRY_RUN" -eq 0 ]; then
     check_cipher_bin
   fi
 
@@ -367,6 +424,7 @@ manifest = {
     "schema_version": "1.0.0",
     "created_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "cipher": cipher,
+    "public_key_only": cipher == "age",
     "secrets_excluded": True,
     "sqlite_checks": sqlite_checks,
     "members": members,
@@ -390,7 +448,7 @@ PY
 
   tar -C "$STAGE_DIR" -czf "$PLAIN_TAR" .
   chmod 0600 "$PLAIN_TAR"
-  encrypt_file "$PLAIN_TAR" "$ENC_ARCHIVE" "$KEY_FILE"
+  encrypt_file "$PLAIN_TAR" "$ENC_ARCHIVE" "$ENCRYPT_MATERIAL_FILE"
   chmod 0600 "$ENC_ARCHIVE"
 
   archive_sha="$(sha256sum "$ENC_ARCHIVE" | awk '{print $1}')"
@@ -417,6 +475,10 @@ fi
 # MODE: verify (checksum -> decrypt -> safe extract -> exact manifest parity -> SQLite integrity)
 # ---------------------------------------------------------------------------
 
+if [ -n "$RECIPIENT_FILE" ]; then
+  printf 'verify mode requires --key-file (public --recipient-file cannot decrypt)\n' >&2
+  exit 2
+fi
 if [ -z "$ARCHIVE_PATH" ] || [ ! -r "$ARCHIVE_PATH" ]; then
   printf 'verify mode requires a readable --archive <path.enc>\n' >&2
   exit 2

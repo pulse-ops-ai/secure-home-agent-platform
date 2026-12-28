@@ -190,7 +190,8 @@ id -g secure-home
 | `/var/lib/secure-home` | NVMe (`ext4`) | `secure-home:secure-home` | `0750` | Persistent local operational state root |
 | `/var/lib/secure-home/openfga` | NVMe (`ext4`) | `secure-home:secure-home` | `0700` | Dedicated Household OpenFGA SQLite DB & WAL (pending Proposed ADR-0026 acceptance) |
 | `/var/lib/secure-home/audit-buffer` | NVMe (`ext4`) | `secure-home:secure-home` | `0700` | Local bounded audit spool during `vps_down` / `wan_down` ([ADR-0009](../decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md)) |
-| `/var/lib/secure-home/backups` | NVMe (`ext4`) | `root:root` | `0700` | Short-lived staging directory for encrypted off-Pi export archives prior to VPS transfer |
+| `/var/lib/secure-home/backups` | NVMe (`ext4`) | `root:root` | `0700` | Short-lived staging directory for encrypted off-Pi export archives prior to off-Pi transfer |
+| `/var/lib/secure-home/rollback` | NVMe (`ext4`) | `root:root` | `0700` | Persistent remote-access rollback snapshots (`nftables.conf.orig`, opt-in `sshd` snapshot, and self-contained `restore-remote-access.sh`) |
 | `/run/secure-home` | `tmpfs` (`/run`) | `root:secure-home` | `0750` | Ephemeral runtime parent directory |
 | `/run/secure-home/secrets` | Dedicated `tmpfs` | `secure-home:secure-home` | `0700` | RAM-backed secret mount holding individual `0400` credential files (`noswap,noexec,nosuid,nodev,size=4m`) |
 
@@ -327,17 +328,26 @@ Inspect Docker's complementary `DOCKER-USER` chain whenever Docker is running:
 sudo nft list chain ip filter DOCKER-USER 2>/dev/null || true
 ```
 
-### 4.2 SSH hardening (pubkey-only, OpenSSH first-match-wins)
+### 4.2 SSH hardening (OPTIONAL / DEFERRED by default; OpenSSH first-match-wins)
+
+> **Infrastructure Clarification — Deferred by Default:** Existing SSH
+> authentication methods, `authorized_keys`, user accounts, `sudo` configuration
+> (`010_pi-nopasswd`), and `tmux` workflows are **preserved by default**.
+> `deploy/pi/prepare-host.sh` does **not** install
+> `/etc/ssh/sshd_config.d/00-secure-home-hardening.conf` unless explicitly
+> opted in with `--harden-ssh --confirm-ssh-pubkey-verified`, and standalone
+> Home Assistant deployment does **not** require SSH hardening.
+
+When you later choose to opt into pubkey-only SSH hardening:
 
 OpenSSH evaluates `Include /etc/ssh/sshd_config.d/*.conf` using
 **first-match-wins** precedence: the *first* matching directive wins, so a late
 file such as `99-*` can be silently overridden by an earlier drop-in (for
 example, `50-cloud-init.conf` setting `PasswordAuthentication yes`). Always name
-the hardening drop-in `00-secure-home-hardening.conf` and inspect existing
-drop-ins for conflicting directives before reloading.
-
-Confirm your SSH public key works in a fresh session **before** disabling
-password authentication:
+the hardening drop-in `00-secure-home-hardening.conf`, inspect existing
+drop-ins for conflicting directives, and **empirically verify workstation
+public-key login first** (`ssh -o PubkeyAuthentication=yes -o PasswordAuthentication=no <OPERATOR_USER>@<PI_HOST> true`)
+before applying `--harden-ssh --confirm-ssh-pubkey-verified`:
 
 ```sh
 # Inspect existing drop-ins for conflicting PasswordAuthentication / PermitRootLogin entries:
@@ -390,20 +400,28 @@ Follow a three-tier safety policy instead of blindly disabling every daemon:
 
 2. **Recommended opt-in hardening (`--disable-modem-manager`):**
    `ModemManager.service` probes USB serial devices and is a known hazard for
-   future Zigbee/Z-Wave/Thread USB coordinators. Disable and mask it unless a
-   cellular modem is attached:
+   future Zigbee/Z-Wave/Thread USB coordinators. Disable and mask it **only via
+   opt-in after confirming zero operational dependencies**:
 
    ```sh
    sudo systemctl disable --now ModemManager.service && sudo systemctl mask ModemManager.service
    ```
 
-3. **Owner-gated optional units (NEVER disabled by default):**
-   Do **not** blindly mask `bluetooth.service`, `avahi-daemon.service`,
-   `lightdm.service`, or `cups*`. Bluetooth and mDNS (`avahi-daemon`) may be
-   needed by future Home Assistant integrations, and desktop (`lightdm`) or
-   printing (`cups`) require explicit owner confirmation (available as opt-in
-   flags `--disable-bluetooth`, `--disable-desktop`, `--disable-cups` in
-   [`deploy/pi/prepare-host.sh`](../../deploy/pi/prepare-host.sh)).
+3. **Owner-gated optional units (Bluetooth & Avahi retained by default):**
+   - **Retained by default:** Keep `bluetooth.service` and `avahi-daemon`
+     enabled so future Home Assistant Bluetooth and mDNS integrations work
+     without host-level surprises.
+   - **Opt-in printing disable (`--disable-printing` / `--disable-cups`):**
+     Disable `cups.socket`, `cups.service`, and `cups-browsed.service` **only
+     via opt-in after confirming zero printing dependencies**.
+   - **Opt-in headless & autologin disable (`--disable-desktop`,
+     `--disable-autologin`):** Headless operation with local console recovery
+     capability and disabling automatic login are opt-in steps during future
+     authorized host preparation (available in
+     [`deploy/pi/prepare-host.sh`](../../deploy/pi/prepare-host.sh)).
+   - **Post-disable verification:** `prepare-host.sh` verifies every targeted
+     disabled/masked unit reports inactive and `masked`/`disabled` (and port
+     `111` closed for `rpcbind`) before reporting success.
 
 ```sh
 # Confirm port 111 is no longer listening and only expected sockets remain:
@@ -434,12 +452,16 @@ EOF
 sudo unattended-upgrade --dry-run --debug | tail -n 30
 ```
 
-### 4.5 Network determinism: static LAN reservation & zero-WAN local resolution
+### 4.5 Network determinism, UniFi external dependencies & zero-WAN local resolution
 
-1. **Static router DHCP reservation for `eth0`:** Bind the Pi's wired Ethernet
-   MAC address (`cat /sys/class/net/eth0/address`) to a fixed RFC 1918 LAN
-   reservation on the household router so the Pi's local IP never shifts after
-   router or power restarts.
+1. **External UniFi network dependencies:** Household LAN VLAN/firewall
+   isolation policies and the wired `eth0` static DHCP reservation are managed
+   externally on the household **UniFi** gateway/controller (not authored in
+   this repository; zero real private IPs, MACs, or personal tailnet names are
+   committed here). Bind `eth0`'s MAC address to a static DHCP reservation in
+   UniFi so the Pi's local IP never shifts after router or power restarts.
+   UniFi firewall rules remain reachability controls only and never substitute
+   for platform identity or authorization ([ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md)).
 2. **Keep `wlan0` disabled:** Prevent dual-homed routing asymmetry and remove
    unnecessary wireless exposure:
 
@@ -464,7 +486,17 @@ sudo unattended-upgrade --dry-run --debug | tail -n 30
 
 ---
 
-## 5. Bitwarden Secrets Manager (`bws`) operator retrieval boundary
+## 5. Operator credential vault boundary (1Password preferred; `bws` compatible)
+
+> **Infrastructure Clarification — Vault Preference & Standalone HA Boundary:**
+> **1Password** (`op` CLI, aligned with the `solar-pi` operating model) is the
+> **preferred operator credential vault** for owner credentials, off-host
+> backup recovery keys (`AGE-SECRET-KEY-...`), and operator-side secret
+> retrieval. Bitwarden Secrets Manager (`bws`) remains a supported/compatible
+> machine-secret option for future Proposed
+> [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md)
+> workflows. **Neither Bitwarden (`bws`) nor SSH hardening is required for
+> standalone Home Assistant deployment.**
 
 Aligned with Proposed
 [ADR-0025 §3 & §6](../decisions/ADR-0025-select-home-assistant-credential-strategy.md).
@@ -476,15 +508,16 @@ ADR-0026 are accepted and live deployment is authorized.
 1. **Zero secrets in tracked or built artifacts:** Never place credentials in
    Git, `.env` files, Compose `environment:` blocks, CLI arguments (`argv`),
    Docker image layers, VPS PostgreSQL/TimescaleDB, or OKF `knowledge/`.
-2. **Zero runtime `bws` or WAN startup dependency:** `services/control-plane`,
+2. **Zero runtime vault or WAN startup dependency:** `services/control-plane`,
    `household-openfga`, and every container on the Pi **never** receive
-   `BWS_ACCESS_TOKEN`, **never** import a Bitwarden SDK, and **never** call
-   Bitwarden APIs at boot or runtime.
-3. **Zero ambient `BWS_ACCESS_TOKEN` persistence on the Pi:** Although
-   `/usr/local/bin/bws` (`bws 2.1.0`, `aarch64`) is present on `home-agent-pi`
-   for optional operator-initiated interactive sync over SSH, `BWS_ACCESS_TOKEN`
-   must **never** be saved in `~/.bashrc`, `~/.profile`, `/etc/environment`,
-   systemd units, or shell history.
+   `OP_SERVICE_ACCOUNT_TOKEN` or `BWS_ACCESS_TOKEN`, **never** import a vault
+   SDK, and **never** call 1Password or Bitwarden APIs at boot or runtime.
+3. **Zero ambient vault-token persistence on the Pi:** Neither
+   `OP_SERVICE_ACCOUNT_TOKEN` nor `BWS_ACCESS_TOKEN` may **ever** be saved in
+   `~/.bashrc`, `~/.profile`, `/etc/environment`, systemd units, or shell
+   history. Retrieve secrets on the operator workstation via 1Password (`op read`
+   — preferred) or `bws` (optional ADR-0025 compatible path) and stream raw
+   bytes over SSH stdin directly into `/run/secure-home/secrets` (`tmpfs`).
 4. **Zero secret stdout output:** Every retrieval writes directly to a
    `0600` → `0400` sibling temporary file inside `/run/secure-home/secrets`
    (`tmpfs`), flushes (`sync`), and atomically renames (`mv -f`) without ever
@@ -727,8 +760,8 @@ Pi is a rebuildable operational node — never the sole authoritative vault:
 |---|---|---|---|
 | Host hardening templates, Compose definitions, `.fga` household authorization model, canonical topology config | **Git** (`secure-home-agent-platform`) | Standard Git remote + reviewed commit SHAs | Public/internal repo (zero secrets) |
 | Telemetry, durable audit history, run evidence | **VPS PostgreSQL/TimescaleDB** (B7) | VPS database backup policy | Transport encrypted over Tailscale |
-| Service credentials & rotation metadata | **Bitwarden Secrets Manager (`bws`)** | Bitwarden encrypted vault (operator-side only) | Always encrypted in vault; never placed in Pi/VPS data backups |
-| Pi-local Household OpenFGA SQLite tuples (post-ADR-0026) | Pi operational SQLite (direct local write) + **encrypted async off-Pi export on VPS** | Periodic (every 15 min) + post-mutation `fga store export` / paginated tuple snapshot encrypted with `age` or GPG prior to shipping to VPS | **Mandatory** (Proposed ADR-0026 S8 — relationship graph exposes occupancy & guest windows) |
+| Service credentials, `age` recovery keys, & rotation metadata | **1Password** (preferred operator vault, aligned with `solar-pi`); **Bitwarden (`bws`)** compatible ADR-0025 option | Encrypted owner vault (operator-side only; private `age` recovery keys NEVER stored on Pi) | Always encrypted in vault; never placed in Pi/VPS data backups |
+| Pi-local Household OpenFGA SQLite tuples (post-ADR-0026) | Pi operational SQLite (direct local write) + **encrypted async off-Pi export on VPS** | Periodic (every 15 min) + post-mutation `fga store export` / paginated tuple snapshot encrypted with **public-key-only `age`** (`--recipient-file` containing `age1...` public key; private key stays off-Pi in 1Password) prior to shipping off-Pi | **Mandatory** (Proposed ADR-0026 S8 — relationship graph exposes occupancy & guest windows) |
 | Local SQLite integrity check before backup | `/var/lib/secure-home/openfga/openfga.db` | Offline read-only snapshot via `sqlite3 ... ".backup ..."` + `PRAGMA integrity_check;` (never raw `cp` of active WAL files) | Encrypted before transfer |
 
 ### 7.3 Explicit RPO and RTO expectations

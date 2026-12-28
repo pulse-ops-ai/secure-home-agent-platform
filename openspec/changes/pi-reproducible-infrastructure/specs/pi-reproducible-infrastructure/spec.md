@@ -33,36 +33,50 @@ syntax error, or non-synthetic secret/IP/MAC/tailnet literal under `deploy/pi/`.
 - **WHEN** `bash deploy/pi/validate-config.sh --repo-root <copy>` executes
 - **THEN** it exits non-zero reporting the exact SHA-256 mismatch
 
-### Requirement: Safe Idempotent Host Preparation and Non-Secret Provenance
+### Requirement: Safe Idempotent Host Preparation, Persistent Rollback, and Post-Disable Service Verification
 
 `deploy/pi/prepare-host.sh` SHALL require an explicit `--check` (dry-run) or
 `--apply` flag, SHALL support `--root <staging-dir>` offline staging with zero
 writes outside `--root` and zero live host/systemd/container side effects,
-SHALL enforce SSH public-key presence before installing `sshd` hardening, SHALL
-refuse RFC 5737 TEST-NET-1 (`192.0.2.0/24`) on live `/`, SHALL be idempotent
+SHALL keep SSH hardening optional and **disabled by default** (preserving
+existing SSH, `sudo`, and `tmux`), SHALL require BOTH valid operator
+`authorized_keys` AND `--confirm-ssh-pubkey-verified` when `--harden-ssh` is
+passed, SHALL refuse RFC 5737 TEST-NET-1/2/3 CIDRs on live `/`, SHALL snapshot
+prior persistent `nftables`/`sshd` configs into a rollback directory with a
+self-contained `restore-remote-access.sh` script and arm rollback STRICTLY
+BEFORE mutating remote-access files (rolling back automatically on
+`ERR`/`INT`/`TERM` with a `provenance.incomplete.json` marker), SHALL verify
+disabled/masked service outcomes before reporting success, SHALL be idempotent
 across repeated `--apply` runs, and SHALL record non-secret provenance in
 `<root>/opt/secure-home/provenance.json`.
 
-#### Scenario: Dry-run check mode performs preflights and writes zero files
+#### Scenario: Default apply preserves SSH and repeated apply runs are byte-for-byte idempotent
 
-- **GIVEN** a staging root with a valid synthetic operator `authorized_keys` file
-- **WHEN** `bash deploy/pi/prepare-host.sh --check --root <tmp> --operator-user <user>` executes
-- **THEN** it exits with status `0`
-- **AND** writes zero files or directories into `<tmp>`
-
-#### Scenario: Repeated apply runs are byte-for-byte idempotent and record provenance
-
-- **GIVEN** a staging root with a valid synthetic operator `authorized_keys` file and synthetic TEST-NET CIDR `198.51.100.0/24`
-- **WHEN** `prepare-host.sh --apply --root <tmp> --operator-user <user> --lan-subnet 198.51.100.0/24` runs twice
+- **GIVEN** a staging root with synthetic TEST-NET CIDR `198.51.100.0/24` and no `--harden-ssh` flag
+- **WHEN** `prepare-host.sh --apply --root <tmp> --lan-subnet 198.51.100.0/24` runs twice
 - **THEN** both invocations exit `0`
-- **AND** all managed host files and canonical directories exist with exact declared modes and substituted parameters
+- **AND** `/etc/ssh/sshd_config.d/00-secure-home-hardening.conf` is NOT created
+- **AND** all required managed host files and canonical directories exist with exact declared modes and substituted parameters
 - **AND** the second invocation leaves every managed file and `/opt/secure-home/provenance.json` byte-identical
 
-#### Scenario: Missing operator SSH authorized_keys fails closed
+#### Scenario: Opt-in SSH hardening requires both workstation attestation and valid authorized_keys
 
-- **GIVEN** a staging root where `/home/<user>/.ssh/authorized_keys` is absent or empty
-- **WHEN** `prepare-host.sh --apply --root <tmp> --operator-user <user>` executes
+- **GIVEN** a staging root where `--harden-ssh` is passed without `--confirm-ssh-pubkey-verified`, or with missing/empty `authorized_keys`
+- **WHEN** `prepare-host.sh --apply --root <tmp> --harden-ssh` executes
 - **THEN** it exits non-zero before installing any host configuration file
+
+#### Scenario: Interrupted apply restores prior persistent remote-access configs and writes incomplete marker
+
+- **GIVEN** a staging root containing a prior custom `/etc/nftables.conf` and prior `/etc/ssh/sshd_config.d/00-secure-home-hardening.conf` (or absent prior drop-in)
+- **WHEN** `prepare-host.sh --apply` encounters a mid-apply failure after remote-access files were written
+- **THEN** the `ERR` trap automatically invokes `restore-remote-access.sh`, restoring exact prior `/etc/nftables.conf` and prior `sshd` state
+- **AND** writes `/opt/secure-home/provenance.incomplete.json` recording rollback status and exits non-zero
+
+#### Scenario: Post-disable service verification fails closed if a target service remains active
+
+- **GIVEN** a unit targeted for disable/mask (`rpcbind.service`) whose `systemctl is-active` remains `active` or whose port `111` remains listening
+- **WHEN** `disable_and_verify_unit` runs
+- **THEN** it returns non-zero rather than reporting success
 
 ### Requirement: Deterministic Configuration Drift Detection
 
@@ -107,13 +121,23 @@ kernel `memory` cgroup controller is absent, when effective `systemd-journald`
 - **WHEN** `bash deploy/pi/verify-host-readiness.sh --root <tmp> --fixture-env <env>` executes
 - **THEN** it exits `1` naming the failing kernel or journald invariant
 
-### Requirement: Verifiable Encrypted Backup and Staging Restore Without Secret Leakage
+### Requirement: Verifiable Public-Key-Only `age` and Encrypted Backup / Staging Restore Without Secret Leakage
 
 `deploy/pi/backup-verify.sh` SHALL snapshot SQLite databases using the WAL-safe
-Online Backup API, run `PRAGMA integrity_check` before archiving and after
-restoring, exclude `/run/secure-home/secrets` and secret-shaped files, encrypt
-archives with SHA-256 checksum manifests, refuse restoring onto `/`, reject tar
-path traversal, and detect ciphertext tampering fail-closed.
+Online Backup API checkpointed to single-file `DELETE` mode, run
+`PRAGMA integrity_check` before archiving and after restoring, exclude
+`/run/secure-home/secrets` and secret-shaped files, require public-key-only
+`--recipient-file` (`age1...`) for `--mode create --cipher age` while failing
+closed if any private `AGE-SECRET-KEY-` or `--key-file` is supplied to `create`,
+encrypt archives with SHA-256 checksum manifests, refuse restoring onto `/` or
+live system roots, reject tar path traversal and unlisted tar members, and
+detect ciphertext tampering fail-closed.
+
+#### Scenario: Public-key-only `age` backup creation rejects private keys and accepts valid public recipient files
+
+- **GIVEN** a recipient file containing a private `AGE-SECRET-KEY-` string or `--key-file` supplied to `--mode create --cipher age`
+- **WHEN** `backup-verify.sh --mode create --cipher age` executes
+- **THEN** it exits `2` fail-closed refusing to proceed with private key material on the Pi
 
 #### Scenario: Disposable WAL SQLite database and config round-trip through encrypted backup and staging restore
 

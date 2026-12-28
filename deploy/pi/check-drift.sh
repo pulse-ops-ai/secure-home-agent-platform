@@ -5,17 +5,21 @@
 # Compares live (/) or staged (--root <dir>) host files, modes, directories,
 # and /opt/secure-home/provenance.json against deploy/pi/host-baseline.manifest.json.
 #
-# Reports exact COMPLIANT / DRIFTED / MISSING status per managed item and exits
-# non-zero whenever any managed file, directory, mode, digest, or provenance
-# record is missing or drifted.
+# Optional/deferred features (such as `ssh_hardening`) are reported as
+# `SKIPPED_OPTIONAL` (compliant) by default unless `--require-ssh-hardening` is
+# passed, the feature is enabled in provenance.json, or the target file exists.
+#
+# Reports exact COMPLIANT / SKIPPED_OPTIONAL / DRIFTED / MISSING / UNREADABLE
+# status per managed item and exits non-zero whenever any required item is
+# drifted, missing, unreadable, or an incomplete-apply marker exists.
 #
 # Usage:
-#   bash deploy/pi/check-drift.sh [--root <dir>] [--manifest <path>] [--json]
+#   bash deploy/pi/check-drift.sh [--root <dir>] [--manifest <path>] [--require-ssh-hardening] [--json]
 #
 # Exit codes:
-#   0  all managed files, directories, and provenance are COMPLIANT
-#   1  one or more items are DRIFTED or MISSING
-#   2  invalid invocation or unreadable manifest
+#   0  all required managed files, directories, and provenance are COMPLIANT
+#   1  one or more items are DRIFTED, MISSING, UNREADABLE, or incomplete apply detected
+#   2  invalid invocation or unreadable/corrupt manifest
 #
 # Governed by deploy/AGENTS.md and docs/operations/pi-recovery-and-reproducibility.md.
 
@@ -26,16 +30,18 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 MANIFEST_PATH="${REPO_ROOT}/deploy/pi/host-baseline.manifest.json"
 TARGET_ROOT="/"
 JSON_OUTPUT=0
+REQUIRE_SSH_HARDENING=0
 
 usage() {
   cat <<'EOF'
 Usage: bash deploy/pi/check-drift.sh [options]
 
 Options:
-  --root <dir>       Target host root to inspect (default: /; non-/ enables offline staging inspection)
-  --manifest <path>  Override host-baseline.manifest.json path
-  --json             Emit machine-readable JSON drift report
-  -h, --help         Show this help text
+  --root <dir>              Target host root to inspect (default: /; non-/ enables offline staging inspection)
+  --manifest <path>         Override host-baseline.manifest.json path
+  --require-ssh-hardening   Enforce optional ssh_hardening drop-in (deferred by default)
+  --json                    Emit machine-readable JSON drift report
+  -h, --help                Show this help text
 EOF
 }
 
@@ -50,6 +56,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { printf 'Missing argument for --manifest\n' >&2; exit 2; }
       MANIFEST_PATH="$2"
       shift 2
+      ;;
+    --require-ssh-hardening)
+      REQUIRE_SSH_HARDENING=1
+      shift
       ;;
     --json)
       JSON_OUTPUT=1
@@ -86,7 +96,7 @@ if [ "$TARGET_ROOT" != "/" ]; then
   TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd)"
 fi
 
-python3 - "$MANIFEST_PATH" "$TARGET_ROOT" "$JSON_OUTPUT" <<'PY'
+python3 - "$MANIFEST_PATH" "$TARGET_ROOT" "$JSON_OUTPUT" "$REQUIRE_SSH_HARDENING" <<'PY'
 import grp
 import hashlib
 import json
@@ -98,6 +108,7 @@ from pathlib import Path
 manifest_path = Path(sys.argv[1])
 target_root = Path(sys.argv[2])
 json_mode = sys.argv[3] == "1"
+require_ssh = sys.argv[4] == "1"
 is_staging = str(target_root) != "/"
 # os.stat() exposes uid/gid even for non-root users on live /.
 check_owner = not is_staging
@@ -131,9 +142,23 @@ def owner_group_str(st: os.stat_result) -> str:
 
 results = []
 
+# 0. Fail closed if an interrupted/failed apply left an incomplete marker.
+inc_path = map_path("/opt/secure-home/provenance.incomplete.json")
+if inc_path.exists():
+    results.append(
+        {
+            "kind": "provenance",
+            "id": "provenance-incomplete",
+            "path": "/opt/secure-home/provenance.incomplete.json",
+            "status": "DRIFTED",
+            "detail": "incomplete or rolled-back apply marker present; inspect rollback dir and re-apply cleanly",
+        }
+    )
+
 # 1. Check provenance.json
 prov_path = map_path("/opt/secure-home/provenance.json")
 prov_by_id = {}
+enabled_features: set[str] = set()
 prov_obj = None
 if not prov_path.is_file():
     results.append(
@@ -148,6 +173,9 @@ if not prov_path.is_file():
 else:
     try:
         prov_obj = json.loads(prov_path.read_text(encoding="utf-8"))
+        for feat in prov_obj.get("enabled_features") or []:
+            if isinstance(feat, str):
+                enabled_features.add(feat)
         if prov_obj.get("schema_version") != "1.0.0":
             results.append(
                 {
@@ -156,6 +184,16 @@ else:
                     "path": "/opt/secure-home/provenance.json",
                     "status": "DRIFTED",
                     "detail": f"unexpected schema_version={prov_obj.get('schema_version')!r}",
+                }
+            )
+        elif prov_obj.get("status") not in (None, "COMPLETE"):
+            results.append(
+                {
+                    "kind": "provenance",
+                    "id": "provenance",
+                    "path": "/opt/secure-home/provenance.json",
+                    "status": "DRIFTED",
+                    "detail": f"non-complete provenance status={prov_obj.get('status')!r}",
                 }
             )
         elif prov_obj.get("manifest_sha256") != manifest_sha256:
@@ -244,6 +282,23 @@ for dspec in manifest.get("directories", []):
 for entry in manifest.get("managed_files", []):
     fid = entry["id"]
     fpath = map_path(entry["target_path"])
+    is_optional = bool(entry.get("optional"))
+    feature = entry.get("feature", "")
+
+    if is_optional:
+        feature_required = (feature == "ssh_hardening" and require_ssh) or (feature in enabled_features)
+        if not feature_required and not fpath.exists():
+            results.append(
+                {
+                    "kind": "file",
+                    "id": fid,
+                    "path": entry["target_path"],
+                    "status": "SKIPPED_OPTIONAL",
+                    "detail": f"optional feature '{feature}' deferred/disabled by default",
+                }
+            )
+            continue
+
     if not fpath.is_file():
         results.append(
             {
@@ -336,6 +391,7 @@ for entry in manifest.get("managed_files", []):
         )
 
 compliant = sum(1 for r in results if r["status"] == "COMPLIANT")
+skipped_optional = sum(1 for r in results if r["status"] == "SKIPPED_OPTIONAL")
 drifted = sum(1 for r in results if r["status"] == "DRIFTED")
 missing = sum(1 for r in results if r["status"] == "MISSING")
 unreadable = sum(1 for r in results if r["status"] == "UNREADABLE")
@@ -349,6 +405,7 @@ if json_mode:
                 "staging_mode": is_staging,
                 "counts": {
                     "compliant": compliant,
+                    "skipped_optional": skipped_optional,
                     "drifted": drifted,
                     "missing": missing,
                     "unreadable": unreadable,
@@ -362,10 +419,10 @@ else:
     mode_banner = f"staging={target_root}" if is_staging else "live=/"
     print(f"== Configuration Drift Report ({mode_banner}) ==")
     for r in results:
-        print(f"  {r['status']:<10} [{r['kind']}] {r['path']} — {r['detail']}")
+        print(f"  {r['status']:<16} [{r['kind']}] {r['path']} — {r['detail']}")
     print(
-        f"\nSummary: COMPLIANT={compliant} | DRIFTED={drifted} | MISSING={missing} "
-        f"| UNREADABLE={unreadable} => {overall}"
+        f"\nSummary: COMPLIANT={compliant} | SKIPPED_OPTIONAL={skipped_optional} "
+        f"| DRIFTED={drifted} | MISSING={missing} | UNREADABLE={unreadable} => {overall}"
     )
 
 sys.exit(0 if overall == "COMPLIANT" else 1)

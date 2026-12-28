@@ -48,13 +48,14 @@ All Pi host infrastructure assets stay under the canonical `deploy/pi/` root
 
 ## Decision Table: `prepare-host.sh` Execution Safety
 
-| Mode | `--root` | `LAN_SUBNET` | Operator SSH `authorized_keys` | Outcome |
-|---|---|---|---|---|
-| omitted | any | any | any | Fail closed (exit `2`), zero writes |
-| `--check` | any | valid CIDR (non-TEST-NET on `/`) | valid pubkey present | Dry-run plan (exit `0`), zero writes |
-| `--apply` | `<staging>` | valid CIDR (default `192.0.2.0/24`) | valid pubkey present | Idempotent staged install + `provenance.json` (exit `0`), zero live side effects |
-| `--apply` | `/` (live) | `192.0.2.0/24` or omitted | any | Fail closed (exit `1`), prevents LAN SSH lockout |
-| `--apply` | any | valid CIDR | absent or empty | Fail closed (exit `1`), prevents SSH lockout |
+| Mode | `--root` | `LAN_SUBNET` | `--harden-ssh` | `--confirm-ssh-pubkey-verified` & `authorized_keys` | Outcome |
+|---|---|---|---|---|---|
+| omitted | any | any | any | any | Fail closed (exit `2`), zero writes |
+| `--check` | any | valid canonical CIDR (non-RFC5737 on `/`) | off (default) | not required | Dry-run plan (exit `0`), zero writes |
+| `--apply` | `<staging>` | valid canonical CIDR | off (default) | not required | Idempotent staged install (SSH untouched) + `provenance.json` (exit `0`) |
+| `--apply` | `/` (live) | RFC 5737 overlap or omitted | any | any | Fail closed (exit `1`), prevents LAN SSH lockout |
+| `--apply` | any | valid canonical CIDR | on | attestation missing OR `authorized_keys` missing/empty | Fail closed (exit `2`/`1`), prevents SSH lockout |
+| `--apply` | any | valid canonical CIDR | on | BOTH present & valid | Snapshots prior configs, arms persistent rollback BEFORE mutation, installs & reloads cleanly |
 
 ## Decision Table: `check-drift.sh` Classification
 
@@ -82,10 +83,17 @@ All Pi host infrastructure assets stay under the canonical `deploy/pi/` root
   cgroup verification.
 - Prevents silent loss of audit/diagnostic journals across reboots by verifying
   effective `Storage=persistent` over `40-rpi-volatile-storage.conf`.
-- Prevents operator lockout via SSH `authorized_keys` preflight, live TEST-NET
-  guard, and `nftables` 120s rollback timer.
-- Protects runtime secrets from NVMe swap writeback (`noswap` `tmpfs`) and
-  excludes secret paths from backup archives.
+- Prevents operator lockout by keeping SSH hardening deferred by default
+  (preserving existing SSH, `sudo`, and `tmux`), requiring workstation pubkey
+  attestation (`--confirm-ssh-pubkey-verified`) when opted in, refusing RFC
+  5737 CIDRs on live `/`, snapshotting prior persistent `nftables`/`sshd`
+  configs and arming `restore-remote-access.sh` rollback strictly BEFORE
+  mutating remote-access files, rolling back automatically on `ERR`/`INT`/`TERM`,
+  and verifying post-disable service outcomes.
+- Protects runtime secrets from NVMe swap writeback (`noswap` `tmpfs`),
+  excludes secret paths from backups, enforces public-key-only `age`
+  (`--recipient-file`) on the Pi while keeping private recovery keys off-host
+  in owner's 1Password vault, and documents external UniFi network dependencies.
 
 ## Landing Seam
 

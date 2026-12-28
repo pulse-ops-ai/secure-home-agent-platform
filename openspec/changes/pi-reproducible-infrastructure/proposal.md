@@ -40,12 +40,23 @@ Provide reproducible, minimal, native Debian 13 + `systemd` + Bash + Docker
 Compose infrastructure under the canonical `deploy/pi/` directory:
 
 - Version-controlled, SHA-256-pinned host configuration templates for Docker
-  daemon, persistent `journald`, `nftables`, `sshd`, `unattended-upgrades`,
-  `tmpfiles`, and a dedicated `4m` `noswap` `tmpfs` mount unit governed by
-  `deploy/pi/host-baseline.manifest.json`.
+  daemon, persistent `journald`, `nftables`, optional/deferred `sshd`
+  (disabled by default to preserve existing SSH, `sudo`, and `tmux`),
+  `unattended-upgrades`, `tmpfiles`, and a dedicated `4m` `noswap` `tmpfs`
+  mount unit governed by `deploy/pi/host-baseline.manifest.json`.
 - Five idempotent, reviewable operator entry points under `deploy/pi/`:
-  `validate-config.sh`, `prepare-host.sh`, `verify-host-readiness.sh`,
-  `check-drift.sh`, and `backup-verify.sh`.
+  `validate-config.sh`, `prepare-host.sh` (with persistent-config remote-access
+  rollback, `ERR`/`INT`/`TERM` interruption rollback, and post-disable service
+  verification), `verify-host-readiness.sh`, `check-drift.sh`, and
+  `backup-verify.sh` (public-key-only `age` backup creation via
+  `--recipient-file` so private recovery keys never touch the Pi).
+- Alignment with the Infrastructure Clarification: 1Password (`op`, aligned with
+  `solar-pi`) as preferred operator vault (Bitwarden `bws` compatible for
+  future ADR-0025 options; neither required for standalone Home Assistant),
+  UniFi external network dependencies, owner-selected Track 4 host defaults
+  (headless with recovery, opt-in autologin/printing/`ModemManager` disable,
+  Bluetooth & Avahi retained), and dedicated Tailscale server identity &
+  restricted ACL before January 30, 2027 key expiry.
 - An automated offline disposable-fixture test suite
   (`tests/test_pi_infrastructure.py`) verifying static validation, idempotent
   staging apply, SSH/placeholder refusal guards, drift detection, readiness
@@ -117,13 +128,22 @@ This change proposes **no ADR status change**.
 
 ## Trust / Security / Data Considerations
 
-- **Deployment and host isolation:** Enforces SSH `authorized_keys` preflight,
-  refuses RFC 5737 TEST-NET-1 on live firewall apply, arms a 120s `nftables`
-  rollback timer, isolates `/run/secure-home/secrets` on a dedicated `4m`
-  `noswap` `tmpfs`, and requires kernel `memory` cgroup enforcement.
+- **Deployment and host isolation:** Keeps SSH hardening optional/deferred by
+  default (preserving existing SSH/`sudo`/`tmux`); when opted in via
+  `--harden-ssh`, requires both valid `authorized_keys` and explicit
+  workstation verification attestation (`--confirm-ssh-pubkey-verified`);
+  refuses RFC 5737 TEST-NET CIDRs on live firewall apply; snapshots prior
+  persistent `nftables`/`sshd` configs and arms a 120s self-contained
+  `restore-remote-access.sh` rollback timer STRICTLY BEFORE mutating
+  remote-access files (with `ERR`/`INT`/`TERM` trap rollback and
+  `provenance.incomplete.json` reporting); verifies post-disable service state;
+  isolates `/run/secure-home/secrets` on a dedicated `4m` `noswap` `tmpfs`; and
+  requires kernel `memory` cgroup enforcement.
 - **Backup encryption & secret exclusion:** `backup-verify.sh` excludes
-  `/run/secure-home/secrets` and secret-shaped filenames, verifies SQLite
-  `PRAGMA integrity_check`, and encrypts archives before export.
+  `/run/secure-home/secrets` and secret-shaped files, verifies SQLite
+  `PRAGMA integrity_check`, enforces public-key-only `age` (`--recipient-file`,
+  refusing `AGE-SECRET-KEY-` private keys on the Pi), and keeps private
+  recovery keys off-host in owner's 1Password vault.
 - **Repository safety:** Zero secrets, zero real private IPs, zero real MAC
   addresses, zero real tailnet names, and zero live infrastructure mutation.
 

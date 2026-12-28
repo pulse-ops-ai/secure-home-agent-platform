@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "description": "Declarative Raspberry Pi 5 (Debian 13 trixie arm64) host-hardening baseline manifest. Single source of truth for template provenance, permissions, service tiers, and drift detection.",
+  "description": "Declarative Raspberry Pi 5 (Debian 13 trixie arm64) host-hardening baseline manifest. Single source of truth for template provenance, permissions, optional features, external dependencies, service tiers, and drift detection.",
   "target_platform": {
     "os_id": "debian",
     "os_version_id": "13",
@@ -11,6 +11,28 @@
     "min_ram_mib": 7000,
     "min_disk_free_gib": 20,
     "max_disk_used_pct": 85
+  },
+  "external_dependencies": {
+    "unifi_network_controls": {
+      "owner": "external-network-infrastructure",
+      "controls": [
+        "UniFi LAN VLAN and firewall segmentation policies",
+        "UniFi gateway static DHCP reservation for wired eth0"
+      ],
+      "notes": "Managed outside this repository; reachability controls never replace platform identity or authorization (ADR-0002)."
+    },
+    "operator_credential_vault": {
+      "preferred": "1password",
+      "preferred_cli": "op",
+      "compatible_machine_secret_option": "bitwarden-bws",
+      "required_for_standalone_ha": false,
+      "notes": "1Password (aligned with solar-pi) is the preferred operator vault; Bitwarden Secrets Manager (bws) remains compatible for future ADR-0025 options. Neither vault nor SSH hardening is required for standalone Home Assistant deployment."
+    },
+    "tailscale_lifecycle": {
+      "target_posture": "dedicated-server-identity-and-restricted-acl",
+      "key_expiry_deadline": "2027-01-30",
+      "notes": "Migrate to a tagged server identity with restricted ACLs before the January 30, 2027 key expiry; connectivity only, never authorization."
+    }
   },
   "kernel_requirements": {
     "cmdline_path": "/boot/firmware/cmdline.txt",
@@ -53,6 +75,11 @@
   "service_policy": {
     "mandatory_disabled_units": ["rpcbind.socket", "rpcbind.service", "nfs-blkmap.service"],
     "recommended_disabled_units": ["ModemManager.service"],
+    "retained_by_default_units": [
+      "bluetooth.service",
+      "avahi-daemon.socket",
+      "avahi-daemon.service"
+    ],
     "owner_gated_optional_units": [
       "bluetooth.service",
       "avahi-daemon.socket",
@@ -96,6 +123,12 @@
     },
     {
       "path": "/var/lib/secure-home/backups",
+      "owner": "root",
+      "group": "root",
+      "mode": "0700"
+    },
+    {
+      "path": "/var/lib/secure-home/rollback",
       "owner": "root",
       "group": "root",
       "mode": "0700"
@@ -157,8 +190,10 @@
       "group": "root",
       "mode": "0644",
       "render_mode": "exact",
-      "template_sha256": "358abef37d559a228727bc55f40b36c181480f4d65864356e91595d1de06a8c6",
-      "notes": "OpenSSH first-match-wins pubkey-only hardening; requires verified authorized_keys preflight."
+      "optional": true,
+      "feature": "ssh_hardening",
+      "template_sha256": "a9c6e15c122f36ee0a1365145417abaf2a2fd02d0c72269ead48e5ca671cab8f",
+      "notes": "Optional/deferred OpenSSH first-match-wins pubkey-only hardening (DISABLED by default; enabled only with --harden-ssh and --confirm-ssh-pubkey-verified so existing SSH/sudo/tmux access is preserved by default)."
     },
     {
       "id": "apt-auto-upgrades",

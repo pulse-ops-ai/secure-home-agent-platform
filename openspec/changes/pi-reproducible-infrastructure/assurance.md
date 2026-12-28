@@ -19,9 +19,15 @@ mutation, zero container launch, zero secret materialization).
 - **INV-PI-04 (Idempotency):** Running `prepare-host.sh --apply --root <tmp>`
   twice produces byte-identical managed files, modes, and `provenance.json` with
   zero side effects outside `<tmp>`.
-- **INV-PI-05 (Fail-closed lockout guards):** `prepare-host.sh` refuses to run
-  without `--check`/`--apply`, refuses missing operator SSH `authorized_keys`,
-  and refuses malformed `--lan-subnet` or live `192.0.2.0/24`.
+- **INV-PI-05 (Fail-closed lockout, rollback, & service-verification guards):**
+  `prepare-host.sh` keeps SSH hardening disabled by default (preserving
+  existing SSH, `sudo`, and `tmux`), requires both valid `authorized_keys` and
+  `--confirm-ssh-pubkey-verified` for `--harden-ssh`, refuses malformed/host-bit
+  CIDRs and live RFC 5737 overlaps, snapshots prior persistent remote-access
+  configs and arms `restore-remote-access.sh` rollback BEFORE mutating
+  remote-access files (rolling back automatically on `ERR`/`INT`/`TERM` with
+  `provenance.incomplete.json`), and fails closed if any disabled/masked target
+  service remains active.
 - **INV-PI-06 (Deterministic drift detection):** `check-drift.sh` returns `0`
   only when all managed files, modes, directories, and provenance match; any
   content, mode, or existence mutation returns `1`.
@@ -30,9 +36,11 @@ mutation, zero container launch, zero secret materialization).
   if `40-rpi-volatile-storage.conf` forces `Storage=volatile` without
   `99-secure-home.conf`, or if `rpcbind` is active, while keeping `ModemManager`
   advisory (`WARN`) and owner-gated services non-fatal.
-- **INV-PI-08 (Backup integrity & secret exclusion):** `backup-verify.sh`
-  excludes `/run/secure-home/secrets`, verifies SQLite `PRAGMA integrity_check`,
-  encrypts archives with SHA-256 manifests, detects ciphertext tamper, and
+- **INV-PI-08 (Public-key-only `age` & backup integrity):** `backup-verify.sh`
+  excludes `/run/secure-home/secrets`, enforces public-key-only
+  `--recipient-file` (`age1...`) for `create --cipher age` (refusing private
+  `AGE-SECRET-KEY-` keys on the Pi), verifies SQLite `PRAGMA integrity_check`,
+  enforces exact tar-to-manifest parity, detects ciphertext tamper, and
   restores cleanly into an isolated staging directory.
 - **INV-PI-09 (Sanitization & truth boundary):** Zero secrets, real private
   IPs, real MACs, or real tailnet names exist in tracked files; offline fixture
@@ -70,8 +78,15 @@ ambiguous or unsafe condition fails closed with non-zero exit code.
 
 - **EX-01:** `bash deploy/pi/validate-config.sh` passes exit `0` on the real
   repository (`test_validate_config_passes_and_all_scripts_parse`).
-- **EX-02:** `prepare-host.sh --check` writes zero files and `--apply` twice is
-  byte-for-byte idempotent (`test_prepare_host_check_writes_nothing_and_apply_is_idempotent`).
+- **EX-02:** `prepare-host.sh --check` writes zero files, default `--apply`
+  leaves SSH hardening deferred and is byte-for-byte idempotent, opt-in
+  `--harden-ssh` requires `--confirm-ssh-pubkey-verified`, interrupted apply
+  automatically rolls back persistent `nftables`/`sshd` configs and writes
+  `provenance.incomplete.json`, and `disable_and_verify_unit` fails closed if a
+  service remains active
+  (`test_prepare_host_check_writes_nothing_and_apply_is_idempotent`,
+  `test_prepare_host_persistent_rollback_and_interruption_safety`,
+  `test_prepare_host_disable_and_verify_unit_post_check`).
 - **EX-03:** `check-drift.sh` passes when compliant and fails on exact mutation,
   parameterized mutation, chmod drift, deletion, and unreadable/corrupt inputs
   (`test_check_drift_compliant_and_detects_mutations_and_deletions`).
@@ -80,12 +95,14 @@ ambiguous or unsafe condition fails closed with non-zero exit code.
   `40-rpi-volatile-storage.conf` without `99-secure-home.conf`, or active
   `rpcbind` (`test_verify_host_readiness_offline_fixtures_cover_empirical_gaps`).
 - **EX-05:** `backup-verify.sh` dry-run, encrypted create/verify across `gpg`
-  and `openssl` (and `age` if installed), SQLite `PRAGMA integrity_check == ok`,
-  secret exclusion, tamper refusal, `--name` validation, `--restore-dir`
-  canonicalization guard, and unlisted tar-member/manifest-traversal rejection
-  (`test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal`
-  and
-  `test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restore_dirs`).
+  and `openssl`, public-key-only `age` `--recipient-file` validation and
+  private-key refusal (plus full `age` round-trip via stub/binary), SQLite
+  `PRAGMA integrity_check == ok`, secret exclusion, tamper refusal, `--name`
+  validation, `--restore-dir` canonicalization guard, and unlisted
+  tar-member/manifest-traversal rejection
+  (`test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal`,
+  `test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restore_dirs`,
+  `test_backup_verify_age_public_key_only_contract`).
 - **EX-06:** Repository gates (`validate-scaffold.sh`, `scan-secrets.sh`,
   `format:check`, `check:workspace`, `check:imports`, `check:lint-policy`,
   `ruff`, `mypy`, `pytest` sharding & doc authority).

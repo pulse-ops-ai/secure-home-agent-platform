@@ -171,6 +171,12 @@ else:
             errors += 1
         else:
             print(f"PASS|Template SHA-256 verified: {tpl} ({actual_sha[:12]}..)")
+        if fid == "sshd-hardening":
+            if entry.get("optional") is not True or entry.get("feature") != "ssh_hardening":
+                print("FAIL|sshd-hardening must declare optional=true and feature='ssh_hardening' (deferred by default)")
+                errors += 1
+            else:
+                print("PASS|sshd-hardening is declared optional=true (feature='ssh_hardening', deferred by default)")
 
 compose_list = manifest.get("compose_templates")
 if not isinstance(compose_list, list) or not compose_list:

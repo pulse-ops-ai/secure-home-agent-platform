@@ -80,10 +80,10 @@ competing top-level `infra/` directory exists):
 | Entry point | Mode / safety | Responsibility |
 |---|---|---|
 | [`deploy/pi/validate-config.sh`](../../deploy/pi/validate-config.sh) | Strictly read-only, offline | Verifies `host-baseline.manifest.json` SHA-256 parity against every template, Docker daemon JSON, Compose schema/digest/resource invariants, `nftables`/unit templates, `bash -n` on all scripts, and zero real secrets/IPs/MACs/tailnets |
-| [`deploy/pi/prepare-host.sh`](../../deploy/pi/prepare-host.sh) | Requires `--check` (dry-run) or explicit `--apply`; supports `--root <dir>` staging | Idempotently creates `secure-home` dirs, renders/installs all 8 managed host configs, enforces mandatory SSH `authorized_keys` preflight, refuses TEST-NET-1 on live `/`, arms 120s `nftables` rollback timer, disables only mandatory RPC units unless opted in, and writes non-secret `/opt/secure-home/provenance.json` |
-| [`deploy/pi/verify-host-readiness.sh`](../../deploy/pi/verify-host-readiness.sh) | Strictly read-only; supports `--root <dir>` and `--fixture-env <file>` | Verifies Debian 13 ARM64, kernel `memory` cgroup controller, effective `journald` `Storage=persistent` + caps, Docker/`daemon.json`, `nftables` `docker_user_guard`, SSH effective posture, tiered host service policy, `unattended-upgrades`, `bws` boundary hygiene, `noswap` `tmpfs`, `provenance.json`, and network determinism |
-| [`deploy/pi/check-drift.sh`](../../deploy/pi/check-drift.sh) | Strictly read-only; supports `--root <dir>` and `--json` | Compares live or staged files, permissions, directories, and `provenance.json` against `host-baseline.manifest.json`; reports `COMPLIANT` / `DRIFTED` / `MISSING` and exits non-zero on drift |
-| [`deploy/pi/backup-verify.sh`](../../deploy/pi/backup-verify.sh) | Explicit `--mode create\|verify`; refuses `--restore-dir /`; supports `--dry-run` | Creates WAL-safe online SQLite snapshots + non-secret config archives (excluding `/run/secure-home/secrets`), verifies `PRAGMA integrity_check`, encrypts via `gpg`/`age`/`openssl`, emits `.enc.sha256` + manifest, and verifies full decrypt + checksum + staging restore |
+| [`deploy/pi/prepare-host.sh`](../../deploy/pi/prepare-host.sh) | Requires `--check` (dry-run) or explicit `--apply`; supports `--root <dir>` staging | Idempotently creates `secure-home` dirs, renders/installs required managed configs, keeps SSH hardening **disabled/deferred by default** (opt-in `--harden-ssh --confirm-ssh-pubkey-verified` preserving existing SSH/`sudo`/`tmux`), snapshots prior persistent `nftables`/`sshd` configs into `/var/lib/secure-home/rollback/` with `restore-remote-access.sh`, arms 120s rollback BEFORE mutating remote-access files, rolls back automatically on `ERR`/`INT`/`TERM`, verifies post-disable service state, and writes `/opt/secure-home/provenance.json` |
+| [`deploy/pi/verify-host-readiness.sh`](../../deploy/pi/verify-host-readiness.sh) | Strictly read-only; supports `--root <dir>`, `--fixture-env`, & `--require-ssh-hardening` | Verifies Debian 13 ARM64, kernel `memory` cgroup controller, effective `journald` `Storage=persistent` + caps, Docker/`daemon.json`, `nftables` `docker_user_guard`, optional/deferred SSH posture, tiered host service policy (Bluetooth & Avahi retained), `unattended-upgrades`, 1Password (`op`)/`bws` ambient-token hygiene, `noswap` `tmpfs`, `provenance.json`, and network determinism |
+| [`deploy/pi/check-drift.sh`](../../deploy/pi/check-drift.sh) | Strictly read-only; supports `--root <dir>`, `--require-ssh-hardening`, & `--json` | Compares live or staged files, permissions, directories, and `provenance.json` against `host-baseline.manifest.json`; treats deferred `ssh_hardening` as `SKIPPED_OPTIONAL` by default, fails closed on `DRIFTED`/`MISSING`/`UNREADABLE` or incomplete-apply markers |
+| [`deploy/pi/backup-verify.sh`](../../deploy/pi/backup-verify.sh) | Explicit `--mode create\|verify`; refuses `--restore-dir /` | Creates WAL-safe single-file SQLite snapshots + non-secret config archives (excluding `/run/secure-home/secrets`), verifies `PRAGMA integrity_check`, encrypts via **public-key-only `age`** (`--recipient-file`, refusing private keys on Pi) or symmetric `gpg`/`openssl`, emits `.enc.sha256` + manifest, and verifies off-host decrypt + exact manifest parity + staging restore |
 
 ### Managed host file inventory (`host-baseline.manifest.json`)
 
@@ -95,7 +95,7 @@ Every managed file has one canonical source in `deploy/pi/` pinned by SHA-256 in
 | `docker-daemon` | `deploy/pi/docker-daemon.json` | `/etc/docker/daemon.json` | `root:root` | `0644` | `exact` |
 | `journald-secure-home` | `deploy/pi/journald-secure-home.conf` | `/etc/systemd/journald.conf.d/99-secure-home.conf` | `root:root` | `0644` | `exact` |
 | `nftables-home-pi` | `deploy/pi/nftables-home-pi.conf` | `/etc/nftables.conf` | `root:root` | `0640` | `parameterized` (`LAN_SUBNET`) |
-| `sshd-hardening` | `deploy/pi/sshd-00-secure-home-hardening.conf` | `/etc/ssh/sshd_config.d/00-secure-home-hardening.conf` | `root:root` | `0644` | `exact` |
+| `sshd-hardening` | `deploy/pi/sshd-00-secure-home-hardening.conf` | `/etc/ssh/sshd_config.d/00-secure-home-hardening.conf` | `root:root` | `0644` | `exact` (**optional/deferred by default**, `--harden-ssh`) |
 | `apt-auto-upgrades` | `deploy/pi/apt-20auto-upgrades` | `/etc/apt/apt.conf.d/20auto-upgrades` | `root:root` | `0644` | `exact` |
 | `apt-unattended-security` | `deploy/pi/apt-51secure-home-unattended` | `/etc/apt/apt.conf.d/51secure-home-unattended` | `root:root` | `0644` | `exact` |
 | `tmpfiles-secure-home` | `deploy/pi/tmpfiles-secure-home.conf` | `/etc/tmpfiles.d/secure-home.conf` | `root:root` | `0644` | `exact` |
@@ -143,15 +143,20 @@ produces a false pass.
   equivalent drop-in precedence evaluator in `--root` staging mode) and fails
   unless effective `Storage=persistent` AND `SystemMaxUse` are set.
 
-### 3.3 Tiered host service safety policy
+### 3.3 Tiered host service safety policy & owner-selected Track 4 host defaults
 
-Do **not** blindly mask every non-server daemon on a household Pi:
+Do **not** blindly mask every non-server daemon on a household Pi. The host
+baseline aligns with owner-selected Track 4 host planning defaults (headless
+operation with recovery capability, opt-in autologin disable, Bluetooth & Avahi
+retained, and opt-in printing / `ModemManager` disable only after confirming
+zero operational dependencies):
 
 | Tier | Units | Default `prepare-host.sh` action | `verify-host-readiness.sh` result if active | Rationale |
 |---|---|---|---|---|
-| **1. Mandatory disabled** | `rpcbind.socket`, `rpcbind.service`, `nfs-blkmap.service` | Disabled and masked by default | **FAIL** (and FAIL if port 111 is listening) | Zero need on the Pi control plane; exposes `0.0.0.0:111` RPC surface |
-| **2. Recommended opt-in hardening** | `ModemManager.service` | Unchanged unless `--disable-modem-manager` passed | **WARN** (advisory) | Known hazard that probes and disrupts USB Zigbee/Z-Wave/Thread serial dongles; disable unless a cellular modem is attached |
-| **3. Owner-gated optional** | `bluetooth.service`, `avahi-daemon.socket`, `avahi-daemon.service`, `lightdm.service`, `cups.socket`, `cups.service`, `cups-browsed.service` | **NEVER disabled by default** (explicit `--disable-bluetooth`, `--disable-desktop`, `--disable-cups`; `avahi-daemon` never auto-disabled) | **INFO only (never FAIL)** | Bluetooth and mDNS (`avahi-daemon`) may be required by future Home Assistant integrations; desktop (`lightdm`) and printing (`cups`) require explicit owner confirmation |
+| **1. Mandatory disabled (verified post-disable)** | `rpcbind.socket`, `rpcbind.service`, `nfs-blkmap.service` | Disabled, masked, and verified inactive (`is-active`, `is-enabled`, port `111` closed) by default | **FAIL** (and FAIL if port 111 is listening) | Zero need on the Pi control plane; exposes `0.0.0.0:111` RPC surface |
+| **2. Recommended opt-in hardening** | `ModemManager.service` | Unchanged unless `--disable-modem-manager` passed **after confirming zero operational dependencies** (verified post-disable) | **WARN** (advisory) | Known hazard that probes and disrupts USB Zigbee/Z-Wave/Thread serial dongles |
+| **3. Retained by default (HA integrations)** | `bluetooth.service`, `avahi-daemon.socket`, `avahi-daemon.service` | **Retained by default** (`avahi-daemon` never auto-disabled) | **INFO only (never FAIL)** | Required for future Home Assistant Bluetooth and mDNS LAN integrations |
+| **4. Owner-gated opt-in** | `cups.socket`, `cups.service`, `cups-browsed.service`, `lightdm.service`, console/display autologin | **Unchanged by default** (explicit `--disable-printing`/`--disable-cups`, `--disable-desktop`, `--disable-autologin` after confirming zero dependencies; verified post-disable) | **INFO only (never FAIL)** | Printing, desktop, and autologin removal require explicit owner confirmation while keeping local console recovery intact |
 
 ---
 
@@ -222,43 +227,49 @@ sudo apt-get install -y --no-install-recommends tailscale
 
 ---
 
-## 5. Tailscale lifecycle and WAN-down resilience
+## 5. External UniFi dependencies, Tailscale lifecycle, and WAN-down resilience
 
 Consistent with [ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md)
-(Tailscale is connectivity only, never identity or authorization; Path B local
-household operation must have zero WAN dependency):
+(UniFi network policies and Tailscale ACLs are reachability controls only, never
+identity or authorization; Path B local household operation must have zero WAN
+dependency):
 
-1. **Server-tag enrollment (avoid interactive user-key expiry):**
+1. **External UniFi network dependencies:**
+   - Existing **UniFi** network policies (LAN VLAN/firewall isolation and
+     gateway static DHCP reservation for wired `eth0`) are external
+     infrastructure dependencies managed outside this repository (no real
+     private IPs, MACs, or personal tailnet names are committed in Git).
+   - Keep `wlan0` disabled (`sudo nmcli radio wifi off`) so all household LAN
+     traffic stays deterministic on wired `eth0`.
+2. **Dedicated Tailscale server identity & restricted ACL (before January 30, 2027 key expiry):**
    - Interactive user-authenticated Tailscale nodes inherit tailnet key expiry
-     (commonly 30–180 days), which silently severs remote maintenance and VPS
-     audit forwarding if forgotten.
-   - Enroll the Pi as a tagged server using a short-lived, single-use,
-     pre-authorized auth key bound to an ACL tag (for example,
-     `tag:pi-control-plane` in your tailnet policy) so server key expiry is
-     managed explicitly as infrastructure rather than tied to a human login
-     session:
+     (the current reference-host node key expires **January 30, 2027**), which
+     would silently sever remote maintenance and VPS audit forwarding if left
+     unmigrated.
+   - Before **January 30, 2027**, migrate the Pi to a dedicated tagged server
+     identity with restricted tailnet ACLs (for example, `tag:pi-control-plane`
+     enrolled via a short-lived, single-use, pre-authorized auth key) so server
+     key expiry is managed explicitly as infrastructure rather than tied to a
+     human login session:
 
      ```sh
      # Operator-executed only during authorized enrollment (never embed auth keys in scripts or Git):
      sudo tailscale up --auth-key="<EPHEMERAL_SINGLE_USE_TAGGED_AUTH_KEY>" --ssh=false
      ```
 
-   - Keep `--ssh=false` so OpenSSH (`sshd` with `00-secure-home-hardening.conf`)
-     remains the single audited SSH daemon.
-2. **Controlled updates (`--auto-update=false` vs maintenance windows):**
+   - Keep `--ssh=false` so OpenSSH remains the single audited SSH daemon
+     (existing SSH/`sudo`/`tmux` access stays preserved unless you later opt
+     into `--harden-ssh`).
+3. **Controlled updates (`--auto-update=false` vs maintenance windows):**
    - Review `tailscale set --auto-update=false` so `tailscaled` does not
      self-restart unexpectedly during active household operation; upgrade
-     `tailscale` intentionally via APT during scheduled maintenance windows
-     (or explicitly document if auto-updates are enabled under an accepted
-     change window).
-3. **Static wired Ethernet & local NTP resilience:**
-   - Bind `eth0`'s MAC address to a static DHCP lease on the household router
-     and keep `wlan0` disabled (`sudo nmcli radio wifi off`).
+     `tailscale` intentionally via APT during scheduled maintenance windows.
+4. **Local NTP & RTC resilience:**
    - Configure a local router/LAN NTP server (if available) as `FallbackNTP` or
      primary `NTP=` in `/etc/systemd/timesyncd.conf.d/` and install a Raspberry
      Pi 5 RTC backup battery so cold boots during an ISP outage preserve valid
      timestamps for JWT/certificate expiry and audit logs.
-4. **Zero MagicDNS dependency on Path B:**
+5. **Zero MagicDNS dependency on Path B:**
    - Never point local control-plane or Home Assistant endpoints at
      `example.ts.net` MagicDNS hostnames or rely on `100.100.100.100` for local
      household paths. Use Docker Compose internal DNS (`household-openfga`) and
@@ -274,17 +285,23 @@ developer workstation:
 
 1. **Pinned Git revision** of `secure-home-agent-platform` (verified commit SHA).
 2. **Documented external prerequisites** (Debian 13 `trixie` `arm64` image,
-   official Docker + Tailscale APT keyrings, static router DHCP lease for `eth0`).
-3. **Owner-controlled secrets** in Bitwarden Secrets Manager (`bws`) — or local
-   Home Assistant LLAT mint during an offline LAN emergency.
+   official Docker + Tailscale APT keyrings, external UniFi VLAN/firewall
+   policy and static DHCP lease for `eth0`).
+3. **Owner-controlled secrets** in **1Password** (preferred operator vault,
+   aligned with `solar-pi`, holding owner credentials and private `age`
+   recovery identity) — with Bitwarden Secrets Manager (`bws`) supported as an
+   optional ADR-0025 machine-secret option, or local Home Assistant LLAT mint
+   during an offline LAN emergency. Neither Bitwarden nor SSH hardening is
+   required for standalone Home Assistant deployment.
 4. **Latest verified encrypted backup archive** (`.tar.gz.enc` + `.sha256` +
-   `.manifest.json`) from off-Pi storage.
+   `.manifest.json`) created using public-key-only `age` (`--recipient-file`)
+   from off-Pi storage.
 
 ### Step-by-step bare-metal rebuild procedure
 
 ```sh
 # 1. Flash Debian 13 (trixie) ARM64 onto the replacement NVMe, configure wired eth0
-#    and operator SSH public key (~/.ssh/authorized_keys), and verify router static DHCP lease.
+#    and operator SSH access, and verify external UniFi static DHCP lease.
 
 # 2. Install minimal production packages + official Docker & Tailscale repos (Section 4).
 
@@ -298,21 +315,25 @@ bash deploy/pi/validate-config.sh
 bash scripts/validate-scaffold.sh
 bash scripts/scan-secrets.sh
 
-# 5. Preview host preparation with --check (zero writes):
+# 5. Preview host preparation with --check (zero writes; SSH hardening stays deferred by default):
 sudo bash deploy/pi/prepare-host.sh --check \
-  --operator-user "<OPERATOR_USER>" \
   --lan-subnet "<LAN_SUBNET_CIDR>" \
   --enable-memory-cgroup
 
-# 6. Apply host baseline idempotently (arms 120s nftables rollback timer):
-#    Add --disable-modem-manager if no cellular modem is attached.
+# 6. Apply host baseline idempotently (snapshots prior persistent /etc/nftables.conf and
+#    arms 120s restore-remote-access.sh rollback timer BEFORE mutating remote-access files;
+#    preserves existing SSH, sudo 010_pi-nopasswd, tmux, Bluetooth, and Avahi by default):
+#    Optional flags (only after confirming zero dependencies):
+#      --disable-modem-manager  --disable-printing  --disable-desktop  --disable-autologin
+#    Optional deferred SSH hardening (ONLY after empirically verifying workstation pubkey login
+#    via `ssh -o PubkeyAuthentication=yes -o PasswordAuthentication=no <host> true`):
+#      --harden-ssh --confirm-ssh-pubkey-verified --operator-user "<OPERATOR_USER>"
 sudo bash deploy/pi/prepare-host.sh --apply \
-  --operator-user "<OPERATOR_USER>" \
   --lan-subnet "<LAN_SUBNET_CIDR>" \
   --enable-memory-cgroup
 
 # 7. Verify a SECOND SSH session connects cleanly, then cancel the rollback timer:
-sudo systemctl stop nft-rollback.timer 2>/dev/null || true
+sudo systemctl stop secure-home-remote-rollback.timer 2>/dev/null || true
 
 # 8. Reboot once so /boot/firmware/cmdline.txt activates kernel memory cgroups:
 sudo systemctl reboot
@@ -326,29 +347,32 @@ sudo bash deploy/pi/check-drift.sh
 > after Proposed ADR-0025 (`U10`), Proposed ADR-0026 (`U8`), and an explicit
 > live deployment task contract are approved.
 
-### Step 10 (Gated — post-authorization backup verification & service restore)
+### Step 10 (Gated — post-authorization public-key backup & off-host verification)
 
-1. **Verify and stage-restore the latest encrypted backup BEFORE touching live
-   `/var/lib/secure-home`:**
+1. **Create encrypted backups on the Pi with PUBLIC-KEY-ONLY `age` (private
+   recovery key NEVER lives on the Pi — store `AGE-SECRET-KEY-...` strictly in
+   owner's 1Password vault):**
 
    ```sh
-   # Create a verified backup snapshot (example against host root):
+   # Create a verified public-key-only encrypted backup on the Pi (`--recipient-file` holds
+   # ONLY `age1...` public key(s); script fails closed if a private key is supplied):
    sudo bash deploy/pi/backup-verify.sh --mode create \
      --root / \
      --out-dir /var/lib/secure-home/backups \
-     --key-file "<OPERATOR_PASSPHRASE_FILE_IN_TMPFS>" \
-     --cipher gpg
+     --cipher age \
+     --recipient-file /opt/secure-home/config/backup-recipients.age.pub
 
-   # Verify archive SHA-256, decrypt, check exact manifest member parity, restore into isolated
-   # staging directory, and verify SQLite PRAGMA integrity_check == ok:
-   # Note: `--cipher gpg` and `--cipher openssl` take a symmetric passphrase file;
-   #       `--cipher age` takes an `age-keygen` identity file (`age -e -i` / `age -d -i`).
-   sudo bash deploy/pi/backup-verify.sh --mode verify \
-     --archive /var/lib/secure-home/backups/secure-home-backup.tar.gz.enc \
-     --key-file "<OPERATOR_PASSPHRASE_FILE_IN_TMPFS>" \
+   # Off-host / workstation restore verification (using private age identity retrieved
+   # temporarily from owner's 1Password vault — NEVER persisted on the Pi):
+   bash deploy/pi/backup-verify.sh --mode verify \
+     --archive ./secure-home-backup.tar.gz.enc \
+     --key-file "<WORKSTATION_TMPFS_AGE_IDENTITY_FILE>" \
      --restore-dir /tmp/secure-home-restore-staging \
-     --cipher gpg
+     --cipher age
    ```
+
+   *(Symmetric `--cipher gpg` or `--cipher openssl` with `--key-file` remain
+   supported for offline fixtures and non-`age` workflows.)*
 
 2. **Complete the offline-revocation RPO operator sign-off gate**
    ([`pi-deployment-baseline.md` §7.3](pi-deployment-baseline.md#73-explicit-rpo-and-rto-expectations)):

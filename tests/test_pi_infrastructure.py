@@ -4,8 +4,11 @@ IMPORTANT BOUNDARY:
 Every test in this module operates strictly against disposable temporary
 directories (``tmp_path``) and static repository files under ``deploy/pi/``.
 These tests prove template manifest SHA-256 parity, idempotent staging apply,
-lockout-guard refusals, configuration drift detection, Raspberry Pi OS
-readiness regressions, and encrypted SQLite WAL backup/restore mechanics.
+deferred SSH hardening defaults, workstation pubkey attestation guards,
+persistent remote-access rollback on interruption, post-disable service
+verification, configuration drift detection, Raspberry Pi OS readiness
+regressions, and public-key-only ``age`` / encrypted SQLite WAL backup &
+staging restore mechanics.
 
 They are strictly **offline disposable-fixture verification** and MUST NEVER
 be cited as a live hardware recovery test or live Pi host execution.
@@ -39,16 +42,23 @@ EXPECTED_SCRIPTS = (
 )
 
 SYNTHETIC_OPERATOR_PUBKEY = f"ssh-ed25519 {'A' * 68} pi-fixture@example\n"
+SYNTHETIC_AGE_PUBLIC_RECIPIENT = "age1" + "q" * 58
+SYNTHETIC_AGE_PRIV_MARKER = "AGE-SEC" + "RET-KEY-1" + "Q" * 58
 
 
 def _run_bash(
     script: Path,
     *args: str,
     cwd: Path = REPO_ROOT,
+    env_extra: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run(
         ["bash", str(script), *args],
         cwd=cwd,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -96,16 +106,17 @@ def _build_compliant_readiness_fixture(
         "systemd-timesyncd.service,docker.service,nftables.service,"
         "bluetooth.service,avahi-daemon.service,lightdm.service,cups.service"
     ),
+    sshd_effective: str = (
+        "passwordauthentication yes;permitrootlogin prohibit-password;pubkeyauthentication yes"
+    ),
 ) -> tuple[Path, Path]:
-    """Prepare a staging root + fixture-env representing a compliant Pi 5 host."""
+    """Prepare a staging root + fixture-env representing a compliant Pi 5 host (SSH deferred)."""
     root = _seed_staging_root(tmp_path / "pi-root", operator="piop")
     apply_res = _run_bash(
         DEPLOY_PI / "prepare-host.sh",
         "--apply",
         "--root",
         str(root),
-        "--operator-user",
-        "piop",
         "--lan-subnet",
         "198.51.100.0/24",
         "--uid",
@@ -160,13 +171,7 @@ def _build_compliant_readiness_fixture(
                 "chain input { type filter hook input priority filter; policy drop; } "
                 "chain docker_user_guard { type filter hook forward priority filter - 5; } }"
             ),
-            "SSHD_EFFECTIVE": (
-                "passwordauthentication no;"
-                "permitrootlogin no;"
-                "pubkeyauthentication yes;"
-                "x11forwarding no;"
-                "allowagentforwarding no"
-            ),
+            "SSHD_EFFECTIVE": sshd_effective,
             "LISTENING_PORTS": "22",
             "UNATTENDED_UPGRADES_INSTALLED": "yes",
             "PRESENT_TOOLS": "sqlite3,jq,git",
@@ -241,6 +246,7 @@ def test_validate_config_passes_and_all_scripts_parse() -> None:
     res = _run_bash(DEPLOY_PI / "validate-config.sh")
     assert res.returncode == 0, res.stdout + res.stderr
     assert "CONFIG VALIDATION PASSED" in res.stdout
+    assert "sshd-hardening is declared optional=true" in res.stdout
 
     for script_name in EXPECTED_SCRIPTS:
         script_path = DEPLOY_PI / script_name
@@ -275,27 +281,41 @@ def test_validate_config_rejects_mutated_template_sha256(tmp_path: Path) -> None
 
 
 # ---------------------------------------------------------------------------
-# 2. prepare-host.sh safety guards, dry-run, and idempotency
+# 2. prepare-host.sh safety guards, opt-in SSH, rollback, & service verification
 # ---------------------------------------------------------------------------
 
 
 def test_prepare_host_refuses_without_mode_and_enforces_lockout_guards(tmp_path: Path) -> None:
-    """Hostile cases: mode, SSH keys, UID/GID injection, CIDRs, RFC 5737, symlinks, rollback."""
+    """Hostile cases: mode, opt-in SSH attestation/keys, UID/GID, CIDRs, symlinks, rollback."""
     staging = tmp_path / "staging"
     staging.mkdir()
 
     # 1. Missing --check / --apply mode
-    no_mode = _run_bash(
-        DEPLOY_PI / "prepare-host.sh", "--root", str(staging), "--operator-user", "piop"
-    )
+    no_mode = _run_bash(DEPLOY_PI / "prepare-host.sh", "--root", str(staging))
     assert no_mode.returncode == 2
 
-    # 2. Missing operator authorized_keys must refuse before installing sshd config
+    # 2. --harden-ssh WITHOUT --confirm-ssh-pubkey-verified fails closed (exit 2)
+    no_attest = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(staging),
+        "--harden-ssh",
+        "--operator-user",
+        "piop",
+    )
+    assert no_attest.returncode == 2
+    assert "--confirm-ssh-pubkey-verified" in no_attest.stderr
+    assert not (staging / "etc").exists()
+
+    # 3. --harden-ssh + attestation with missing authorized_keys fails closed (exit 1)
     no_keys = _run_bash(
         DEPLOY_PI / "prepare-host.sh",
         "--apply",
         "--root",
         str(staging),
+        "--harden-ssh",
+        "--confirm-ssh-pubkey-verified",
         "--operator-user",
         "piop",
     )
@@ -303,7 +323,7 @@ def test_prepare_host_refuses_without_mode_and_enforces_lockout_guards(tmp_path:
     assert "SSH key preflight FAILED" in no_keys.stderr
     assert not (staging / "etc").exists()
 
-    # 3. Empty authorized_keys must also fail closed
+    # 4. --harden-ssh + attestation with empty authorized_keys fails closed (exit 1)
     ssh_dir = staging / "home" / "piop" / ".ssh"
     ssh_dir.mkdir(parents=True)
     (ssh_dir / "authorized_keys").write_text("# comment only\n", encoding="utf-8")
@@ -312,13 +332,15 @@ def test_prepare_host_refuses_without_mode_and_enforces_lockout_guards(tmp_path:
         "--apply",
         "--root",
         str(staging),
+        "--harden-ssh",
+        "--confirm-ssh-pubkey-verified",
         "--operator-user",
         "piop",
     )
     assert empty_keys.returncode == 1
     assert "no valid SSH public key" in empty_keys.stderr
 
-    # 4. Malformed or non-canonical host-bit LAN subnet CIDR fails closed (B6)
+    # 5. Malformed or non-canonical host-bit LAN subnet CIDR fails closed (B6)
     (ssh_dir / "authorized_keys").write_text(SYNTHETIC_OPERATOR_PUBKEY, encoding="utf-8")
     for bad_net in ("not-a-cidr", "192.0.2.1/24", "198.51.100.7/24"):
         bad_cidr = _run_bash(
@@ -326,29 +348,25 @@ def test_prepare_host_refuses_without_mode_and_enforces_lockout_guards(tmp_path:
             "--apply",
             "--root",
             str(staging),
-            "--operator-user",
-            "piop",
             "--lan-subnet",
             bad_net,
         )
         assert bad_cidr.returncode == 2, f"expected exit 2 for {bad_net}: {bad_cidr.stderr}"
 
-    # 5. Live / refuses ANY subnet overlapping RFC 5737 TEST-NET-1/2/3 (B6; safe --check)
+    # 6. Live / refuses ANY subnet overlapping RFC 5737 TEST-NET-1/2/3 (B6; safe --check)
     for test_net in ("192.0.2.0/24", "192.0.2.0/25", "198.51.100.0/24", "203.0.113.0/24"):
         live_refuse = _run_bash(
             DEPLOY_PI / "prepare-host.sh",
             "--check",
             "--root",
             "/",
-            "--operator-user",
-            "piop",
             "--lan-subnet",
             test_net,
         )
         assert live_refuse.returncode == 1, f"expected RFC 5737 refusal for {test_net}"
         assert "RFC 5737 TEST-NET" in live_refuse.stderr
 
-    # 6. UID/GID colon injection, root 0, and overflow rejected separately (B6)
+    # 7. UID/GID colon injection, root 0, and overflow rejected separately (B6)
     for bad_flag, bad_val in (
         ("--uid", "65532:65532"),
         ("--gid", "100:200"),
@@ -362,14 +380,12 @@ def test_prepare_host_refuses_without_mode_and_enforces_lockout_guards(tmp_path:
             "--apply",
             "--root",
             str(staging),
-            "--operator-user",
-            "piop",
             bad_flag,
             bad_val,
         )
         assert bad_id.returncode == 2, f"expected exit 2 for {bad_flag}={bad_val}"
 
-    # 7. Refuses empty cmdline.txt (NB8)
+    # 8. Refuses empty cmdline.txt (NB8)
     boot_dir = staging / "boot" / "firmware"
     boot_dir.mkdir(parents=True)
     (boot_dir / "cmdline.txt").write_text("   \n", encoding="utf-8")
@@ -378,15 +394,13 @@ def test_prepare_host_refuses_without_mode_and_enforces_lockout_guards(tmp_path:
         "--apply",
         "--root",
         str(staging),
-        "--operator-user",
-        "piop",
         "--enable-memory-cgroup",
     )
     assert empty_cmd.returncode == 1
     assert "empty kernel cmdline" in empty_cmd.stderr
     (boot_dir / "cmdline.txt").unlink()
 
-    # 8. Refuses writing through a symlink at a managed target path (NB8)
+    # 9. Refuses writing through a symlink at a managed target path (NB8)
     sym_root = _seed_staging_root(tmp_path / "sym-staging", operator="piop")
     (sym_root / "etc" / "docker").mkdir(parents=True)
     outside_file = tmp_path / "outside-target.txt"
@@ -397,27 +411,70 @@ def test_prepare_host_refuses_without_mode_and_enforces_lockout_guards(tmp_path:
         "--apply",
         "--root",
         str(sym_root),
-        "--operator-user",
-        "piop",
     )
     assert sym_res.returncode == 1
     assert "Refusing to operate on symlink" in sym_res.stderr
     assert outside_file.read_text(encoding="utf-8") == "untouched\n"
 
-    # 9. Structural guard for B5: systemd-run nft-rollback MUST NOT swallow errors with `|| true`
+    # 10. Opt-in --harden-ssh succeeds when BOTH valid authorized_keys and attestation are given
+    ssh_ok_root = _seed_staging_root(tmp_path / "ssh-optin-root", operator="piop")
+    optin_res = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(ssh_ok_root),
+        "--harden-ssh",
+        "--confirm-ssh-pubkey-verified",
+        "--operator-user",
+        "piop",
+        "--lan-subnet",
+        "198.51.100.0/24",
+    )
+    assert optin_res.returncode == 0, optin_res.stdout + optin_res.stderr
+    sshd_dst = ssh_ok_root / "etc" / "ssh" / "sshd_config.d" / "00-secure-home-hardening.conf"
+    assert sshd_dst.is_file()
+    assert f"{sshd_dst.stat().st_mode & 0o7777:04o}" == "0644"
+    optin_prov = json.loads(
+        (ssh_ok_root / "opt" / "secure-home" / "provenance.json").read_text(encoding="utf-8")
+    )
+    assert optin_prov["enabled_features"] == ["ssh_hardening"]
+    strict_drift = _run_bash(
+        DEPLOY_PI / "check-drift.sh",
+        "--root",
+        str(ssh_ok_root),
+        "--require-ssh-hardening",
+        "--json",
+    )
+    assert strict_drift.returncode == 0, strict_drift.stdout + strict_drift.stderr
+
+    # 11. Structural guard for rollback sequencing: systemd-run rollback timer armed
+    #     WITHOUT `|| true` and strictly BEFORE installing managed files.
     prep_src = (DEPLOY_PI / "prepare-host.sh").read_text(encoding="utf-8")
     rollback_lines = [
-        ln.strip() for ln in prep_src.splitlines() if "systemd-run --unit=nft-rollback" in ln
+        ln.strip()
+        for ln in prep_src.splitlines()
+        if "systemd-run --unit=secure-home-remote-rollback" in ln
     ]
     assert len(rollback_lines) == 1
     assert "|| true" not in rollback_lines[0]
-    assert 'if file_changed "nftables-home-pi"; then' in prep_src
+    assert prep_src.index("systemd-run --unit=secure-home-remote-rollback") < prep_src.index(
+        "# Phase 6: Apply directories, managed files"
+    )
     assert 'if file_changed "docker-daemon"' in prep_src
 
 
 def test_prepare_host_check_writes_nothing_and_apply_is_idempotent(tmp_path: Path) -> None:
-    """--check writes zero files; running --apply twice is byte-for-byte idempotent."""
+    """Default apply leaves SSH deferred, writes zero files in --check, and is idempotent."""
     root = _seed_staging_root(tmp_path / "stage", operator="piop")
+    # Seed autologin fixtures to verify opt-in --disable-autologin
+    getty_dir = root / "etc" / "systemd" / "system" / "getty@tty1.service.d"
+    getty_dir.mkdir(parents=True)
+    (getty_dir / "autologin.conf").write_text("[Service]\nExecStart=\n", encoding="utf-8")
+    (root / "etc" / "lightdm").mkdir(parents=True)
+    (root / "etc" / "lightdm" / "lightdm.conf").write_text(
+        "[Seat:*]\nautologin-user=piop\n", encoding="utf-8"
+    )
+
     before_files = sorted(str(p.relative_to(root)) for p in root.rglob("*"))
     cmdline_before = (root / "boot" / "firmware" / "cmdline.txt").read_text(encoding="utf-8")
 
@@ -427,8 +484,6 @@ def test_prepare_host_check_writes_nothing_and_apply_is_idempotent(tmp_path: Pat
         "--check",
         "--root",
         str(root),
-        "--operator-user",
-        "piop",
         "--lan-subnet",
         "198.51.100.0/24",
         "--uid",
@@ -436,6 +491,7 @@ def test_prepare_host_check_writes_nothing_and_apply_is_idempotent(tmp_path: Pat
         "--gid",
         "65532",
         "--enable-memory-cgroup",
+        "--disable-autologin",
     )
     assert check_res.returncode == 0, check_res.stdout + check_res.stderr
     after_check_files = sorted(str(p.relative_to(root)) for p in root.rglob("*"))
@@ -444,14 +500,12 @@ def test_prepare_host_check_writes_nothing_and_apply_is_idempotent(tmp_path: Pat
         cmdline_before
     )
 
-    # Apply run #1
+    # Apply run #1 (default: SSH hardening OFF!)
     apply_1 = _run_bash(
         DEPLOY_PI / "prepare-host.sh",
         "--apply",
         "--root",
         str(root),
-        "--operator-user",
-        "piop",
         "--lan-subnet",
         "198.51.100.0/24",
         "--uid",
@@ -459,14 +513,25 @@ def test_prepare_host_check_writes_nothing_and_apply_is_idempotent(tmp_path: Pat
         "--gid",
         "65532",
         "--enable-memory-cgroup",
+        "--disable-autologin",
     )
     assert apply_1.returncode == 0, apply_1.stdout + apply_1.stderr
 
-    manifest = json.loads((DEPLOY_PI / "host-baseline.manifest.json").read_text(encoding="utf-8"))
-    managed_targets = [entry["target_path"] for entry in manifest["managed_files"]]
+    # SSH hardening drop-in MUST NOT be created by default!
+    sshd_dst = root / "etc" / "ssh" / "sshd_config.d" / "00-secure-home-hardening.conf"
+    assert not sshd_dst.exists(), "SSH hardening must remain disabled/deferred by default"
 
-    # Verify exact modes and parameter rendering
-    for entry in manifest["managed_files"]:
+    # Opt-in --disable-autologin worked cleanly
+    assert not (getty_dir / "autologin.conf").exists()
+    assert "# disabled-by-secure-home: autologin-user=piop" in (
+        root / "etc" / "lightdm" / "lightdm.conf"
+    ).read_text(encoding="utf-8")
+
+    manifest = json.loads((DEPLOY_PI / "host-baseline.manifest.json").read_text(encoding="utf-8"))
+    required_entries = [entry for entry in manifest["managed_files"] if not entry.get("optional")]
+    required_targets = [entry["target_path"] for entry in required_entries]
+
+    for entry in required_entries:
         dst = root / entry["target_path"].lstrip("/")
         assert dst.is_file(), f"missing installed file {entry['target_path']}"
         actual_mode = f"{dst.stat().st_mode & 0o7777:04o}"
@@ -498,12 +563,14 @@ def test_prepare_host_check_writes_nothing_and_apply_is_idempotent(tmp_path: Pat
     prov_path = root / "opt" / "secure-home" / "provenance.json"
     prov = json.loads(prov_path.read_text(encoding="utf-8"))
     assert prov["schema_version"] == "1.0.0"
+    assert prov["status"] == "COMPLETE"
     assert prov["staging_mode"] is True
-    assert len(prov["files"]) == len(managed_targets)
+    assert prov["enabled_features"] == []
+    assert len(prov["files"]) == len(required_targets)
 
     snap_after_first = _snapshot_tree(
         root,
-        [*managed_targets, "/boot/firmware/cmdline.txt", "/opt/secure-home/provenance.json"],
+        [*required_targets, "/boot/firmware/cmdline.txt", "/opt/secure-home/provenance.json"],
     )
 
     # Apply run #2 — must be byte-for-byte idempotent (including provenance.json!)
@@ -512,8 +579,6 @@ def test_prepare_host_check_writes_nothing_and_apply_is_idempotent(tmp_path: Pat
         "--apply",
         "--root",
         str(root),
-        "--operator-user",
-        "piop",
         "--lan-subnet",
         "198.51.100.0/24",
         "--uid",
@@ -521,6 +586,7 @@ def test_prepare_host_check_writes_nothing_and_apply_is_idempotent(tmp_path: Pat
         "--gid",
         "65532",
         "--enable-memory-cgroup",
+        "--disable-autologin",
     )
     assert apply_2.returncode == 0, apply_2.stdout + apply_2.stderr
     assert "[INSTALLED]" not in apply_2.stdout
@@ -529,9 +595,168 @@ def test_prepare_host_check_writes_nothing_and_apply_is_idempotent(tmp_path: Pat
 
     snap_after_second = _snapshot_tree(
         root,
-        [*managed_targets, "/boot/firmware/cmdline.txt", "/opt/secure-home/provenance.json"],
+        [*required_targets, "/boot/firmware/cmdline.txt", "/opt/secure-home/provenance.json"],
     )
     assert snap_after_second == snap_after_first
+
+
+def test_prepare_host_persistent_rollback_and_interruption_safety(tmp_path: Path) -> None:
+    """Interrupted apply automatically restores prior persistent nftables & sshd configs."""
+    # Case A: Prior custom /etc/nftables.conf AND prior custom sshd drop-in exist
+    root_a = _seed_staging_root(tmp_path / "rollback-existing", operator="piop")
+    (root_a / "etc" / "ssh" / "sshd_config.d").mkdir(parents=True)
+    orig_nft = "# prior custom nftables\ntable inet prior_custom {}\n"
+    orig_sshd = "# prior custom sshd drop-in\nMaxAuthTries 5\n"
+    nft_path_a = root_a / "etc" / "nftables.conf"
+    sshd_path_a = root_a / "etc" / "ssh" / "sshd_config.d" / "00-secure-home-hardening.conf"
+    nft_path_a.write_text(orig_nft, encoding="utf-8")
+    nft_path_a.chmod(0o600)
+    sshd_path_a.write_text(orig_sshd, encoding="utf-8")
+    sshd_path_a.chmod(0o640)
+
+    aborted_a = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root_a),
+        "--harden-ssh",
+        "--confirm-ssh-pubkey-verified",
+        "--operator-user",
+        "piop",
+        "--lan-subnet",
+        "198.51.100.0/24",
+        env_extra={"SECURE_HOME_TEST_FAIL_AFTER_REMOTE": "1"},
+    )
+    assert aborted_a.returncode != 0
+    # Exact prior persistent bytes AND modes must be restored!
+    assert nft_path_a.read_text(encoding="utf-8") == orig_nft
+    assert f"{nft_path_a.stat().st_mode & 0o7777:04o}" == "0600"
+    assert sshd_path_a.read_text(encoding="utf-8") == orig_sshd
+    assert f"{sshd_path_a.stat().st_mode & 0o7777:04o}" == "0640"
+
+    latest_dir_a = Path(
+        (root_a / "var" / "lib" / "secure-home" / "rollback" / "LATEST")
+        .read_text(encoding="utf-8")
+        .strip()
+    )
+    rb_status_a = json.loads((latest_dir_a / "rollback-status.json").read_text(encoding="utf-8"))
+    assert rb_status_a["restored"] is True
+    assert rb_status_a["nftables_action"] == "restored_original"
+    assert rb_status_a["sshd_action"] == "restored_original"
+
+    inc_a = json.loads(
+        (root_a / "opt" / "secure-home" / "provenance.incomplete.json").read_text(encoding="utf-8")
+    )
+    assert inc_a["status"] == "FAILED_ROLLED_BACK"
+    assert inc_a["rollback_exit_code"] == 0
+
+    # check-drift.sh MUST fail closed on provenance.incomplete.json
+    drift_inc = _run_bash(DEPLOY_PI / "check-drift.sh", "--root", str(root_a), "--json")
+    assert drift_inc.returncode == 1
+    assert any(
+        item["path"] == "/opt/secure-home/provenance.incomplete.json"
+        for item in json.loads(drift_inc.stdout)["items"]
+    )
+
+    # Case B: Neither /etc/nftables.conf nor sshd drop-in existed prior -> rollback removes both!
+    root_b = _seed_staging_root(tmp_path / "rollback-absent", operator="piop")
+    aborted_b = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root_b),
+        "--harden-ssh",
+        "--confirm-ssh-pubkey-verified",
+        "--operator-user",
+        "piop",
+        "--lan-subnet",
+        "198.51.100.0/24",
+        env_extra={"SECURE_HOME_TEST_FAIL_AFTER_REMOTE": "1"},
+    )
+    assert aborted_b.returncode != 0
+    assert not (root_b / "etc" / "nftables.conf").exists()
+    assert not (root_b / "etc" / "ssh" / "sshd_config.d" / "00-secure-home-hardening.conf").exists()
+    latest_dir_b = Path(
+        (root_b / "var" / "lib" / "secure-home" / "rollback" / "LATEST")
+        .read_text(encoding="utf-8")
+        .strip()
+    )
+    rb_status_b = json.loads((latest_dir_b / "rollback-status.json").read_text(encoding="utf-8"))
+    assert rb_status_b["nftables_action"] == "removed_new"
+    assert rb_status_b["sshd_action"] == "removed_new"
+
+
+def test_prepare_host_disable_and_verify_unit_post_check(tmp_path: Path) -> None:
+    """disable_and_verify_unit verifies inactive + masked + port 111 closed and fails closed."""
+
+    def _make_stubs(
+        sub: str,
+        *,
+        is_active: str,
+        is_enabled: str,
+        port_111_open: bool,
+    ) -> tuple[Path, Path]:
+        d = tmp_path / sub
+        d.mkdir(parents=True)
+        sc = d / "systemctl"
+        sc.write_text(
+            "#!/usr/bin/env bash\n"
+            'case "$1" in\n'
+            '  list-unit-files) echo "rpcbind.service enabled" ;;\n'
+            "  disable|mask) exit 0 ;;\n"
+            f'  is-active) echo "{is_active}"; '
+            f'[ "{is_active}" = "active" ] && exit 0 || exit 3 ;;\n'
+            f'  is-enabled) echo "{is_enabled}"; exit 0 ;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        sc.chmod(0o755)
+
+        ss = d / "ss"
+        ss_out = "tcp LISTEN 0 128 0.0.0.0:111 0.0.0.0:*" if port_111_open else ""
+        ss.write_text(f'#!/usr/bin/env bash\necho "{ss_out}"\n', encoding="utf-8")
+        ss.chmod(0o755)
+        return sc, ss
+
+    def _invoke(
+        sc: Path, ss: Path, unit: str = "rpcbind.service"
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = f'source "{DEPLOY_PI / "prepare-host.sh"}" && disable_and_verify_unit "{unit}"'
+        return subprocess.run(
+            ["bash", "-c", cmd],
+            env={**os.environ, "SYSTEMCTL_BIN": str(sc), "SS_BIN": str(ss)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Compliant: inactive + masked + port 111 closed -> PASS (exit 0)
+    sc_ok, ss_ok = _make_stubs("ok", is_active="inactive", is_enabled="masked", port_111_open=False)
+    res_ok = _invoke(sc_ok, ss_ok)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert "verified inactive" in res_ok.stdout
+
+    # 2. Still active after disable/mask -> FAIL CLOSED (exit 1)
+    sc_act, ss_act = _make_stubs(
+        "act", is_active="active", is_enabled="masked", port_111_open=False
+    )
+    res_act = _invoke(sc_act, ss_act)
+    assert res_act.returncode == 1
+    assert "still 'active'" in res_act.stderr
+
+    # 3. Still enabled (mask failed/ignored) -> FAIL CLOSED (exit 1)
+    sc_en, ss_en = _make_stubs(
+        "en", is_active="inactive", is_enabled="enabled", port_111_open=False
+    )
+    res_en = _invoke(sc_en, ss_en)
+    assert res_en.returncode == 1
+    assert "enabled state is 'enabled'" in res_en.stderr
+
+    # 4. Port 111 still listening after masking rpcbind -> FAIL CLOSED (exit 1)
+    sc_p, ss_p = _make_stubs("p111", is_active="inactive", is_enabled="masked", port_111_open=True)
+    res_p = _invoke(sc_p, ss_p)
+    assert res_p.returncode == 1
+    assert "port 111 (rpcbind) is still listening" in res_p.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -540,15 +765,13 @@ def test_prepare_host_check_writes_nothing_and_apply_is_idempotent(tmp_path: Pat
 
 
 def test_check_drift_compliant_and_detects_mutations_and_deletions(tmp_path: Path) -> None:
-    """Drift detector returns 0 when compliant, 1 on drift/unreadable, and 2 on bad manifest."""
+    """Drift detector treats deferred SSH as SKIPPED_OPTIONAL and fails on real drift/unreadable."""
     root = _seed_staging_root(tmp_path / "drift-root", operator="piop")
     apply_res = _run_bash(
         DEPLOY_PI / "prepare-host.sh",
         "--apply",
         "--root",
         str(root),
-        "--operator-user",
-        "piop",
         "--lan-subnet",
         "198.51.100.0/24",
         "--uid",
@@ -558,14 +781,26 @@ def test_check_drift_compliant_and_detects_mutations_and_deletions(tmp_path: Pat
     )
     assert apply_res.returncode == 0, apply_res.stdout + apply_res.stderr
 
-    # Baseline compliant
+    # Baseline compliant with SSH hardening deferred (SKIPPED_OPTIONAL)
     clean = _run_bash(DEPLOY_PI / "check-drift.sh", "--root", str(root), "--json")
     assert clean.returncode == 0, clean.stdout + clean.stderr
     report = json.loads(clean.stdout)
     assert report["overall"] == "COMPLIANT"
+    assert report["counts"]["skipped_optional"] == 1
     assert report["counts"]["drifted"] == 0
     assert report["counts"]["missing"] == 0
     assert report["counts"]["unreadable"] == 0
+
+    # Opt-in --require-ssh-hardening detects missing deferred sshd drop-in
+    req_ssh = _run_bash(
+        DEPLOY_PI / "check-drift.sh", "--root", str(root), "--require-ssh-hardening", "--json"
+    )
+    assert req_ssh.returncode == 1
+    assert any(
+        item["path"] == "/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
+        and item["status"] == "MISSING"
+        for item in json.loads(req_ssh.stdout)["items"]
+    )
 
     # Drift 1: mutate an exact managed file
     daemon_json = root / "etc" / "docker" / "daemon.json"
@@ -594,18 +829,18 @@ def test_check_drift_compliant_and_detects_mutations_and_deletions(tmp_path: Pat
     nft_conf.write_bytes(original_nft)
 
     # Drift 3: permission mode widening
-    sshd_dropin = root / "etc" / "ssh" / "sshd_config.d" / "00-secure-home-hardening.conf"
-    sshd_dropin.chmod(0o666)
+    j99 = root / "etc" / "systemd" / "journald.conf.d" / "99-secure-home.conf"
+    j99.chmod(0o666)
     d3 = _run_bash(DEPLOY_PI / "check-drift.sh", "--root", str(root), "--json")
     assert d3.returncode == 1
     r3 = json.loads(d3.stdout)
     assert any(
-        item["path"] == "/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
+        item["path"] == "/etc/systemd/journald.conf.d/99-secure-home.conf"
         and item["status"] == "DRIFTED"
         and "mode expected=0644" in item["detail"]
         for item in r3["items"]
     )
-    sshd_dropin.chmod(0o644)
+    j99.chmod(0o644)
 
     # Drift 4 (NB9): unreadable managed file emits valid JSON with UNREADABLE (no traceback)
     if os.geteuid() != 0:
@@ -650,16 +885,16 @@ def test_check_drift_compliant_and_detects_mutations_and_deletions(tmp_path: Pat
 
 
 # ---------------------------------------------------------------------------
-# 4. verify-host-readiness.sh empirical Pi OS regression checks
+# 4. verify-host-readiness.sh empirical Pi OS & deferred-SSH checks
 # ---------------------------------------------------------------------------
 
 
 def test_verify_host_readiness_offline_fixtures_cover_empirical_gaps(tmp_path: Path) -> None:
-    """Readiness verifier enforces memory cgroup, persistent journald, and tiered services."""
+    """Readiness verifier enforces memory cgroup, journald, tiered services, and deferred SSH."""
     root, fixture_env = _build_compliant_readiness_fixture(tmp_path)
 
-    # 1. Compliant fixture passes even when owner-gated services
-    #    (bluetooth, avahi, lightdm, cups) are active.
+    # 1. Default readiness PASSES even with SSH hardening deferred (PasswordAuthentication yes)
+    #    and owner-gated services (bluetooth, avahi, lightdm, cups) active!
     ok = _run_bash(
         DEPLOY_PI / "verify-host-readiness.sh",
         "--root",
@@ -669,9 +904,22 @@ def test_verify_host_readiness_offline_fixtures_cover_empirical_gaps(tmp_path: P
     )
     assert ok.returncode == 0, ok.stdout + ok.stderr
     assert "OFFLINE FIXTURE MODE" in ok.stdout
+    assert "SSH hardening is optional/deferred by default" in ok.stdout
     assert "HOST BASELINE READY" in ok.stdout
 
-    # 2. NB10: Fixed-string matching (rpcbindXservice must NOT falsely match rpcbind.service)
+    # 2. Opt-in --require-ssh-hardening FAILS when PasswordAuthentication is yes
+    req_ssh_fail = _run_bash(
+        DEPLOY_PI / "verify-host-readiness.sh",
+        "--root",
+        str(root),
+        "--fixture-env",
+        str(fixture_env),
+        "--require-ssh-hardening",
+    )
+    assert req_ssh_fail.returncode == 1
+    assert "PasswordAuthentication is yes" in req_ssh_fail.stdout
+
+    # 3. NB10: Fixed-string matching (rpcbindXservice must NOT falsely match rpcbind.service)
     dot_env = tmp_path / "fixture-dot.env"
     dot_env.write_text(
         fixture_env.read_text(encoding="utf-8").replace(
@@ -689,7 +937,7 @@ def test_verify_host_readiness_offline_fixtures_cover_empirical_gaps(tmp_path: P
     )
     assert dot_res.returncode == 0, dot_res.stdout + dot_res.stderr
 
-    # 3. Regression (Track 5 finding #1): missing kernel memory cgroup controller MUST FAIL
+    # 4. Regression (Track 5 finding #1): missing kernel memory cgroup controller MUST FAIL
     cgroup_file = root / "sys" / "fs" / "cgroup" / "cgroup.controllers"
     cgroup_file.write_text("cpuset cpu io pids\n", encoding="utf-8")
     no_mem = _run_bash(
@@ -703,7 +951,7 @@ def test_verify_host_readiness_offline_fixtures_cover_empirical_gaps(tmp_path: P
     assert "memory controller is DISABLED" in no_mem.stdout
     cgroup_file.write_text("cpuset cpu io memory pids\n", encoding="utf-8")
 
-    # 4. Regression (Track 5 finding #2): 40-rpi-volatile-storage.conf without 99-secure-home.conf
+    # 5. Regression (Track 5 finding #2): 40-rpi-volatile-storage.conf without 99-secure-home.conf
     #    MUST FAIL even when /var/log/journal directory exists!
     j99 = root / "etc" / "systemd" / "journald.conf.d" / "99-secure-home.conf"
     j99_bytes = j99.read_bytes()
@@ -719,7 +967,7 @@ def test_verify_host_readiness_offline_fixtures_cover_empirical_gaps(tmp_path: P
     assert "Storage is 'volatile'" in vol.stdout
     j99.write_bytes(j99_bytes)
 
-    # 5. Regression (Track 5 finding #3a): active rpcbind MUST FAIL
+    # 6. Regression (Track 5 finding #3a): active rpcbind MUST FAIL
     rpc_env = tmp_path / "fixture-rpc.env"
     rpc_env.write_text(
         fixture_env.read_text(encoding="utf-8").replace(
@@ -738,7 +986,7 @@ def test_verify_host_readiness_offline_fixtures_cover_empirical_gaps(tmp_path: P
     assert rpc_res.returncode == 1
     assert "Mandatory-disabled unit is active: rpcbind.service" in rpc_res.stdout
 
-    # 6. Regression (Track 5 finding #3b): active ModemManager emits WARN (advisory, not hard fail)
+    # 7. Regression (Track 5 finding #3b): active ModemManager emits WARN (advisory, not hard fail)
     mm_env = tmp_path / "fixture-mm.env"
     mm_env.write_text(
         fixture_env.read_text(encoding="utf-8").replace(
@@ -757,6 +1005,18 @@ def test_verify_host_readiness_offline_fixtures_cover_empirical_gaps(tmp_path: P
     assert mm_res.returncode == 0, mm_res.stdout + mm_res.stderr
     assert "WARN" in mm_res.stdout
     assert "ModemManager.service is active" in mm_res.stdout
+
+    # 8. Ambient OP_SERVICE_ACCOUNT_TOKEN MUST FAIL readiness
+    op_res = _run_bash(
+        DEPLOY_PI / "verify-host-readiness.sh",
+        "--root",
+        str(root),
+        "--fixture-env",
+        str(fixture_env),
+        env_extra={"OP_SERVICE_ACCOUNT_TOKEN": secrets.token_hex(8)},
+    )
+    assert op_res.returncode == 1
+    assert "OP_SERVICE_ACCOUNT_TOKEN" in op_res.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -917,7 +1177,7 @@ def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
 def test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restore_dirs(
     tmp_path: Path,
 ) -> None:
-    """Hostile regression tests for B1 (--name), B2 (--restore-dir), B3 (tar/manifest), B4 (age)."""
+    """Hostile regression tests for B1 (--name), B2 (--restore-dir), B3 (tar/manifest), B4 (gpg)."""
     src_root = tmp_path / "src"
     cfg_dir = src_root / "opt" / "secure-home" / "config"
     cfg_dir.mkdir(parents=True)
@@ -1138,53 +1398,180 @@ def test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restor
     assert res_sym.returncode == 1
     assert "non-regular/non-directory tar member" in res_sym.stderr
 
-    # B4: Verify age backend uses native identity-file (-e -i) with zero argv key expansion,
-    #     and gpg creates GNUPGHOME strictly inside WORK_DIR for guaranteed trap cleanup.
+    # B4: Verify gpg creates GNUPGHOME strictly inside WORK_DIR and openssl uses -iter 100000
     bv_src = (DEPLOY_PI / "backup-verify.sh").read_text(encoding="utf-8")
-    assert 'age -e -i "$keyfile" -o "$dst" "$src"' in bv_src
-    assert 'age -d -i "$keyfile" -o "$dst" "$src"' in bv_src
-    assert "$(head" not in bv_src
     assert 'mktemp -d "${WORK_DIR}/gnupg.XXXXXX"' in bv_src
     assert "-pbkdf2 -iter 100000" in bv_src
 
-    # If `age` and `age-keygen` happen to be installed, exercise full age round-trip too.
+
+def test_backup_verify_age_public_key_only_contract(tmp_path: Path) -> None:
+    """Public-key-only age contract: create refuses private keys and uses `age -e -R`."""
+    src_root = tmp_path / "age-src"
+    cfg_dir = src_root / "opt" / "secure-home" / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "sample.json").write_text('{"age":"public-key-only"}\n', encoding="utf-8")
+
+    priv_file = tmp_path / "private-identity.txt"
+    priv_file.write_text(
+        f"# public key: {SYNTHETIC_AGE_PUBLIC_RECIPIENT}\n{SYNTHETIC_AGE_PRIV_MARKER}\n",
+        encoding="utf-8",
+    )
+    pub_file = tmp_path / "public-recipients.txt"
+    pub_file.write_text(f"{SYNTHETIC_AGE_PUBLIC_RECIPIENT}\n", encoding="utf-8")
+    bad_pub_file = tmp_path / "bad-recipients.txt"
+    bad_pub_file.write_text("not-an-age-public-key\n", encoding="utf-8")
+
+    out_dir = tmp_path / "age-out"
+
+    # 1. Passing --key-file to `create --cipher age` MUST FAIL CLOSED (exit 2)
+    res_keyfile = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "create",
+        "--root",
+        str(src_root),
+        "--out-dir",
+        str(out_dir),
+        "--cipher",
+        "age",
+        "--key-file",
+        str(priv_file),
+    )
+    assert res_keyfile.returncode == 2
+    assert "NEVER hold the private age recovery key" in res_keyfile.stderr
+
+    # 2. Passing a private AGE-SECRET-KEY- file to `--recipient-file` MUST FAIL CLOSED (exit 2)
+    res_priv_recip = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "create",
+        "--root",
+        str(src_root),
+        "--out-dir",
+        str(out_dir),
+        "--cipher",
+        "age",
+        "--recipient-file",
+        str(priv_file),
+    )
+    assert res_priv_recip.returncode == 2
+    assert "private age recovery key" in res_priv_recip.stderr
+
+    # 3. Passing malformed recipient file without age1... MUST FAIL CLOSED (exit 2)
+    res_bad_recip = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "create",
+        "--root",
+        str(src_root),
+        "--out-dir",
+        str(out_dir),
+        "--cipher",
+        "age",
+        "--recipient-file",
+        str(bad_pub_file),
+    )
+    assert res_bad_recip.returncode == 2
+    assert "expected at least one public age1..." in res_bad_recip.stderr
+
+    # 4. Static guard: age create uses `-e -R "$material_file"`, never `-e -i` or `$(head`
+    bv_src = (DEPLOY_PI / "backup-verify.sh").read_text(encoding="utf-8")
+    assert 'age -e -R "$material_file" -o "$dst" "$src"' in bv_src
+    assert 'age -d -i "$keyfile" -o "$dst" "$src"' in bv_src
+    assert "age -e -i" not in bv_src
+    assert "$(head" not in bv_src
+
+    # 5. Full round-trip using real `age` if present, or a strict CLI-asserting `age` stub!
     if shutil.which("age") and shutil.which("age-keygen"):
-        age_id = tmp_path / "fixture.age-identity"
+        real_id = tmp_path / "real.identity"
         gen = subprocess.run(
-            ["age-keygen", "-o", str(age_id)], capture_output=True, text=True, check=False
+            ["age-keygen", "-o", str(real_id)], capture_output=True, text=True, check=False
         )
         assert gen.returncode == 0, gen.stderr
-        age_out = tmp_path / "age-out"
-        age_c = _run_bash(
-            DEPLOY_PI / "backup-verify.sh",
-            "--mode",
-            "create",
-            "--root",
-            str(src_root),
-            "--out-dir",
-            str(age_out),
-            "--key-file",
-            str(age_id),
-            "--cipher",
-            "age",
-            "--name",
-            "fixture-age",
+        pub_line = next(
+            ln.split(": ", 1)[1].strip()
+            for ln in real_id.read_text(encoding="utf-8").splitlines()
+            if ln.startswith("# public key: ")
         )
-        assert age_c.returncode == 0, age_c.stdout + age_c.stderr
-        age_v = _run_bash(
-            DEPLOY_PI / "backup-verify.sh",
-            "--mode",
-            "verify",
-            "--archive",
-            str(age_out / "fixture-age.tar.gz.enc"),
-            "--key-file",
-            str(age_id),
-            "--restore-dir",
-            str(tmp_path / "age-restore"),
-            "--cipher",
-            "age",
+        real_pub = tmp_path / "real.recipients"
+        real_pub.write_text(pub_line + "\n", encoding="utf-8")
+        age_env: dict[str, str] | None = None
+        use_pub, use_priv = real_pub, real_id
+    else:
+        stub_bin = tmp_path / "stub-bin"
+        stub_bin.mkdir()
+        stub_age = stub_bin / "age"
+        stub_age.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'if [ "$1" = "-e" ] && [ "$2" = "-R" ] && [ "$4" = "-o" ]; then\n'
+            '  grep -qE "^age1[0-9a-z]{20,}$" "$3"\n'
+            '  cp "$6" "$5"\n'
+            'elif [ "$1" = "-d" ] && [ "$2" = "-i" ] && [ "$4" = "-o" ]; then\n'
+            '  cp "$6" "$5"\n'
+            "else\n"
+            '  echo "Unexpected age invocation: $*" >&2; exit 9\n'
+            "fi\n",
+            encoding="utf-8",
         )
-        assert age_v.returncode == 0, age_v.stdout + age_v.stderr
+        stub_age.chmod(0o755)
+        age_env = {"PATH": f"{stub_bin}:{os.environ['PATH']}"}
+        use_pub, use_priv = pub_file, priv_file
+
+    age_create = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "create",
+        "--root",
+        str(src_root),
+        "--out-dir",
+        str(out_dir),
+        "--cipher",
+        "age",
+        "--recipient-file",
+        str(use_pub),
+        "--name",
+        "fixture-age-pub",
+        env_extra=age_env,
+    )
+    assert age_create.returncode == 0, age_create.stdout + age_create.stderr
+    meta = json.loads((out_dir / "fixture-age-pub.manifest.json").read_text(encoding="utf-8"))
+    assert meta["public_key_only"] is True
+
+    # verify with --recipient-file MUST fail closed (public key cannot decrypt)
+    bad_verify = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "verify",
+        "--archive",
+        str(out_dir / "fixture-age-pub.tar.gz.enc"),
+        "--recipient-file",
+        str(use_pub),
+        "--restore-dir",
+        str(tmp_path / "age-bad-restore"),
+        "--cipher",
+        "age",
+        env_extra=age_env,
+    )
+    assert bad_verify.returncode == 2
+
+    # Off-host verify with private --key-file succeeds
+    age_verify = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "verify",
+        "--archive",
+        str(out_dir / "fixture-age-pub.tar.gz.enc"),
+        "--key-file",
+        str(use_priv),
+        "--restore-dir",
+        str(tmp_path / "age-restore"),
+        "--cipher",
+        "age",
+        env_extra=age_env,
+    )
+    assert age_verify.returncode == 0, age_verify.stdout + age_verify.stderr
+    assert (tmp_path / "age-restore" / "opt" / "secure-home" / "config" / "sample.json").is_file()
 
 
 # ---------------------------------------------------------------------------
