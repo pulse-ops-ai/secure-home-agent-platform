@@ -15,8 +15,11 @@ import {
   ARCHIVE_STAGE,
   BRIDGE_RECORDS,
   TEMPORAL_SOURCE,
+  auditDecisionEvidence,
   decisionDeclaration,
   DECISION_INDEX,
+  immutableDecisionIndexWitness,
+  reviewedDecisionSelections,
 } from '../model/decision-evidence.mjs'
 import { auditHistoricalAcceptances } from './acceptance.mjs'
 import { createHistoryReader, PRESENT } from '../history/index.mjs'
@@ -41,7 +44,10 @@ import {
   bundlePreimage,
 } from '../model/archived-openspec.mjs'
 import {
+  classifyTier2Surface,
   discoverConsumers,
+  tier2SurfaceViolations,
+  unregisteredProjectionMarkers,
   validateConsumerInventory,
   RETAINED_SEMANTIC_KNOWLEDGE,
   requireRetainedSemanticKnowledgeBytes,
@@ -312,66 +318,163 @@ const ACTIVE_SURFACES = new Map([
   ],
 ])
 
-function inventoryFor(snapshot, sourceSnapshot) {
+// Individually reviewed completed Slice 1 product OpenSpec artifacts already
+// merged onto main with zero copied live governance assertions (ADR-0021 §10).
+// Explicit per-file list only — never an active-directory exemption.
+const SLICE1_RETAINED_OPENSPEC = new Set([
+  'openspec/changes/caller-authentication/assurance.md',
+  'openspec/changes/caller-authentication/design.md',
+  'openspec/changes/caller-authentication/proposal.md',
+  'openspec/changes/caller-authentication/specs/caller-authentication/spec.md',
+  'openspec/changes/caller-authentication/tasks.md',
+  'openspec/changes/control-plane-bootstrap/assurance.md',
+  'openspec/changes/control-plane-bootstrap/design.md',
+  'openspec/changes/control-plane-bootstrap/proposal.md',
+  'openspec/changes/control-plane-bootstrap/tasks.md',
+  'openspec/changes/garage-door-state-api/assurance.md',
+  'openspec/changes/garage-door-state-api/proposal.md',
+  'openspec/changes/garage-state-normalization/assurance.md',
+  'openspec/changes/garage-state-normalization/proposal.md',
+  'openspec/changes/governed-agent-sdk/assurance.md',
+  'openspec/changes/governed-agent-sdk/proposal.md',
+  'openspec/changes/home-assistant-container-lifecycle/assurance.md',
+  'openspec/changes/home-assistant-container-lifecycle/design.md',
+  'openspec/changes/home-assistant-container-lifecycle/proposal.md',
+  'openspec/changes/home-assistant-container-lifecycle/specs/home-assistant-container-lifecycle/spec.md',
+  'openspec/changes/home-assistant-container-lifecycle/tasks.md',
+  'openspec/changes/home-assistant-readonly-client/assurance.md',
+  'openspec/changes/home-assistant-readonly-client/design.md',
+  'openspec/changes/home-assistant-readonly-client/proposal.md',
+  'openspec/changes/home-assistant-readonly-client/tasks.md',
+  'openspec/changes/home-status-agent/assurance.md',
+  'openspec/changes/home-status-agent/design.md',
+  'openspec/changes/home-status-agent/proposal.md',
+  'openspec/changes/home-status-agent/specs/home-status-agent/spec.md',
+  'openspec/changes/home-status-agent/tasks.md',
+  'openspec/changes/household-authorization/assurance.md',
+  'openspec/changes/household-authorization/design.md',
+  'openspec/changes/household-authorization/proposal.md',
+  'openspec/changes/household-authorization/tasks.md',
+  'openspec/changes/household-domain-contracts/assurance.md',
+  'openspec/changes/household-domain-contracts/design.md',
+  'openspec/changes/household-domain-contracts/proposal.md',
+  'openspec/changes/household-domain-contracts/specs/household-domain-contracts/spec.md',
+  'openspec/changes/household-topology/assurance.md',
+  'openspec/changes/household-topology/design.md',
+  'openspec/changes/household-topology/proposal.md',
+  'openspec/changes/interactive-home-status-cli/assurance.md',
+  'openspec/changes/interactive-home-status-cli/design.md',
+  'openspec/changes/interactive-home-status-cli/proposal.md',
+  'openspec/changes/offline-vertical-slice-qualification/assurance.md',
+  'openspec/changes/offline-vertical-slice-qualification/proposal.md',
+  'openspec/changes/offline-vertical-slice-qualification/specs/offline-vertical-slice-qualification/spec.md',
+  'openspec/changes/pi-reproducible-infrastructure/proposal.md',
+  'openspec/changes/pi-reproducible-infrastructure/specs/pi-reproducible-infrastructure/spec.md',
+  'openspec/changes/pi-reproducible-infrastructure/tasks.md',
+  'openspec/changes/typed-audit-events/assurance.md',
+  'openspec/changes/typed-audit-events/design.md',
+  'openspec/changes/typed-audit-events/proposal.md',
+  'openspec/changes/typed-audit-events/tasks.md',
+])
+
+function inventoryFor(
+  snapshot,
+  sourceSnapshot,
+  { skipCleanTier2 = false, historicalSource = SOURCE } = {},
+) {
   requireRetainedSemanticKnowledgeBytes(snapshot, sourceSnapshot)
   const retainedKnowledge = new Map(RETAINED_SEMANTIC_KNOWLEDGE.map((row) => [row.path, row]))
-  return {
-    schemaVersion: 1,
-    rows: discoverConsumers(snapshot).map((row) => {
-      let disposition = 'stable-pointer'
-      let retainedReason = null
-      let generatedRegions = []
-      const text = Buffer.from(snapshot.entries.get(row.path).bytes).toString('utf8')
-      if (row.path === 'docs/decisions/INDEX.md') {
-        disposition = 'generated-region'
-        generatedRegions = ['decision-lifecycle']
-      } else if (row.path === QUESTIONS) {
-        disposition = 'generated-region'
-        generatedRegions = ['question-summary', 'resolution-banners']
-      } else if (
-        row.path.startsWith('openspec/changes/archive/') ||
-        row.path.startsWith('docs/spikes/') ||
-        row.path.startsWith('openspec/specs/') ||
-        BRIDGE_RECORDS.includes(row.path) ||
-        (/^docs\/decisions\/ADR-\d{4}-.+\.md$/u.test(row.path) &&
-          /^- \*\*Status:\*\* Accepted$/mu.test(text))
-      ) {
-        disposition = 'historical-record'
-        retainedReason =
-          'Immutable accepted contract or captured evidence at this exact source path; not a mutable current-state authority.'
-      } else if (
-        row.path.startsWith('tests/') ||
-        row.path.startsWith('scripts/') ||
-        row.path.startsWith('openspec/schemas/') ||
-        /\.(?:ts|mjs)$/u.test(row.path) ||
-        [
-          'knowledge/catalog.json',
-          'packages/lint-config/policy.schema.json',
-          'pnpm-workspace.yaml',
-          'pyproject.toml',
-        ].includes(row.path)
-      ) {
-        disposition = 'not-a-governance-consumer'
-        retainedReason =
-          'Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state.'
-      } else if (retainedKnowledge.has(row.path)) {
+  // Scan ALL tracked entries (including CLAIMS-less Tier 2 files and non-script/non-test files)
+  // for mechanical ADV-G22 / ADV-G24 violations before emitting the inventory.
+  for (const [path, entry] of snapshot.entries) {
+    if (!(entry?.bytes instanceof Uint8Array)) continue
+    const tier2 = classifyTier2Surface(path)
+    if (tier2) {
+      const violations = tier2SurfaceViolations(path, entry, tier2)
+      if (violations.length > 0) {
+        throw new Error(violations.map((v) => `${v.code}: ${v.path} — ${v.message}`).join('; '))
+      }
+      continue
+    }
+    if (!path.startsWith('scripts/') && !path.startsWith('tests/')) {
+      const text = Buffer.from(entry.bytes).toString('utf8')
+      const markers = unregisteredProjectionMarkers(path, text)
+      if (markers.length > 0) {
+        throw new Error(`ADV-G22: ${path} — unregistered projection marker: ${markers.join(', ')}`)
+      }
+    }
+  }
+  const rows = []
+  for (const row of discoverConsumers(snapshot)) {
+    const entry = snapshot.entries.get(row.path)
+    if (skipCleanTier2) {
+      const tier2 = classifyTier2Surface(row.path)
+      // Preserve archived-openspec historical-record rows; skip only clean code-or-test / product-doc.
+      if (tier2 && tier2 !== 'archived-openspec') continue
+    }
+    let disposition = 'stable-pointer'
+    let retainedReason = null
+    let generatedRegions = []
+    const text = Buffer.from(entry.bytes).toString('utf8')
+    if (row.path === 'docs/decisions/INDEX.md') {
+      disposition = 'generated-region'
+      generatedRegions = ['decision-lifecycle']
+    } else if (row.path === QUESTIONS) {
+      disposition = 'generated-region'
+      generatedRegions = ['question-summary', 'resolution-banners']
+    } else if (
+      row.path.startsWith('openspec/changes/archive/') ||
+      row.path.startsWith('docs/spikes/') ||
+      row.path.startsWith('openspec/specs/') ||
+      BRIDGE_RECORDS.includes(row.path) ||
+      (/^docs\/decisions\/ADR-\d{4}-.+\.md$/u.test(row.path) &&
+        /^- \*\*Status:\*\* Accepted$/mu.test(text))
+    ) {
+      disposition = 'historical-record'
+      retainedReason =
+        'Immutable accepted contract or captured evidence at this exact source path; not a mutable current-state authority.'
+    } else if (
+      row.path.startsWith('tests/') ||
+      row.path.startsWith('scripts/') ||
+      row.path.startsWith('openspec/schemas/') ||
+      /\.(?:ts|mjs)$/u.test(row.path) ||
+      /^schemas\/[^/]+\/\d+\.\d+\.\d+\.json$/u.test(row.path) ||
+      [
+        'knowledge/catalog.json',
+        'packages/lint-config/policy.schema.json',
+        'pnpm-workspace.yaml',
+        'pyproject.toml',
+      ].includes(row.path)
+    ) {
+      disposition = 'not-a-governance-consumer'
+      retainedReason =
+        'Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state.'
+    } else if (retainedKnowledge.has(row.path)) {
+      disposition = 'retained-semantic-prose'
+      retainedReason =
+        'Exact-byte-reviewed portable-knowledge source, governed separately by ADR-0016. ' +
+        retainedKnowledge.get(row.path).explanation +
+        ' Contains durable semantic explanation rather than mutable governance state. ' +
+        'After activation it remains subordinate to governance/state.json / the canonical query, ' +
+        'not an independent mutable-current-state authority. PR-3 must leave these bytes unchanged, ' +
+        'not replace a mutable-copy claim this file does not carry.'
+    } else if (row.path === 'docs/architecture/agent-triage-and-escalation.md') {
+      disposition = 'retained-semantic-prose'
+      retainedReason =
+        'Explains the triage mechanism and examples, not the live decision lifecycle or readiness registry.'
+    } else if (
+      /^docs\/decisions\/ADR-\d{4}-.+\.md$/u.test(row.path) &&
+      /^- \*\*Status:\*\* Proposed$/mu.test(text)
+    ) {
+      disposition = 'retained-semantic-prose'
+      retainedReason =
+        'Proposed decision text and its validated header mirror remain authored. This is neither acceptance nor a second live status authority.'
+    } else if (row.path.startsWith('openspec/changes/')) {
+      if (SLICE1_RETAINED_OPENSPEC.has(row.path)) {
         disposition = 'retained-semantic-prose'
         retainedReason =
-          'Exact-byte-reviewed portable-knowledge source, governed separately by ADR-0016. ' +
-          retainedKnowledge.get(row.path).explanation +
-          ' Contains durable semantic explanation rather than mutable governance state. ' +
-          'After activation it remains subordinate to governance/state.json / the canonical query, ' +
-          'not an independent mutable-current-state authority. PR-3 must leave these bytes unchanged, ' +
-          'not replace a mutable-copy claim this file does not carry.'
-      } else if (row.path === 'docs/architecture/agent-triage-and-escalation.md') {
-        disposition = 'retained-semantic-prose'
-        retainedReason =
-          'Explains the triage mechanism and examples, not the live decision lifecycle or readiness registry.'
-      } else if (row.path === 'docs/decisions/ADR-0020-place-runner-control-by-workload-class.md') {
-        disposition = 'retained-semantic-prose'
-        retainedReason =
-          'Proposed decision text and its validated header mirror remain authored. This is neither acceptance nor a second live status authority.'
-      } else if (row.path.startsWith('openspec/changes/')) {
+          'Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json.'
+      } else {
         retainedReason = ACTIVE_SURFACES.get(row.path.slice('openspec/changes/'.length))
         if (!retainedReason)
           throw new Error('active governance surface needs individual disposition: ' + row.path)
@@ -388,24 +491,26 @@ function inventoryFor(snapshot, sourceSnapshot) {
         )
           disposition = 'retained-semantic-prose'
       }
-      return {
-        ...row,
-        disposition,
-        generatedRegions,
-        migrationLanding: 'PR-3',
-        retainedReason,
-        // The closed inventory row itself supplies the exact path; this is
-        // its containing historical snapshot, not a delivery-policy identity.
-        historicalIdentity: disposition === 'historical-record' ? SOURCE : null,
-      }
-    }),
+    }
+    rows.push({
+      ...row,
+      disposition,
+      generatedRegions,
+      migrationLanding: 'PR-3',
+      retainedReason,
+      // The closed inventory row itself supplies the exact path; this is
+      // its containing historical snapshot, not a delivery-policy identity.
+      historicalIdentity: disposition === 'historical-record' ? historicalSource : null,
+    })
   }
+  return { schemaVersion: 1, rows }
 }
 
 export function extractCandidate({
   root,
   sourceRevision,
-  inventoryRevision = sourceRevision,
+  proposalsRevision = sourceRevision,
+  inventoryRevision = proposalsRevision,
   planningRevision,
 }) {
   if (sourceRevision !== COMMON_SOURCE)
@@ -413,6 +518,8 @@ export function extractCandidate({
       'ADV-G110: this authorized extraction requires exact post-bridge source S; archive-stage M remains separate',
     )
   if (DURABLE_PREPARATION !== ARCHIVE_STAGE) throw new Error('archive-stage identity disagreement')
+  if (proposalsRevision !== COMMON_SOURCE && !/^[0-9a-f]{40}$/u.test(proposalsRevision ?? ''))
+    throw new Error('ADV-G110: explicit --proposals-source must be a full 40-hex commit identity')
   const readSnapshot = createGenesisReader(root)
   const commitReader = createCommitReader(root)
   const acceptanceAudit = auditHistoricalAcceptances({
@@ -427,8 +534,102 @@ export function extractCandidate({
         canonicalSerialize(acceptanceAudit.problems),
     )
   const reader = createHistoryReader(root)
-  const snapshot = readSnapshot(sourceRevision)
-  const sourceFor = (path, extractionRule, revision = sourceRevision) => {
+  const baseSnapshot = readSnapshot(sourceRevision)
+  const hasProposalsRefresh = proposalsRevision !== sourceRevision
+  const snapshot = hasProposalsRefresh ? readSnapshot(proposalsRevision) : baseSnapshot
+  const effectiveSource = { class: 'local-git-commit', value: proposalsRevision }
+  let effectiveObservations = acceptanceAudit.observations
+
+  const HISTORICAL_CONTEXT_PATH =
+    'openspec/changes/archive/2026-08-09-runner-baseline-adoption/tasks.md'
+  if (hasProposalsRefresh) {
+    // Verify immutable historical bridge records, INDEX.md immutable witness,
+    // unresolved-decisions, program table & reviewed decision selections,
+    // historical context & completions, unchanged 23 Accepted ADRs, and
+    // strictly Proposed-only additions between COMMON_SOURCE and proposalsRevision.
+    for (const immutablePath of [...BRIDGE_RECORDS, QUESTIONS, HISTORICAL_CONTEXT_PATH]) {
+      const expected = baseSnapshot.entries.get(immutablePath)?.bytes
+      const actual = snapshot.entries.get(immutablePath)?.bytes
+      if (!expected || !actual || contentDigest(expected) !== contentDigest(actual))
+        throw new Error(
+          'ADV-G110: immutable baseline source differs at proposals source: ' + immutablePath,
+        )
+    }
+    try {
+      const baseIndexBytes = baseSnapshot.entries.get(DECISION_INDEX)?.bytes
+      const actualIndexBytes = snapshot.entries.get(DECISION_INDEX)?.bytes
+      if (
+        !baseIndexBytes ||
+        !actualIndexBytes ||
+        immutableDecisionIndexWitness(actualIndexBytes) !==
+          immutableDecisionIndexWitness(baseIndexBytes)
+      )
+        throw new Error(
+          'ADV-G110: ADV-G73 decision index immutable witness differs at proposals source',
+        )
+    } catch (error) {
+      if (String(error.message).startsWith('ADV-G110:')) throw error
+      throw new Error('ADV-G110: ' + error.message)
+    }
+    const baseProgram = parseGenesisProgram(baseSnapshot.entries.get(PLAN + 'design.md').bytes)
+    const nextProgram = parseGenesisProgram(snapshot.entries.get(PLAN + 'design.md').bytes)
+    if (canonicalSerialize(baseProgram) !== canonicalSerialize(nextProgram))
+      throw new Error('ADV-G110: whole-program table differs at proposals source')
+    const baseSelections = reviewedDecisionSelections(baseSnapshot, {
+      readSnapshot,
+      ...commitReader,
+    })
+    const nextSelections = reviewedDecisionSelections(snapshot, { readSnapshot, ...commitReader })
+    if (
+      canonicalSerialize([...baseSelections.entries()]) !==
+      canonicalSerialize([...nextSelections.entries()])
+    )
+      throw new Error('ADV-G110: reviewed decision selections differ at proposals source')
+    const baseHistoricalCompletions = [
+      ...DELIVERIES.map((recipe) => archiveEvidence(baseSnapshot, recipe)),
+      spikeEvidence(baseSnapshot),
+    ].sort((a, b) => (a.landingId < b.landingId ? -1 : 1))
+    const nextHistoricalCompletions = [
+      ...DELIVERIES.map((recipe) => archiveEvidence(snapshot, recipe)),
+      spikeEvidence(snapshot),
+    ].sort((a, b) => (a.landingId < b.landingId ? -1 : 1))
+    if (
+      canonicalSerialize(baseHistoricalCompletions) !==
+      canonicalSerialize(nextHistoricalCompletions)
+    )
+      throw new Error('ADV-G110: historical completion evidence differs at proposals source')
+    const proposalAudit = auditDecisionEvidence(snapshot, {
+      readSnapshot,
+      ...commitReader,
+      selectionSnapshot: baseSnapshot,
+    })
+    if (!proposalAudit.ok)
+      throw new Error(
+        'ADV-G110: proposals source failed historical acceptance audit: ' +
+          canonicalSerialize(proposalAudit.problems),
+      )
+    const baseAcceptedIds = acceptanceAudit.observations.map((row) => row.adrId).sort()
+    const nextAcceptedIds = proposalAudit.observations.map((row) => row.adrId).sort()
+    if (canonicalSerialize(baseAcceptedIds) !== canonicalSerialize(nextAcceptedIds))
+      throw new Error(
+        'ADV-G110: proposals source must not add or remove terminal ADRs; only Proposed ADRs may be added',
+      )
+    for (const baseRow of acceptanceAudit.observations) {
+      const nextRow = proposalAudit.observations.find((row) => row.adrId === baseRow.adrId)
+      if (
+        !nextRow ||
+        nextRow.decisionDate !== baseRow.decisionDate ||
+        nextRow.actor !== baseRow.actor ||
+        canonicalSerialize(nextRow.transition) !== canonicalSerialize(baseRow.transition)
+      )
+        throw new Error(
+          'ADV-G110: accepted ADR evidence changed at proposals source: ' + baseRow.adrId,
+        )
+    }
+    effectiveObservations = proposalAudit.observations
+  }
+
+  const sourceFor = (path, extractionRule, revision = proposalsRevision) => {
     const entry = readSnapshot(revision).entries.get(path)
     if (!entry?.bytes) throw new Error('missing source: ' + path)
     return { path, revision, contentSha256: contentDigest(entry.bytes), extractionRule }
@@ -445,7 +646,7 @@ export function extractCandidate({
             : {
                 contentDigest: contentDigest(entry.bytes),
                 ...acceptanceProvenance(
-                  acceptanceAudit.observations.find((item) => item.adrId === adr.id),
+                  effectiveObservations.find((item) => item.adrId === adr.id),
                   decisionDeclaration(
                     path,
                     entry.bytes,
@@ -461,7 +662,7 @@ export function extractCandidate({
   const questions = parseGenesisQuestions(QUESTIONS, snapshot.entries.get(QUESTIONS).bytes)
   const severitySources = new Map()
   for (const question of questions.filter((item) => item.severity === null)) {
-    for (const record of readPathHistory(root, sourceRevision, QUESTIONS).reverse()) {
+    for (const record of readPathHistory(root, proposalsRevision, QUESTIONS).reverse()) {
       const read = reader.readBytesAt(record.commit, QUESTIONS)
       if (read.status !== PRESENT) throw new Error('historical question source unreadable')
       const old = parseGenesisQuestions(QUESTIONS, read.bytes).find(
@@ -477,8 +678,17 @@ export function extractCandidate({
       throw new Error('historical severity needs a human disposition: ' + question.id)
   }
   const historicalCompletions = [
-    ...DELIVERIES.map((recipe) => archiveEvidence(snapshot, recipe)),
-    spikeEvidence(snapshot),
+    ...DELIVERIES.map((recipe) => {
+      const built = archiveEvidence(snapshot, recipe)
+      built.sourceSnapshotIdentity = effectiveSource
+      built.packageDisposition.sourceSnapshotIdentity = effectiveSource
+      return built
+    }),
+    (() => {
+      const built = spikeEvidence(snapshot)
+      built.sourceSnapshotIdentity = effectiveSource
+      return built
+    })(),
   ].sort((a, b) => (a.landingId < b.landingId ? -1 : 1))
   const program = parseGenesisProgram(snapshot.entries.get(PLAN + 'design.md').bytes)
   const state = {
@@ -555,8 +765,8 @@ export function extractCandidate({
         QUESTIONS,
         'question-table-v1',
         tuple.field === 'severity'
-          ? (severitySources.get(tuple.entityId) ?? sourceRevision)
-          : sourceRevision,
+          ? (severitySources.get(tuple.entityId) ?? proposalsRevision)
+          : proposalsRevision,
       )
     else {
       human = ['authorityAnchor', 'predicate', 'sources', 'delivery.completionPolicy'].includes(
@@ -623,7 +833,7 @@ export function extractCandidate({
   }
   for (const name of ['bridge-evidence.json', 'bridge-verification.md']) {
     const path = PLAN + name
-    const entry = snapshot.entries.get(path)
+    const entry = baseSnapshot.entries.get(path)
     planningSources.push({
       path,
       revision: sourceRevision,
@@ -633,11 +843,11 @@ export function extractCandidate({
   }
   const manifest = {
     schemaVersion: 1,
-    sourceSnapshotIdentity: SOURCE,
+    sourceSnapshotIdentity: effectiveSource,
     rows,
     planningSources,
     historicalCompletions,
-    decisionEvidence: acceptanceAudit.observations,
+    decisionEvidence: effectiveObservations,
     historicalContext: {
       programMaterialization:
         'L1 is the post-ratification human program-materialization event (issues #19, #27 and #51–#58), not a lifecycle-less active node. L2 and L6 are roots under D6.3a.',
@@ -651,7 +861,12 @@ export function extractCandidate({
       ),
     },
   }
-  const inventory = inventoryFor(inventorySnapshot, snapshot)
+  // Compare retained D7.2c knowledge bytes against baseSnapshot (TEMPORAL_SOURCE),
+  // never against proposalsRevision itself.
+  const inventory = inventoryFor(inventorySnapshot, baseSnapshot, {
+    skipCleanTier2: hasProposalsRefresh,
+    historicalSource: effectiveSource,
+  })
   const problems = []
   validateGenesisSources(
     state,
@@ -674,6 +889,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       options: {
         root: { type: 'string' },
         source: { type: 'string' },
+        'proposals-source': { type: 'string' },
         'inventory-source': { type: 'string' },
         'planning-source': { type: 'string' },
         patch: { type: 'boolean' },
@@ -682,10 +898,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const root = values.root
     const sourceRevision = values.source
     if (!root || !sourceRevision) throw new Error('explicit --root and --source are required')
-    const inventoryRevision = values['inventory-source'] ?? sourceRevision
+    const proposalsRevision = values['proposals-source'] ?? sourceRevision
+    const inventoryRevision = values['inventory-source'] ?? proposalsRevision
     const result = extractCandidate({
       root,
       sourceRevision,
+      proposalsRevision,
       inventoryRevision,
       planningRevision: values['planning-source'],
     })

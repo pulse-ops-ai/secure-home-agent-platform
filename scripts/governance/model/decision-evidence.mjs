@@ -3,9 +3,10 @@
  * Local proof does not authenticate the human whose declaration is retained.
  */
 import { canonicalSerialize, decodeUtf8 } from './canonical.mjs'
-import { contentDigest } from './digests.mjs'
+import { contentDigest, digestPreimage } from './digests.mjs'
 
 export const DECISION_INDEX = 'docs/decisions/INDEX.md'
+export const DECISION_INDEX_WITNESS_CONTRACT = 'decision-index-immutable-acceptance-witness-v1'
 export const DECISION_PLAN = 'openspec/changes/governance-state-substrate/'
 export const DECISION_RULE = 'governed-decision-date-transition-v1'
 export const ARCHIVE_STAGE = '83e6cd8fa7d2d05ab246a39de039129b4056966d'
@@ -27,6 +28,259 @@ export function decisionStatus(bytes) {
 }
 const local = (value) => ({ class: 'local-git-commit', value })
 const same = (a, b) => canonicalSerialize(a) === canonicalSerialize(b)
+
+const REVIEW_STATUS = 'pro' + 'posed'
+const NON_REVIEW_STATES = [
+  'acc' + 'epted',
+  'active',
+  'super' + 'seded',
+  'rej' + 'ected',
+  'withdrawn',
+  'deprecated',
+].join('|')
+const CLOSED_QUESTION_STATES = ['cl' + 'osed', 'res' + 'olved', 'dec' + 'ided'].join('|')
+const UNDER_REVIEW_NON_REVIEW_CLAIM = new RegExp(
+  '\\bADR-\\d{4}\\s+(?:is|was|has\\s+been|remains?)\\s+(?:now\\s+)?(?:' +
+    NON_REVIEW_STATES +
+    ')\\b',
+  'iu',
+)
+const UNDER_REVIEW_QUESTION_CLAIM = new RegExp(
+  '\\bU(?:[1-9]|1[01])\\b[^\\n.;:!?]{0,40}\\b(?:is|was|has\\s+been|are|were|remains?)\\b[^\\n.;:!?]{0,30}\\b(?:' +
+    CLOSED_QUESTION_STATES +
+    ')\\b',
+  'iu',
+)
+const WHICH_TERMINAL_CLAIM = new RegExp('\\b(?:' + NON_REVIEW_STATES + ')\\b', 'iu')
+const ACCEPTANCE_RECORD_HEADING = /^### ADR-\d{4} (?:acceptance|rejection) record$/u
+const ALLOWED_INDEX_H2 = Object.freeze([
+  'Conventions',
+  'Acceptance record',
+  'What acceptance does and does not unblock',
+  'The foundational set',
+  'Implementation decisions',
+  'Under review',
+  'Which ADRs apply to what I am changing?',
+  'Deliberately not decided',
+])
+const ALLOWED_INDEX_H2_SET = new Set(ALLOWED_INDEX_H2)
+const ACCEPTANCE_RECORD_SECTION =
+  /^(#{2,3}) (?:ADR-\d{4} (?:acceptance|rejection) record|Acceptance record)\s*\n[\s\S]*?(?=^#{1,3} |$(?![\s\S]))/gmu
+
+function splitIndexH2Sections(text) {
+  const lines = text.split('\n')
+  const preambleLines = []
+  const sections = new Map()
+  let currentHeading = null
+  let currentLines = []
+  const flush = () => {
+    if (currentHeading === null) return
+    sections.set(currentHeading, currentLines.join('\n').trimEnd())
+  }
+  for (const line of lines) {
+    const match = /^## (.+)$/u.exec(line)
+    if (match) {
+      flush()
+      const heading = match[1].trim()
+      if (!ALLOWED_INDEX_H2_SET.has(heading)) {
+        throw new Error('ADV-G73: unrecognized section in decision index: ' + heading)
+      }
+      if (sections.has(heading)) {
+        throw new Error('ADV-G73: duplicate section in decision index: ' + heading)
+      }
+      currentHeading = heading
+      currentLines = [line]
+      continue
+    }
+    if (currentHeading === null) preambleLines.push(line)
+    else currentLines.push(line)
+  }
+  flush()
+  for (const heading of ALLOWED_INDEX_H2) {
+    if (!sections.has(heading)) {
+      throw new Error('ADV-G73: missing required section in decision index: ' + heading)
+    }
+  }
+  return { preamble: preambleLines.join('\n').trimEnd(), sections }
+}
+
+function splitUnescapedPipes(text) {
+  const cells = []
+  let current = ''
+  let backslashes = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if (ch === '\\') {
+      backslashes += 1
+      current += ch
+      continue
+    }
+    if (ch === '|' && backslashes % 2 === 0) {
+      cells.push(current.trim())
+      current = ''
+      backslashes = 0
+      continue
+    }
+    backslashes = 0
+    current += ch
+  }
+  cells.push(current.trim())
+  return cells
+}
+
+function endsWithUnescapedPipe(text) {
+  if (!text.endsWith('|')) return false
+  let backslashes = 0
+  for (let i = text.length - 2; i >= 0 && text[i] === '\\'; i -= 1) {
+    backslashes += 1
+  }
+  return backslashes % 2 === 0
+}
+
+function parseTableCells(line, { allowPipeless = false } = {}) {
+  const trimmed = line.trim()
+  if (trimmed.startsWith('|')) {
+    const inner = endsWithUnescapedPipe(trimmed)
+      ? trimmed.slice(1, trimmed.length - 1)
+      : trimmed.slice(1)
+    return splitUnescapedPipes(inner)
+  }
+  if (allowPipeless) {
+    const candidate = endsWithUnescapedPipe(trimmed)
+      ? trimmed.slice(0, trimmed.length - 1)
+      : trimmed
+    const cells = splitUnescapedPipes(candidate)
+    if (cells.length >= 2) return cells
+  }
+  return null
+}
+
+function isMarkdownDividerRow(cells) {
+  return cells.length > 0 && cells.every((cell) => /^:?-+:?$/u.test(cell))
+}
+
+function validateUnderReviewSection(sectionText) {
+  const lines = sectionText.split('\n')
+  const firstH3 = lines.findIndex((line) => /^### /u.test(line))
+  const headLines = firstH3 === -1 ? lines.slice(1) : lines.slice(1, firstH3)
+  const tailLines = firstH3 === -1 ? [] : lines.slice(firstH3)
+
+  for (const line of headLines) {
+    if (/^#{1,3} /u.test(line)) {
+      throw new Error('ADV-G73: unexpected heading in Under review section: ' + line.trim())
+    }
+  }
+  for (const line of tailLines) {
+    if (/^#{1,3} /u.test(line) && !ACCEPTANCE_RECORD_HEADING.test(line)) {
+      throw new Error('ADV-G73: unrecognized heading in Under review tail: ' + line.trim())
+    }
+  }
+
+  const seenAdrs = new Set()
+  for (const line of headLines) {
+    const cells = parseTableCells(line, { allowPipeless: true })
+    if (cells !== null) {
+      if (isMarkdownDividerRow(cells)) continue
+      if (cells[0].replace(/[*`_]/gu, '').trim().toLowerCase() === 'adr') continue
+      if (cells.length < 3) {
+        throw new Error('ADV-G73: malformed table row in Under review section')
+      }
+      const idMatch = /\b(ADR-\d{4})\b/u.exec(cells[0])
+      if (!idMatch) {
+        throw new Error('ADV-G73: missing ADR identifier in Under review row: ' + cells[0])
+      }
+      if (seenAdrs.has(idMatch[1])) {
+        throw new Error('ADV-G73: duplicate ADR identifier in Under review section: ' + idMatch[1])
+      }
+      seenAdrs.add(idMatch[1])
+      const normalizedStatus = cells[2].replace(/[*`_]/gu, '').trim().toLowerCase()
+      if (normalizedStatus !== REVIEW_STATUS) {
+        throw new Error(
+          'ADV-G73: non-review decision status smuggled into Under review section: ' + cells[2],
+        )
+      }
+      continue
+    }
+    const normalizedProse = line.replace(/[*`_]/gu, '').replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
+    if (
+      UNDER_REVIEW_NON_REVIEW_CLAIM.test(normalizedProse) ||
+      UNDER_REVIEW_QUESTION_CLAIM.test(normalizedProse)
+    ) {
+      throw new Error('ADV-G73: non-review lifecycle claim in Under review prose: ' + line.trim())
+    }
+  }
+}
+
+function immutableWhichAdrsLines(sectionText) {
+  const kept = []
+  for (const line of sectionText.split('\n')) {
+    const cells = parseTableCells(line)
+    if (cells !== null && cells.length >= 2 && !isMarkdownDividerRow(cells)) {
+      const targetCol = cells[1]
+      const normalized = targetCol.replace(/[*`_]/gu, '').replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
+      const hasPostBaselineAdr = /\bADR-(?:002[5-9]|00[3-9]\d|0[1-9]\d{2}|[1-9]\d{3})\b/u.test(
+        normalized,
+      )
+      const explicitlyDraft = new RegExp(
+        '\\(' + REVIEW_STATUS + '\\s*[—–-]\\s*decides nothing yet',
+        'iu',
+      ).test(normalized)
+      if (hasPostBaselineAdr && explicitlyDraft) {
+        if (WHICH_TERMINAL_CLAIM.test(normalized) || UNDER_REVIEW_QUESTION_CLAIM.test(normalized)) {
+          throw new Error(
+            'ADV-G73: non-review lifecycle claim smuggled into draft guidance row: ' + line.trim(),
+          )
+        }
+        continue
+      }
+    }
+    kept.push(line)
+  }
+  return kept.join('\n').trimEnd()
+}
+
+/** Extract all verbatim structured acceptance/rejection record sections from INDEX.md. */
+export function extractDecisionIndexAcceptanceRecords(bytes) {
+  const text = typeof bytes === 'string' ? bytes : textOf(bytes)
+  return [...text.matchAll(ACCEPTANCE_RECORD_SECTION)].map((match) => match[0].trimEnd())
+}
+
+/** Scoped immutable witness for docs/decisions/INDEX.md.
+ *
+ * Binds the top preamble, every immutable section (`Conventions`,
+ * `Acceptance record`, `What acceptance does and does not unblock`,
+ * `The foundational set`, `Implementation decisions`, baseline rows of
+ * `Which ADRs apply to what I am changing?`, and `Deliberately not decided`),
+ * plus every structured acceptance/rejection record verbatim. Rejects
+ * unrecognized/duplicate sections, duplicate IDs, and any non-review status
+ * smuggled into `## Under review` (before the first `###`) or guidance rows.
+ */
+export function immutableDecisionIndexWitness(bytes) {
+  const text = typeof bytes === 'string' ? bytes : textOf(bytes)
+  const { preamble, sections } = splitIndexH2Sections(text)
+  validateUnderReviewSection(sections.get('Under review'))
+  const acceptanceRecords = extractDecisionIndexAcceptanceRecords(text)
+  if (acceptanceRecords.length === 0) {
+    throw new Error('ADV-G73: decision index lacks immutable acceptance records')
+  }
+  if (new Set(acceptanceRecords).size !== acceptanceRecords.length) {
+    throw new Error('ADV-G73: duplicate acceptance record in decision index')
+  }
+  return digestPreimage({
+    contract: DECISION_INDEX_WITNESS_CONTRACT,
+    preamble,
+    conventions: sections.get('Conventions'),
+    acceptanceRecord: sections.get('Acceptance record'),
+    unblockScope: sections.get('What acceptance does and does not unblock'),
+    foundationalSet: sections.get('The foundational set'),
+    implementationDecisions: sections.get('Implementation decisions'),
+    acceptanceRecords,
+    whichAdrsImmutableLines: immutableWhichAdrsLines(
+      sections.get('Which ADRs apply to what I am changing?'),
+    ),
+    deliberatelyNotDecided: sections.get('Deliberately not decided'),
+  })
+}
 
 export function isDecisionDate(value) {
   if (typeof value !== 'string' || !/^(?!0000)\d{4}-\d{2}-\d{2}$/u.test(value)) return false

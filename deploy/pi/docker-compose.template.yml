@@ -25,6 +25,12 @@
 #     (ADR-0002 / docs/architecture/trust-boundaries.md).
 #   - Home Assistant Container is deliberately NOT defined or launched here.
 #   - Agent runner sandboxes (B4) are NEVER attached to these networks.
+#   - KERNEL MEMORY CGROUP PREREQUISITE: Raspberry Pi OS disables the kernel
+#     `memory` cgroup controller by default. Operators MUST enable
+#     `cgroup_enable=memory cgroup_memory=1` in `/boot/firmware/cmdline.txt`
+#     and reboot (verified via `grep -qw memory /sys/fs/cgroup/cgroup.controllers`)
+#     before any authorized launch, or Compose memory limits (256M / 512M) are
+#     silently unenforced by the kernel.
 
 name: secure-home-pi-template
 
