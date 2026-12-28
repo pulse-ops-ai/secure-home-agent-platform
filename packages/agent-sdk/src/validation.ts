@@ -39,16 +39,80 @@ const FORBIDDEN_PROTOTYPE_KEYS: ReadonlySet<string> = new Set([
 ])
 
 const BEARER_HEADER_RE = /\bbearer\s+[^\s,;]+/gi
-const COMPACT_JWS_RE = /\b[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g
 const URL_USERINFO_RE = /(https?:\/\/)([^/\s@]+)@/gi
 const QUERY_SECRET_RE = /([?&](?:token|access_token|secret|password|key|auth)=)[^&\s]+/gi
+const HTTP_SCHEME_PREFIX_RE = /^https?:\/\//i
 
 const MAX_REDACTED_MESSAGE_LENGTH = 256
 
-function hasNonPrintableOrControlAscii(value: string): boolean {
+function isBase64UrlCharCode(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) || // A-Z
+    (code >= 0x61 && code <= 0x7a) || // a-z
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    code === 0x5f || // _
+    code === 0x2d // -
+  )
+}
+
+/**
+ * Linear-time O(N) compact JWS scanner replacing three-segment
+ * `<b64url(>=8)>.<b64url(>=8)>.<b64url(>=0)>` tokens with `[REDACTED_TOKEN]`
+ * without any regex backtracking hazard.
+ */
+function redactCompactJwsTokens(value: string): string {
+  const len = value.length
+  const parts: string[] = []
+  let copiedUpTo = 0
+  let i = 0
+
+  while (i < len) {
+    if (!isBase64UrlCharCode(value.charCodeAt(i))) {
+      i += 1
+      continue
+    }
+
+    const p1Start = i
+    let p1End = p1Start
+    while (p1End < len && isBase64UrlCharCode(value.charCodeAt(p1End))) {
+      p1End += 1
+    }
+
+    if (p1End - p1Start >= 8 && p1End < len && value.charCodeAt(p1End) === 0x2e) {
+      const p2Start = p1End + 1
+      let p2End = p2Start
+      while (p2End < len && isBase64UrlCharCode(value.charCodeAt(p2End))) {
+        p2End += 1
+      }
+
+      if (p2End - p2Start >= 8 && p2End < len && value.charCodeAt(p2End) === 0x2e) {
+        const p3Start = p2End + 1
+        let p3End = p3Start
+        while (p3End < len && isBase64UrlCharCode(value.charCodeAt(p3End))) {
+          p3End += 1
+        }
+        parts.push(value.slice(copiedUpTo, p1Start), '[REDACTED_TOKEN]')
+        copiedUpTo = p3End
+        i = p3End
+        continue
+      }
+    }
+
+    i = p1End
+  }
+
+  if (copiedUpTo === 0) {
+    return value
+  }
+  parts.push(value.slice(copiedUpTo))
+  return parts.join('')
+}
+
+function hasForbiddenBaseUrlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i)
-    if (code < 0x20 || code > 0x7e) {
+    // Reject all ASCII control chars, whitespace (including space 0x20), DEL, and non-ASCII.
+    if (code <= 0x20 || code > 0x7e) {
       return true
     }
   }
@@ -80,10 +144,11 @@ export function redactSensitiveMessage(
       sanitized = sanitized.split(secret).join('[REDACTED]')
     }
   }
-  sanitized = sanitized
-    .replace(URL_USERINFO_RE, '$1[REDACTED]@')
-    .replace(BEARER_HEADER_RE, 'Bearer [REDACTED]')
-    .replace(COMPACT_JWS_RE, '[REDACTED_TOKEN]')
+  sanitized = redactCompactJwsTokens(
+    sanitized
+      .replace(URL_USERINFO_RE, '$1[REDACTED]@')
+      .replace(BEARER_HEADER_RE, 'Bearer [REDACTED]'),
+  )
     .replace(QUERY_SECRET_RE, '$1[REDACTED]')
     .replace(/\s+/g, ' ')
     .trim()
@@ -100,7 +165,8 @@ export function redactSensitiveMessage(
 /**
  * Validates and normalizes the control-plane base URL.
  *
- * Accepts ONLY `http:` or `https:` URLs with no embedded userinfo, no query
+ * Accepts ONLY explicit `http://` or `https://` URLs with no whitespace or
+ * control characters, no embedded userinfo (including empty `@`), no query
  * string, no fragment, and no path traversal segments. Never echoes the raw
  * input string in thrown errors so accidental credentials never leak.
  */
@@ -108,13 +174,36 @@ export function normalizeControlPlaneBaseUrl(rawBaseUrl: string): string {
   if (typeof rawBaseUrl !== 'string') {
     throw new AgentSdkConfigurationError('Control-plane baseUrl must be a non-empty string.')
   }
-  if (
-    rawBaseUrl.length === 0 ||
-    rawBaseUrl.trim() !== rawBaseUrl ||
-    hasNonPrintableOrControlAscii(rawBaseUrl)
-  ) {
+  if (rawBaseUrl.length === 0 || hasForbiddenBaseUrlChar(rawBaseUrl)) {
     throw new AgentSdkConfigurationError(
-      'Control-plane baseUrl must be a non-empty printable ASCII URL without surrounding whitespace.',
+      'Control-plane baseUrl must be a non-empty printable ASCII URL without whitespace or control characters.',
+    )
+  }
+  if (!HTTP_SCHEME_PREFIX_RE.test(rawBaseUrl)) {
+    throw new AgentSdkConfigurationError(
+      'Control-plane baseUrl must begin with http:// or https://.',
+    )
+  }
+  if (rawBaseUrl.includes('?')) {
+    throw new AgentSdkConfigurationError('Control-plane baseUrl must not include a query string.')
+  }
+  if (rawBaseUrl.includes('#')) {
+    throw new AgentSdkConfigurationError('Control-plane baseUrl must not include a URL fragment.')
+  }
+
+  const schemeDelimiterIndex = rawBaseUrl.indexOf('://')
+  const authorityStart = schemeDelimiterIndex + 3
+  const firstSlash = rawBaseUrl.indexOf('/', authorityStart)
+  const rawAuthority =
+    firstSlash === -1
+      ? rawBaseUrl.slice(authorityStart)
+      : rawBaseUrl.slice(authorityStart, firstSlash)
+  if (rawAuthority.length === 0) {
+    throw new AgentSdkConfigurationError('Control-plane baseUrl must include a hostname.')
+  }
+  if (rawAuthority.includes('@')) {
+    throw new AgentSdkConfigurationError(
+      'Control-plane baseUrl must not contain embedded userinfo credentials.',
     )
   }
 
@@ -141,16 +230,15 @@ export function normalizeControlPlaneBaseUrl(rawBaseUrl: string): string {
       'Control-plane baseUrl must not contain embedded userinfo credentials.',
     )
   }
-  if (parsed.search.length > 0 || rawBaseUrl.includes('?')) {
+  if (parsed.search.length > 0) {
     throw new AgentSdkConfigurationError('Control-plane baseUrl must not include a query string.')
   }
-  if (parsed.hash.length > 0 || rawBaseUrl.includes('#')) {
+  if (parsed.hash.length > 0) {
     throw new AgentSdkConfigurationError('Control-plane baseUrl must not include a URL fragment.')
   }
 
   const lowerRaw = rawBaseUrl.toLowerCase()
-  const authorityEnd = rawBaseUrl.indexOf('/', parsed.protocol.length + 2)
-  const rawPath = authorityEnd === -1 ? '' : rawBaseUrl.slice(authorityEnd)
+  const rawPath = firstSlash === -1 ? '' : rawBaseUrl.slice(firstSlash)
   if (
     parsed.pathname.includes('..') ||
     rawPath.split('/').some((segment) => segment === '..' || segment === '.') ||
@@ -164,7 +252,11 @@ export function normalizeControlPlaneBaseUrl(rawBaseUrl: string): string {
     )
   }
 
-  const normalizedPath = parsed.pathname.replace(/\/+$/, '')
+  let pathEnd = parsed.pathname.length
+  while (pathEnd > 0 && parsed.pathname.charCodeAt(pathEnd - 1) === 0x2f) {
+    pathEnd -= 1
+  }
+  const normalizedPath = parsed.pathname.slice(0, pathEnd)
   return `${parsed.origin}${normalizedPath}`
 }
 
@@ -512,7 +604,8 @@ export function resolveCallContext(
       typeof rawSignal !== 'object' ||
       rawSignal === null ||
       typeof (rawSignal as AbortSignal).aborted !== 'boolean' ||
-      typeof (rawSignal as AbortSignal).addEventListener !== 'function'
+      typeof (rawSignal as AbortSignal).addEventListener !== 'function' ||
+      typeof (rawSignal as AbortSignal).removeEventListener !== 'function'
     ) {
       fieldErrors.push({
         path: 'context.signal',

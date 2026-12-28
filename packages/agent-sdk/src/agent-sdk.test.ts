@@ -39,6 +39,7 @@ import {
   type AgentSdkTransportRequest,
   type GetGarageDoorStateInput,
 } from './index.js'
+import { normalizeControlPlaneBaseUrl, redactSensitiveMessage } from './validation.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PACKAGE_DIR = join(HERE, '..')
@@ -149,7 +150,11 @@ describe('@secure-home/agent-sdk — Configuration & BaseUrl Hardening', () => {
       'file:///etc/passwd',
       'ws://127.0.0.1:8123',
       'javascript:alert(1)',
+      'http:a/..',
       `https://alice:${secretPassword}@127.0.0.1:3000`,
+      'https://@127.0.0.1:4100',
+      'https://:@127.0.0.1:4100',
+      'http://127.0.0.1:4100/api /v1',
       'http://127.0.0.1:3000?token=leak',
       'http://127.0.0.1:3000#fragment',
       'http://127.0.0.1:3000/api/../admin',
@@ -237,6 +242,18 @@ describe('@secure-home/agent-sdk — Configuration & BaseUrl Hardening', () => {
       'https://control-plane.local/api/v1/garage/doors/door%3Agarage-main/state',
     )
     expect(transport.getRecordedCalls()[0]?.url.includes('?')).toBe(false)
+
+    // IPv6 bracketed hosts are accepted cleanly and normalized without trailing slashes.
+    const ipv6Sdk = createHouseholdAgentSdk({
+      baseUrl: 'https://[::1]:4100/',
+      tokenProvider: () => TEST_BEARER_CREDENTIAL,
+      transport,
+    })
+    const ipv6Result = await ipv6Sdk.getGarageDoorState({ doorId: 'door:garage-main' })
+    expect(ipv6Result.kind).toBe('ok')
+    expect(transport.getRecordedCalls()[1]?.url).toBe(
+      'https://[::1]:4100/v1/garage/doors/door%3Agarage-main/state',
+    )
   })
 })
 
@@ -328,6 +345,7 @@ describe('@secure-home/agent-sdk — Local Fail-Closed Input Validation (Zero Tr
       { timeoutMs: -10 },
       { timeoutMs: Number.NaN },
       { runAttribution: { runId: 'run-1', profileVersion: 'not-semver' } },
+      { signal: { aborted: false, addEventListener: () => undefined } },
       { unexpectedContextKey: true },
     ]
 
@@ -1002,6 +1020,225 @@ describe('@secure-home/agent-sdk — Wire Header Discipline, Token Zero-Leak, Ti
     if (oversized.kind === 'transport_error') {
       expect(oversized.reason).toBe('invalid_response')
     }
+  })
+
+  it('aborts streaming ReadableStream bodies early on byte-limit overflow and cancels body on Content-Length overflow (B1)', async () => {
+    // 1. Chunked ReadableStream without Content-Length must abort early BEFORE full consumption.
+    let streamPulls = 0
+    let streamCancelled = false
+    const chunkedStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          streamPulls += 1
+          if (streamPulls <= 20) {
+            controller.enqueue(new Uint8Array(32).fill(0x78))
+          } else {
+            controller.close()
+          }
+        },
+        cancel() {
+          streamCancelled = true
+        },
+      },
+      { highWaterMark: 0 },
+    )
+
+    const streamingTransport = createFetchAgentSdkTransport({
+      maxResponseBytes: 64,
+      fetchImpl: () =>
+        Promise.resolve(
+          new Response(chunkedStream, {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        ),
+    })
+    const streamingSdk = createHouseholdAgentSdk({
+      baseUrl: TEST_BASE_URL,
+      tokenProvider: () => TEST_BEARER_CREDENTIAL,
+      transport: streamingTransport,
+    })
+
+    const streamingRes = await streamingSdk.getGarageDoorState({ doorId: 'door:garage-main' })
+    expect(streamingRes.kind).toBe('transport_error')
+    if (streamingRes.kind === 'transport_error') {
+      expect(streamingRes.reason).toBe('invalid_response')
+    }
+    expect(streamCancelled).toBe(true)
+    expect(streamPulls).toBe(3)
+
+    // 2. Declared Content-Length overflow must cancel body immediately without reading chunks.
+    let declaredPulls = 0
+    let declaredCancelled = false
+    const declaredStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          declaredPulls += 1
+          controller.enqueue(new Uint8Array(32).fill(0x78))
+        },
+        cancel() {
+          declaredCancelled = true
+        },
+      },
+      { highWaterMark: 0 },
+    )
+
+    const declaredTransport = createFetchAgentSdkTransport({
+      maxResponseBytes: 64,
+      fetchImpl: () =>
+        Promise.resolve(
+          new Response(declaredStream, {
+            status: 200,
+            headers: {
+              'content-type': 'application/json',
+              'content-length': '10000',
+            },
+          }),
+        ),
+    })
+    const declaredSdk = createHouseholdAgentSdk({
+      baseUrl: TEST_BASE_URL,
+      tokenProvider: () => TEST_BEARER_CREDENTIAL,
+      transport: declaredTransport,
+    })
+
+    const declaredRes = await declaredSdk.getGarageDoorState({ doorId: 'door:garage-main' })
+    expect(declaredRes.kind).toBe('transport_error')
+    if (declaredRes.kind === 'transport_error') {
+      expect(declaredRes.reason).toBe('invalid_response')
+    }
+    expect(declaredCancelled).toBe(true)
+    expect(declaredPulls).toBe(0)
+  })
+
+  it('rejects top-level and nested __proto__/constructor/prototype keys in 200 and 403 JSON responses (B2)', async () => {
+    const valid200 = makeGarageResponse({
+      outcome: 'known',
+      resource: makeDoorResource('door:garage-main'),
+      value: { position: 'closed' },
+      freshness: {
+        status: 'fresh',
+        observed_at: '2026-08-06T12:00:00.000Z',
+        received_at: '2026-08-06T12:00:01.000Z',
+      },
+    })
+    const valid200Json = JSON.stringify(valid200)
+    const valid403 = createDeniedProblem({
+      code: 'authorization.denied',
+      decidingControl: 'authorization',
+      detail: 'Authorization policy denied the requested household read.',
+    })
+    const valid403Json = JSON.stringify(valid403)
+
+    const hostileBodies: ReadonlyArray<{
+      readonly label: string
+      readonly status: number
+      readonly contentType: string
+      readonly bodyText: string
+    }> = [
+      {
+        label: '200 top-level __proto__',
+        status: 200,
+        contentType: 'application/json',
+        bodyText: `{"__proto__":{"polluted":true},${valid200Json.slice(1)}`,
+      },
+      {
+        label: '200 nested __proto__ in data',
+        status: 200,
+        contentType: 'application/json',
+        bodyText: valid200Json.replace(
+          '"outcome":"known"',
+          '"__proto__":{"x":1},"outcome":"known"',
+        ),
+      },
+      {
+        label: '200 nested constructor in meta',
+        status: 200,
+        contentType: 'application/json',
+        bodyText: valid200Json.replace('"operation_id":', '"constructor":{"x":1},"operation_id":'),
+      },
+      {
+        label: '403 top-level __proto__',
+        status: 403,
+        contentType: 'application/problem+json',
+        bodyText: `{"__proto__":{"polluted":true},${valid403Json.slice(1)}`,
+      },
+      {
+        label: '403 nested prototype in field_errors',
+        status: 403,
+        contentType: 'application/problem+json',
+        bodyText: `${valid403Json.slice(0, -1)},"field_errors":[{"prototype":{"x":1},"path":"a","code":"b","message":"c"}]}`,
+      },
+    ]
+
+    for (const hostile of hostileBodies) {
+      const transport = createSyntheticAgentSdkTransport(() => ({
+        status: hostile.status,
+        headers: { 'content-type': hostile.contentType },
+        bodyText: hostile.bodyText,
+      }))
+      const sdk = createHouseholdAgentSdk({
+        baseUrl: TEST_BASE_URL,
+        tokenProvider: () => TEST_BEARER_CREDENTIAL,
+        transport,
+      })
+      const result = await sdk.getGarageDoorState({ doorId: 'door:garage-main' })
+      expect(result.kind, hostile.label).toBe('transport_error')
+      if (result.kind === 'transport_error') {
+        expect(result.reason, hostile.label).toBe('invalid_response')
+      }
+    }
+  })
+
+  it('redacts JWS tokens and strips trailing baseUrl slashes in strict linear time without ReDoS (B3)', () => {
+    const startRedaction = performance.now()
+    const adversarialInput = `${'a-'.repeat(50_000)}.b`
+    const redacted = redactSensitiveMessage(adversarialInput)
+    const elapsedRedactionMs = performance.now() - startRedaction
+    expect(elapsedRedactionMs).toBeLessThan(50)
+    expect(redacted.length).toBeLessThanOrEqual(256)
+
+    // Verify embedded JWS (signed and unsigned) still get redacted cleanly.
+    const unsignedJws = `${Buffer.from('{"alg":"none"}', 'utf8').toString('base64url')}.${Buffer.from('{"sub":"user:1"}', 'utf8').toString('base64url')}.`
+    expect(redactSensitiveMessage(`failed with ${TEST_BEARER_CREDENTIAL} ok`)).toBe(
+      'failed with [REDACTED_TOKEN] ok',
+    )
+    expect(redactSensitiveMessage(`unsigned ${unsignedJws} end`)).toBe(
+      'unsigned [REDACTED_TOKEN] end',
+    )
+
+    // Linear trailing-slash stripping on 50,000 trailing slashes.
+    const startUrl = performance.now()
+    const normalized = normalizeControlPlaneBaseUrl(`http://127.0.0.1:4100/${'/'.repeat(50_000)}`)
+    const elapsedUrlMs = performance.now() - startUrl
+    expect(elapsedUrlMs).toBeLessThan(50)
+    expect(normalized).toBe('http://127.0.0.1:4100')
+  })
+
+  it('uses null-prototype header maps on synthetic responses and enforces GET-only at runtime in FetchAgentSdkTransport (N1, N2)', async () => {
+    const jsonRes = createSyntheticJsonResponse(200, { ok: true })
+    expect(Object.getPrototypeOf(jsonRes.headers)).toBeNull()
+
+    const probRes = createSyntheticProblemResponse(
+      createProblemDetails({
+        code: 'resource.not_found',
+        detail: 'Not found.',
+      }),
+    )
+    expect(Object.getPrototypeOf(probRes.headers)).toBeNull()
+
+    const fetchSpy = vi.fn(() => Promise.resolve(new Response('', { status: 200 })))
+    const transport = createFetchAgentSdkTransport({ fetchImpl: fetchSpy })
+    const controller = new AbortController()
+    await expect(
+      transport.send({
+        method: 'POST' as unknown as 'GET',
+        url: `${TEST_BASE_URL}/v1/garage/doors/door%3Agarage-main/state`,
+        headers: {},
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow(RangeError)
+    expect(fetchSpy).not.toHaveBeenCalled()
   })
 
   it('supports empty tokenProvider return by omitting Authorization header so control plane fails closed with 401', async () => {

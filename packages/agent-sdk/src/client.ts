@@ -77,17 +77,54 @@ const DEGRADED_UNAVAILABLE_CODES: ReadonlySet<string> = new Set<AgentSdkDegraded
 
 const PROBLEM_HANDLED_STATUSES: ReadonlySet<number> = new Set([400, 401, 403, 404, 409, 503])
 
+const FORBIDDEN_JSON_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
+
+function containsForbiddenJsonKey(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (containsForbiddenJsonKey(item)) {
+        return true
+      }
+    }
+    return false
+  }
+  const record = value as Record<string, unknown>
+  for (const key of Object.getOwnPropertyNames(record)) {
+    if (FORBIDDEN_JSON_KEYS.has(key)) {
+      return true
+    }
+    if (containsForbiddenJsonKey(record[key])) {
+      return true
+    }
+  }
+  return false
+}
+
 function parseJsonSafely(
   bodyText: string,
 ): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
   if (bodyText.trim().length === 0) {
     return Object.freeze({ ok: false })
   }
+  let forbiddenKeyDetected = false
+  let parsed: unknown
   try {
-    return Object.freeze({ ok: true, value: JSON.parse(bodyText) as unknown })
+    parsed = JSON.parse(bodyText, (key, value: unknown) => {
+      if (FORBIDDEN_JSON_KEYS.has(key)) {
+        forbiddenKeyDetected = true
+      }
+      return value
+    }) as unknown
   } catch {
     return Object.freeze({ ok: false })
   }
+  if (forbiddenKeyDetected || containsForbiddenJsonKey(parsed)) {
+    return Object.freeze({ ok: false })
+  }
+  return Object.freeze({ ok: true, value: parsed })
 }
 
 function resolveEffectiveCorrelation(
@@ -194,15 +231,17 @@ function mapProblemResponse(
     })
   }
 
-  if (status === 503 && DEGRADED_UNAVAILABLE_CODES.has(problem.code)) {
+  if (
+    status === 503 &&
+    DEGRADED_UNAVAILABLE_CODES.has(problem.code) &&
+    problem.unavailable_dependency !== undefined
+  ) {
     return Object.freeze({
       kind: 'degraded_unavailable' as const,
       status: 503 as const,
       problem,
       code: problem.code as AgentSdkDegradedUnavailableCode,
-      ...(problem.unavailable_dependency !== undefined
-        ? { unavailableDependency: problem.unavailable_dependency }
-        : {}),
+      unavailableDependency: problem.unavailable_dependency,
       ...meta,
     })
   }

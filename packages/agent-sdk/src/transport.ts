@@ -63,6 +63,10 @@ export class FetchAgentSdkTransport implements AgentSdkTransport {
   }
 
   public async send(request: AgentSdkTransportRequest): Promise<AgentSdkTransportResponse> {
+    if ((request.method as string) !== 'GET') {
+      throw new RangeError('FetchAgentSdkTransport permits read-only GET requests only.')
+    }
+
     const response = await this.#fetchImpl(request.url, {
       method: request.method,
       headers: request.headers,
@@ -75,16 +79,41 @@ export class FetchAgentSdkTransport implements AgentSdkTransport {
     if (contentLengthHeader !== undefined) {
       const declaredLength = Number(contentLengthHeader)
       if (Number.isFinite(declaredLength) && declaredLength > this.#maxResponseBytes) {
+        await response.body?.cancel().catch(() => undefined)
         throw new AgentSdkResponseSizeLimitError(this.#maxResponseBytes)
       }
     }
 
-    const bodyText = await response.text()
-    if (
-      bodyText.length > this.#maxResponseBytes ||
-      new TextEncoder().encode(bodyText).byteLength > this.#maxResponseBytes
-    ) {
-      throw new AgentSdkResponseSizeLimitError(this.#maxResponseBytes)
+    let bodyText: string
+    if (response.body !== null) {
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder('utf-8', { fatal: false })
+      const parts: string[] = []
+      let totalBytes = 0
+      try {
+        let chunk = await reader.read()
+        while (!chunk.done) {
+          totalBytes += chunk.value.byteLength
+          if (totalBytes > this.#maxResponseBytes) {
+            await reader.cancel().catch(() => undefined)
+            throw new AgentSdkResponseSizeLimitError(this.#maxResponseBytes)
+          }
+          parts.push(decoder.decode(chunk.value, { stream: true }))
+          chunk = await reader.read()
+        }
+        parts.push(decoder.decode())
+        bodyText = parts.join('')
+      } finally {
+        reader.releaseLock()
+      }
+    } else {
+      bodyText = await response.text()
+      if (
+        bodyText.length > this.#maxResponseBytes ||
+        new TextEncoder().encode(bodyText).byteLength > this.#maxResponseBytes
+      ) {
+        throw new AgentSdkResponseSizeLimitError(this.#maxResponseBytes)
+      }
     }
 
     return Object.freeze({
@@ -249,9 +278,8 @@ export function createSyntheticJsonResponse(
   body: unknown,
   extraHeaders: Readonly<Record<string, string>> = {},
 ): AgentSdkTransportResponse {
-  const headers: Record<string, string> = {
-    'content-type': 'application/json; charset=utf-8',
-  }
+  const headers = Object.create(null) as Record<string, string>
+  headers['content-type'] = 'application/json; charset=utf-8'
   for (const [name, value] of Object.entries(extraHeaders)) {
     headers[name.trim().toLowerCase()] = value
   }
@@ -267,9 +295,8 @@ export function createSyntheticProblemResponse(
   problem: ProblemDetailsT,
   extraHeaders: Readonly<Record<string, string>> = {},
 ): AgentSdkTransportResponse {
-  const headers: Record<string, string> = {
-    'content-type': 'application/problem+json; charset=utf-8',
-  }
+  const headers = Object.create(null) as Record<string, string>
+  headers['content-type'] = 'application/problem+json; charset=utf-8'
   if (problem.request_id !== undefined) {
     headers['x-request-id'] = problem.request_id
   }

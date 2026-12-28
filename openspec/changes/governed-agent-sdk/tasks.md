@@ -24,7 +24,7 @@ This section RECORDS external authorization. It can never create it.
 | Authorized scope | Create `packages/agent-sdk/` (`@secure-home/agent-sdk`, Layer 4) exposing strictly the governed read-only `garage.getDoorState` capability derived from `@secure-home/api-contracts` (`GetGarageDoorState`, `mcp.eligible: false`), with strict local input validation, spoofing-safe wire headers, non-collapsed discriminated outcome union, `FetchAgentSdkTransport`, deterministic `SyntheticAgentSdkTransport`, unit & architecture boundary tests, live `#35` real-HTTP contract tests in `services/control-plane`, README, and `openspec/changes/governed-agent-sdk/` artifacts. |
 | Constraints | Zero generic HTTP methods (`request`/`get`/`post`/`fetch`); zero actuation or non-garage-read capabilities; runtime deps restricted strictly to `@secure-home/contracts`, `@secure-home/errors`, and `@secure-home/api-contracts`; 100% Track 2 TS7 workspace admission compliance; keep `services/control-plane/package.json` `typecheck` and `build` scripts byte-identical and add `@secure-home/agent-sdk` strictly to `devDependencies`; do not push commits. |
 | Owner | `@mikegtech` / Assignment 9 Track 3 coordinator |
-| Recorded at | `2026-12-28` on `feat/governed-agent-sdk` (base `faa03a4`) |
+| Recorded at | `2026-12-28` on `feat/governed-agent-sdk` (base `8d8b254`) |
 
 ### Status
 

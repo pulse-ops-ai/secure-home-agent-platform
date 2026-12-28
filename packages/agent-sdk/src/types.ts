@@ -150,7 +150,7 @@ export interface GetGarageDoorStateDegradedUnavailableResult extends AgentSdkRes
   readonly status: 503
   readonly problem: ProblemDetailsT
   readonly code: AgentSdkDegradedUnavailableCode
-  readonly unavailableDependency?: string
+  readonly unavailableDependency: string
 }
 
 export type AgentSdkTransportErrorReason =
