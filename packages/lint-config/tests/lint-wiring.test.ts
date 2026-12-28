@@ -59,7 +59,9 @@ describe('every member reaches the replacement engine through the capability', (
     const linting = (members(REPO_ROOT) as string[]).filter(
       (rel) => !(NON_LINTING_MEMBERS as Set<string>).has(rel),
     )
-    expect(linting.length).toBe(16)
+    // Baseline floor (16 post-retirement linting members); grows as new
+    // conforming workspace members join without weakening coverage.
+    expect(linting.length).toBeGreaterThanOrEqual(16)
     for (const rel of linting) {
       expect(lintScript(rel), rel).toContain(LINT_CAPABILITY as string)
     }
