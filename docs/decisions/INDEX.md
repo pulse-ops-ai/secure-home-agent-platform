@@ -218,8 +218,8 @@ action in its own change.
 > **still open**, no OpenFGA runtime or store is deployed, and
 > [U1](../architecture/unresolved-decisions.md#u1) and
 > [U9](../architecture/unresolved-decisions.md#u9) remain open (`BOUNDED` still
-> behaves as `FAIL CLOSED`). It selects a household OpenFGA runtime and store
-> topology inside the space
+> behaves as `FAIL CLOSED`). It proposes a dedicated local-first Pi household
+> OpenFGA runtime and store topology as the working direction inside the space
 > [ADR-0002](ADR-0002-adopt-hybrid-home-deployment-profile.md),
 > [ADR-0008](ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md),
 > and [ADR-0009](ADR-0009-define-degraded-mode-and-offline-authorization.md)

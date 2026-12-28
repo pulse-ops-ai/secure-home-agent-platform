@@ -7,7 +7,7 @@
 - **Gates:** deploying a live household OpenFGA runtime and store in [`deploy/compose/`](../../deploy/compose/README.md) and wiring a live OpenFGA client adapter in [`services/control-plane/`](../../services/control-plane/README.md). Does **not** block offline household model authoring, contract-aligned `AuthorizationPort` implementation, or deterministic test doubles (issue #33).
 - **Depends on:** [ADR-0002](ADR-0002-adopt-hybrid-home-deployment-profile.md) (hybrid-home profile and local-first availability), [ADR-0004](ADR-0004-treat-agents-as-clients.md) (agents as clients and explicit `sub`/`actor` delegation), [ADR-0005](ADR-0005-separate-capability-authorization-and-safety.md) (three-control separation), [ADR-0008](ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md) (OpenFGA role, payload-free B5 crossing, bound approvals, household model independence), [ADR-0009](ADR-0009-define-degraded-mode-and-offline-authorization.md) (degraded-mode classes and five distinct outage modes), [ADR-0012](ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md) (TypeScript/NestJS stack and single-process control-plane module boundaries)
 - **Does NOT close:** [U1](../architecture/unresolved-decisions.md#u1) (bounded offline authority when the policy decision point itself is unreachable — `BOUNDED` remains `FAIL CLOSED`), [U9](../architecture/unresolved-decisions.md#u9) (policy-decision caching semantics, issue #14), [U2](../architecture/unresolved-decisions.md#u2), [U3](../architecture/unresolved-decisions.md#u3), [U10](../architecture/unresolved-decisions.md#u10), or [U11](../architecture/unresolved-decisions.md#u11).
-- **Changes no accepted ADR and no contract.** Selects a runtime and store deployment topology inside the space ADR-0002, ADR-0008, and ADR-0009 already define.
+- **Changes no accepted ADR and no contract.** Proposes a runtime and store deployment topology as the working direction inside the space ADR-0002, ADR-0008, and ADR-0009 already define; nothing here is accepted or deployed.
 
 ---
 
@@ -100,8 +100,12 @@ Four concrete facts constrain the choice:
 3. **Local-first Path B availability:** In-home authorization must survive WAN,
    shared-edge, and VPS outages without forcing premature stale-cache or
    read-replica compromises.
-4. **Immediate revocation on the local path:** Revoking a guest or compromised
-   agent must take effect without WAN replication lag.
+4. **Zero WAN replication lag for local revocations:** Revoking a guest or
+   compromised agent on the local path must commit directly to the operational
+   household store without WAN round-trip or asynchronous VPS-to-Pi replication
+   delay (while recognizing that end-to-end revocation latency remains non-zero
+   across local commit, already in-flight requests, and caller token/session
+   boundaries).
 5. **Pi 5 resource discipline:** Must fit comfortably within the Pi 5's 8 GB RAM
    and 256 GB NVMe budget alongside Home Assistant Container, `control-plane`,
    and household `runner-control` without adding a second heavy database engine.
@@ -117,21 +121,25 @@ Four concrete facts constrain the choice:
 
 ## Decision
 
-Adopt **Option C: a dedicated, local-first OpenFGA runtime running on the
-Raspberry Pi 5 inside Docker Compose, backed by embedded SQLite in a strictly
-dedicated household store, paired with asynchronous encrypted off-Pi backup
-exports to the VPS.**
+**Proposed working direction:** Adopt **Option C** — a dedicated, local-first
+OpenFGA runtime running on the Raspberry Pi 5 inside Docker Compose, backed by
+embedded SQLite in a strictly dedicated household store, paired with
+asynchronous encrypted off-Pi backup exports to the VPS.
 
-This is the smallest practical topology that satisfies household-resource
-isolation, ADR-0002 local-first operation, ADR-0004 agent delegation, ADR-0008
-audit correlation, ADR-0009 outage fidelity, and Pi 5 8 GB RAM constraints.
+While this ADR remains `Proposed`, Option C is the recommended **working
+direction** only: it is **not** an accepted architectural commitment and
+authorizes no runtime deployment. It is proposed as the smallest practical
+topology that satisfies household-resource isolation, ADR-0002 local-first
+operation, ADR-0004 agent delegation, ADR-0008 audit correlation, ADR-0009
+outage fidelity, and Pi 5 8 GB RAM constraints.
 
 ### 1. Dedicated runtime and store on the Pi — complete separation from `platform-edge`
 
-- The household platform runs its **own** OpenFGA instance on the Raspberry Pi 5
-  from a digest-pinned multi-architecture (`linux/arm64`) `openfga/openfga`
-  container image in [`deploy/compose/`](../../deploy/compose/README.md).
-- That instance owns a **strictly dedicated household store** (`store_id`)
+- Under this proposed working direction, the household platform would run its
+  **own** OpenFGA instance on the Raspberry Pi 5 from a digest-pinned
+  multi-architecture (`linux/arm64`) `openfga/openfga` container image in
+  [`deploy/compose/`](../../deploy/compose/README.md).
+- That instance would own a **strictly dedicated household store** (`store_id`)
   containing only the household authorization model and household relationship
   tuples.
 - The VPS `platform-edge` OpenFGA runtime and its `api_surface` store remain
@@ -139,17 +147,17 @@ audit correlation, ADR-0009 outage fidelity, and Pi 5 8 GB RAM constraints.
   `services/control-plane` **never** queries the shared-edge OpenFGA runtime or
   store, and a shared-edge decision is never treated as household authorization.
 - Both Path A (remote, after crossing shared edge and Pi ingress) and Path B
-  (local, entering Pi ingress directly) evaluate fine-grained household
+  (local, entering Pi ingress directly) would evaluate fine-grained household
   authorization against the **exact same** Pi-local household OpenFGA runtime
   and store — satisfying ADR-0002's path-equivalence requirement by
   construction.
 
 ### 2. Storage engine on Pi 5: embedded SQLite, not local PostgreSQL
 
-- Configure the Pi household OpenFGA container with OpenFGA's embedded SQLite
-  datastore (`OPENFGA_DATASTORE_ENGINE=sqlite`) on a dedicated local NVMe
-  volume, and run `openfga migrate` explicitly during bootstrap and image
-  upgrades.
+- Under this working direction, the Pi household OpenFGA container would use
+  OpenFGA's embedded SQLite datastore (`OPENFGA_DATASTORE_ENGINE=sqlite`) on a
+  dedicated local NVMe volume, running `openfga migrate` explicitly during
+  bootstrap and image upgrades.
 - **Explicit maturity and tuning requirement (`SQLite (beta)`):** OpenFGA
   documents its SQLite datastore engine as **`SQLite (beta)`**. Deployed
   Compose configuration MUST set explicit SQLite WAL and busy-timeout URI
@@ -159,21 +167,28 @@ audit correlation, ADR-0009 outage fidelity, and Pi 5 8 GB RAM constraints.
   prevent SQLite lock contention under concurrent checks and rare tuple writes,
   and MUST verify stability under Pi 5 restart and concurrency tests before
   production reliance (obligation O3).
+- **Estimates pending measurement on `home-agent-pi`:** All RAM, CPU, NVMe,
+  tuple-volume, and check-latency figures in this ADR are **engineering
+  estimates pending empirical benchmark measurement on target `home-agent-pi`
+  (Raspberry Pi 5) hardware** — they are initial sizing targets, not measured
+  guarantees.
 - **Why SQLite instead of local PostgreSQL on the Pi:**
-  - **Memory and process budget:** The OpenFGA Go binary with embedded SQLite
-    consumes roughly **30–60 MiB RSS idle** (~80–150 MiB under burst) and runs
-    as a single container hard-capped in Compose (target ceiling: **256 MiB
-    memory**, **0.5 CPU**). Running a local PostgreSQL server on the Pi would
-    add ~150–400 MiB RAM, a second container lifecycle, tuning/vacuum/major-
-    upgrade overhead, and would invite treating the Pi as a general database
-    host contrary to ADR-0002.
-  - **Single-household graph scale:** A household relationship graph (members,
-    guests, services, agents, homes, areas, devices, capability classes,
-    delegations) comprises roughly **100 to 2,000 tuples** (< 5 MiB of data,
-    < 50 MiB total NVMe footprint including WAL and migration tables on a
-    256 GB drive). Embedded SQLite on Pi 5 NVMe serves live `Check` evaluations
-    in low single-digit milliseconds — orders of magnitude beyond household
-    concurrency.
+  - **Estimated memory and process budget:** The OpenFGA Go binary with
+    embedded SQLite is estimated at roughly **30–60 MiB RSS idle** (estimated
+    ~80–150 MiB under burst) in a single container with initial proposed Compose
+    caps of **256 MiB memory** and **0.5 CPU** (subject to calibration after
+    empirical Pi 5 measurement). Running a local PostgreSQL server on the Pi
+    would add an estimated ~150–400 MiB RAM, a second container lifecycle,
+    tuning/vacuum/major-upgrade overhead, and would invite treating the Pi as a
+    general database host contrary to ADR-0002.
+  - **Estimated single-household graph scale:** A single household relationship
+    graph (members, guests, services, agents, homes, areas, devices, capability
+    classes, delegations) is estimated at roughly **100 to 2,000 tuples**
+    (estimated < 5 MiB of raw data, < 50 MiB total NVMe footprint including WAL
+    and migration tables on a 256 GB drive). Embedded SQLite on Pi 5 NVMe is
+    estimated to serve live `Check` evaluations in low single-digit
+    milliseconds — pending empirical p50/p99 benchmark verification on
+    `home-agent-pi`.
   - **Replaceable seam:** The datastore engine is internal to the OpenFGA
     container behind its API and behind `AuthorizationPort`. A future
     multi-home deployment could swap the datastore backend without changing
@@ -184,18 +199,35 @@ audit correlation, ADR-0009 outage fidelity, and Pi 5 8 GB RAM constraints.
 ADR-0002 states that the VPS PostgreSQL/TimescaleDB instance is the only
 authoritative durable store for telemetry, audit history, and run evidence,
 because the Pi is consumer hardware on household power with a single NVMe. This
-ADR preserves that rule rather than contradicting it by distinguishing the
-**live operational serving store** from **durable off-Pi custody**:
+proposed working direction preserves that rule rather than contradicting it by
+distinguishing the **live operational serving store** from **durable off-Pi
+custody**:
 
 | State class | Authoritative source of truth | Runtime location | Recovery on Pi NVMe loss |
 |---|---|---|---|
 | **Household authorization model (`.fga`)** | **Git** (this repository, reviewed & SemVer-versioned) | Loaded as immutable model in Pi OpenFGA | Re-apply reviewed `.fga` file and record pinned `authorization_model_id` |
 | **Structural topology tuples** (`home` → `area` → `device` → `entity`, `capability_class`) | **Canonical household topology config** ([`services/control-plane/src/topology/`](../../services/control-plane/src/topology/README.md), issue #30) | Synchronized into Pi OpenFGA | Deterministically re-derived from topology config |
-| **Mutable principal, delegation, and guest tuples** | **Pi operational store (immediate write/revocation) + encrypted async off-Pi backup on VPS + append-only tuple-change audit log on VPS** | Served locally from Pi SQLite | Restore latest verified encrypted VPS snapshot, prune expired guest tuples, complete operator review/re-application of any unshipped offline revocations, and verify model pin before marking `/ready` |
+| **Mutable principal, delegation, and guest tuples** | **Pi operational store (direct local write/revocation — zero WAN replication lag) + encrypted async off-Pi backup on VPS + append-only tuple-change audit log on VPS** | Served locally from Pi SQLite | Restore latest verified encrypted VPS snapshot, prune expired guest tuples, complete operator review/re-application of any unshipped offline revocations, and verify model pin before marking `/ready` |
 
-- Local revocations (removing a guest or compromised agent delegation) take
-  effect **immediately with zero WAN replication lag** on the Pi's operational
-  store.
+- **Zero WAN replication lag vs. non-zero end-to-end revocation latency:**
+  Local tuple revocations (removing a guest or compromised agent delegation)
+  commit directly to the Pi's operational OpenFGA store with **zero WAN
+  replication lag** — there is no asynchronous VPS-to-Pi replication queue or
+  WAN round trip delaying local revocation. This is explicitly **not** zero
+  end-to-end revocation latency; end-to-end revocation remains bounded and
+  non-zero across three distinct layers:
+  1. **Local SQLite write/WAL commit:** the time required for OpenFGA to commit
+     the tuple deletion to local WAL-mode SQLite on NVMe before subsequent
+     `Check` evaluations observe it;
+  2. **Already in-flight requests:** any request that already passed B5 `Check`
+     milliseconds earlier (and holds an unexpired bound approval) completes or
+     expires according to its own `authz_decision_exp`;
+  3. **Caller access-token expiry and session teardown (L3 vs. L4 boundary):**
+     deleting a relationship tuple stops new B5 `Check` approvals after commit,
+     which is distinct from external Keycloak access-token expiry (token TTL)
+     and active L6/L7 session or stream teardown (e.g., long-lived camera
+     streams or WebSockets require explicit session teardown or periodic
+     re-authorization).
 - Asynchronous encrypted backups (periodic + post-mutation `fga store export`
   or paginated API tuple snapshot, encrypted before leaving the Pi) and
   append-only tuple-change audit events are shipped to the VPS without blocking
@@ -294,7 +326,7 @@ AuthorizationPort + Policy Engine + Action Gateway`"]
         HFGA["`Dedicated Household OpenFGA Container
 linux/arm64 digest-pinned | SQLite (beta) on NVMe
 Store: household-only | Playground DISABLED
-Cap: 256 MiB RAM, 0.5 CPU`"]
+Est. initial cap: 256 MiB RAM, 0.5 CPU (unmeasured)`"]
         HA["`Home Assistant Container
 Device/state substrate only`"]
         SBX["`Agent Runner Sandbox (B4)
@@ -360,22 +392,26 @@ fail-closed until verified)`"]
 |---|---|---|---|---|
 | **Option A** | Shared VPS `platform-edge` OpenFGA | Shared `api_surface` store | VPS PostgreSQL | **Rejected** |
 | **Option B** | Shared VPS `platform-edge` OpenFGA | Separate household store | VPS PostgreSQL | **Rejected** |
-| **Option C** | **Dedicated Pi 5 OpenFGA** | **Dedicated household store** | **Embedded SQLite on Pi NVMe + encrypted async VPS backup** | **Selected (Proposed)** |
+| **Option C** | **Dedicated Pi 5 OpenFGA** | **Dedicated household store** | **Embedded SQLite on Pi NVMe + encrypted async VPS backup** | **Proposed working direction** |
 | **Option C-PG** | Dedicated Pi 5 OpenFGA | Dedicated household store | Local PostgreSQL container on Pi | **Rejected sub-variant** |
 | **Option D** | VPS-authoritative OpenFGA + Pi read replica | Dedicated household store + replica | VPS PostgreSQL + Pi replica store | **Rejected** |
 
 ### Concrete resource, operational, and ADR-0009 comparison
 
+> **Note:** All RAM, CPU, NVMe, tuple-count, and check-latency figures below
+> are **engineering estimates pending empirical benchmark measurement on target
+> `home-agent-pi` (Raspberry Pi 5) hardware**.
+
 | Dimension | Option A: Shared VPS runtime + shared store | Option B: Shared VPS runtime + separate store | **Option C: Dedicated Pi 5 OpenFGA (SQLite + async VPS backup)** | Option C-PG: Dedicated Pi 5 OpenFGA (local Postgres) | Option D: VPS primary + Pi read replica |
 |---|---|---|---|---|---|
 | **Household-resource isolation (ADR-0008 §5)** | **Fails** — mixes `api_surface` route tuples with household devices/delegations | Passes — OpenFGA isolates stores logically | **Passes** — physical runtime, store, credentials, and lifecycle isolated | Passes | Passes |
 | **Blast radius from `platform-edge`** | **Severe** — shared tuples, model, runtime, credentials, and host | High — shared runtime process, pool, upgrades, and VPS host | **Isolated** — zero runtime, credential, or upgrade coupling | Isolated | Medium — VPS primary outage blocks writes/revocations |
-| **Path B latency (local household request)** | WAN round trip (~20–100+ ms) | WAN round trip (~20–100+ ms) | **Local loopback/Compose (~1–5 ms)** | Local Compose (~2–8 ms) | Local read (~2–8 ms), WAN write |
-| **ADR-0009 `wan_down` impact (`interactive_human` / `agent` sensitive reads & actions)** | **All FAIL CLOSED** (WAN down = authz unreachable) | **All FAIL CLOSED** (WAN down = authz unreachable) | **Live authz continues** for valid unexpired tokens; local revocations work immediately | Live authz continues | Stale replica reads (revocation window = U1 risk); local revocations **blocked** |
+| **Path B latency (local household request, estimated)** | WAN round trip (est. ~20–100+ ms) | WAN round trip (est. ~20–100+ ms) | **Local loopback/Compose (est. ~1–5 ms, pending Pi 5 benchmark)** | Local Compose (est. ~2–8 ms) | Local read (est. ~2–8 ms), WAN write |
+| **ADR-0009 `wan_down` impact (`interactive_human` / `agent` sensitive reads & actions)** | **All FAIL CLOSED** (WAN down = authz unreachable) | **All FAIL CLOSED** (WAN down = authz unreachable) | **Live authz continues** for valid unexpired tokens; local revocations commit directly with zero WAN replication lag | Live authz continues | Stale replica reads (revocation window = U1 risk); local revocations **blocked** |
 | **ADR-0009 `vps_down` impact** | **All FAIL CLOSED** | **All FAIL CLOSED** | **Live authz continues**; audit/backups buffer locally per ADR-0009 | Live authz continues | Stale replica reads; writes/revocations blocked |
-| **Revocation latency (guest / compromised agent)** | WAN-dependent; impossible during WAN outage | WAN-dependent; impossible during WAN outage | **Immediate (0 ms replication lag)**, works even during WAN outage | Immediate | Replication lag = revocation window on physical access |
-| **Pi 5 RAM footprint (out of 8 GB)** | 0 MiB | 0 MiB | **~30–60 MiB idle / 256 MiB hard cap (< 3.2%)** | ~200–450 MiB idle / 768 MiB cap (~9.6%) | ~60–150 MiB + custom sync daemon |
-| **Pi 5 NVMe footprint (out of 256 GB)** | 0 MiB | 0 MiB | **< 50 MiB** (SQLite + WAL for ~100–2,000 tuples) | ~300 MiB–1 GiB (PG data + WAL) | ~50–200 MiB + sync journal |
+| **Revocation latency (guest / compromised agent)** | WAN-dependent; impossible during WAN outage | WAN-dependent; impossible during WAN outage | **Zero WAN replication lag** (commits locally even during WAN outage; non-zero end-to-end latency from local SQLite commit, in-flight requests, and token/session boundaries) | Zero WAN replication lag (non-zero local commit, in-flight, and token/session latency) | Replication lag = revocation window on physical access |
+| **Estimated Pi 5 RAM footprint (out of 8 GB)** | 0 MiB | 0 MiB | **Est. ~30–60 MiB idle / 256 MiB initial cap (< 3.2%, pending benchmark)** | Est. ~200–450 MiB idle / 768 MiB cap (~9.6%) | Est. ~60–150 MiB + custom sync daemon |
+| **Estimated Pi 5 NVMe footprint (out of 256 GB)** | 0 MiB | 0 MiB | **Est. < 50 MiB** (SQLite + WAL for est. ~100–2,000 tuples) | Est. ~300 MiB–1 GiB (PG data + WAL) | Est. ~50–200 MiB + sync journal |
 | **Pi 5 additional containers** | 0 | 0 | **1** (`openfga/openfga` ARM64) | 2 (OpenFGA + PostgreSQL) | 2+ (OpenFGA + custom replicator) |
 | **Backup / rebuild posture** | Handled by VPS DB | Handled by VPS DB | **Git model + topology (#30) + encrypted async VPS export** | Git + topology + PG dump to VPS | VPS DB authoritative; complex replica resync |
 | **Operational complexity** | Low (but insecure) | Low initially, **high later** (forces U1 local replica/leases) | **Low-moderate** (one stateless-style Go container + SQLite file + backup job) | Moderate-high (second Postgres to operate on Pi) | **High** (custom replication protocol not native to OpenFGA) |
@@ -394,7 +430,7 @@ explicit rather than hand-waved:
 | Interactive human / agent: close garage, lock door, arm alarm, bounded thermostat | **Refused** (`BOUNDED` → `FAIL CLOSED`) | **Live authz succeeds** (sensitive audit buffered) | **Refused** (`BOUNDED` → `FAIL CLOSED` until U1) |
 | Interactive human / agent: open garage, unlock door, disarm alarm | **Refused** (`FAIL CLOSED`) | **Live authz succeeds** (sensitive audit buffered) | **Refused** (`FAIL CLOSED`) |
 | Interactive human / agent: sensitive reads (camera, presence, access history) | **Refused** (`FAIL CLOSED`) | **Live authz succeeds** (audited) | **Refused** (`FAIL CLOSED`) |
-| Access grant or immediate revocation (guest / compromised agent) | **Refused** (`FAIL CLOSED`) | **Live write succeeds** (immediate revocation; backup queued) | **Refused** (`FAIL CLOSED`) |
+| Access grant or local revocation (guest / compromised agent) | **Refused** (`FAIL CLOSED`) | **Live write succeeds** (zero WAN replication lag; backup queued; non-zero local commit/in-flight/session latency) | **Refused** (`FAIL CLOSED`) |
 
 Under Option B, every WAN or VPS interruption immediately disables local
 cameras, presence reads, interactive lock/garage control, and local guest/agent
@@ -416,7 +452,7 @@ operational convenience is real but recoverable (×1). Scores range from `−2`
 | Blast-radius separation from `platform-edge` | 3 | −2 | −1 | **+2** | +2 | +1 |
 | Local Path B availability (`wan_down` / `vps_down`) | 3 | −2 | −2 | **+2** | +2 | +1 |
 | ADR-0009 outage fidelity (no forced stale authority) | 3 | −2 | −2 | **+2** | +2 | −1 |
-| Revocation immediacy on local path | 2 | −2 | −1 | **+2** | +2 | −2 |
+| Revocation fidelity on local path (no WAN replication lag) | 2 | −2 | −1 | **+2** | +2 | −2 |
 | Pi 5 RAM / NVMe resource discipline | 2 | +2 | +2 | **+1** | −1 | 0 |
 | Model rollout & audit correlation | 2 | −2 | +1 | **+2** | +2 | 0 |
 | Backup & disaster-recovery durability | 1 | +2 | +2 | **+1** | +1 | +2 |
@@ -439,9 +475,9 @@ operational convenience is real but recoverable (×1). Scores range from `−2`
   forcing U1 to introduce stale local authority later.
 - **Option C-PG (dedicated Pi OpenFGA with local PostgreSQL):** Achieves the
   same security and availability wins as Option C, but pays an unnecessary
-  ~150–400 MiB RAM and database-administration tax on an 8 GB Pi 5 for a graph
-  of a few hundred tuples — and risks encouraging other Pi services to drift
-  into using a local PostgreSQL instance contrary to ADR-0002.
+  estimated ~150–400 MiB RAM and database-administration tax on an 8 GB Pi 5
+  for a graph of a few hundred tuples — and risks encouraging other Pi services
+  to drift into using a local PostgreSQL instance contrary to ADR-0002.
 - **Option D (VPS-authoritative household store + Pi read replica):** OpenFGA
   does not ship a native lightweight Postgres-to-Pi asynchronous tuple
   replication protocol. Building custom sync invents a distributed protocol
@@ -449,20 +485,21 @@ operational convenience is real but recoverable (×1). Scores range from `−2`
   as a physical-access revocation window, and still blocks local revocations
   during a WAN outage.
 
-### Pi 5 (8 GB RAM / 256 GB NVMe) resource budget check
+### Pi 5 (8 GB RAM / 256 GB NVMe) estimated resource budget check
 
 Under Option C (combined with ADR-0020's proposed placement keeping coding
-runners off the Pi), the expected Pi 5 Compose footprint leaves substantial
-headroom:
+runners off the Pi), the **estimated** Pi 5 Compose footprint leaves
+substantial headroom. **Every figure below is an engineering estimate pending
+benchmark measurement on target `home-agent-pi` hardware (obligation O3):**
 
-| Pi 5 workload | Typical RSS | Proposed Compose cap | Notes |
+| Pi 5 workload | Estimated RSS | Initial target Compose cap | Notes |
 |---|---:|---:|---|
-| Debian 13 OS + Docker + Tailscale + Traefik L2 | ~500 MiB | host / ~256 MiB | Baseline host and local ingress |
-| Home Assistant Container | ~500–900 MiB | 1.5 GiB | Device/state substrate (not yet installed) |
-| `services/control-plane` (NestJS/Fastify) | ~150–300 MiB | 512 MiB | L6/L7 API, authorization client, policy engine, action gateway |
-| **Household OpenFGA (SQLite)** | **~30–60 MiB** | **256 MiB / 0.5 CPU** | **< 3.2% of 8 GB RAM; < 50 MiB of 256 GB NVMe** |
-| Household `runner-control` + R0/R1 runner | ~300 MiB–2.0 GiB | bounded per profile | R0 deterministic negligible; R1 small model memory-bounded |
-| **Remaining headroom + OS page cache** | **~3.5–5.5 GiB** | **>= 2 GiB free** | Protects control path and NVMe page cache |
+| Debian 13 OS + Docker + Tailscale + Traefik L2 | est. ~500 MiB | host / est. ~256 MiB | Baseline host and local ingress |
+| Home Assistant Container | est. ~500–900 MiB | 1.5 GiB | Device/state substrate (not yet installed) |
+| `services/control-plane` (NestJS/Fastify) | est. ~150–300 MiB | 512 MiB | L6/L7 API, authorization client, policy engine, action gateway |
+| **Household OpenFGA (SQLite)** | **est. ~30–60 MiB** | **256 MiB / 0.5 CPU (initial target)** | **Est. < 3.2% of 8 GB RAM; est. < 50 MiB of 256 GB NVMe (pending `home-agent-pi` benchmark)** |
+| Household `runner-control` + R0/R1 runner | est. ~300 MiB–2.0 GiB | bounded per profile | R0 deterministic negligible; R1 small model memory-bounded |
+| **Estimated remaining headroom + OS page cache** | **est. ~3.5–5.5 GiB** | **target >= 2 GiB free** | Protects control path and NVMe page cache (to be verified on `home-agent-pi`) |
 
 ---
 
@@ -475,20 +512,24 @@ headroom:
 - **True local-first household authorization:** Path B in-home requests keep
   working with live relationship authorization during WAN, shared-edge, and VPS
   outages (while tokens remain unexpired).
-- **Immediate local revocation:** Revoking a guest or compromised agent takes
-  effect immediately on the Pi with zero replication lag, even while the WAN is
-  down.
-- **Minimal Pi 5 footprint:** One digest-pinned `linux/arm64` Go container with
-  embedded SQLite (~30–60 MiB idle, 256 MiB cap), avoiding a second PostgreSQL
+- **Zero WAN replication lag on local revocations:** Revoking a guest or
+  compromised agent commits directly to the local Pi store even while the WAN
+  is down, eliminating VPS-to-Pi replication lag (while end-to-end revocation
+  still accounts for local SQLite commit, already in-flight requests, and L3
+  token/session teardown boundaries).
+- **Minimal estimated Pi 5 footprint:** One digest-pinned `linux/arm64` Go
+  container with embedded SQLite (estimated ~30–60 MiB idle, initial 256 MiB
+  target cap pending `home-agent-pi` measurement), avoiding a second PostgreSQL
   instance on the Pi.
 - **Path equivalence by construction:** Path A and Path B evaluate against the
   same Pi-local household store and pinned model version.
 - **Clean audit & model governance:** Git-versioned `.fga` files, pinned
   `(store_id, authorization_model_id)`, and vendor-neutral `policy_model_version`
   correlation.
-- **Removes WAN latency pressure on U9:** Sub-5 ms local checks eliminate the
-  operational urge to add unsafe authorization decision caches before U9 is
-  properly analyzed.
+- **Removes WAN latency pressure on U9:** Local Pi-to-Pi checks (estimated
+  single-digit milliseconds, pending `home-agent-pi` benchmark) eliminate WAN
+  round-trip latency as an operational excuse to add unsafe authorization
+  decision caches before U9 is properly analyzed.
 
 ### Negative
 
@@ -525,7 +566,7 @@ headroom:
 ## Security implications
 
 All nine security and blast-radius invariants below are mandatory obligations
-of the chosen topology:
+of the proposed working direction (enforced if accepted):
 
 | # | Invariant | Enforcement mechanism |
 |---|---|---|
@@ -537,7 +578,7 @@ of the chosen topology:
 | **S6** | **Immutable models and explicit pin verification** | Models originate only from reviewed Git `.fga` artifacts. Every `Check` specifies both `store_id` and `authorization_model_id`; any mismatch against the expected `policy_model_version` fails closed (`policy_model_incompatible`). |
 | **S7** | **Fail closed on `unknown` / unreachable (ADR-0008 §7, ADR-0009)** | Any transport error, timeout, 5xx, malformed response, or SQLite lock error returns `verdict: "indeterminate"` with `unavailable_dependency: "policy-decision-point"` — never `permit`. |
 | **S8** | **Privacy protection of the relationship graph in backups** | Household relationship tuples reveal occupancy structure, guest windows, and device inventory. Off-Pi exports shipped to the VPS MUST be encrypted before leaving the Pi, stored outside Git, and pruned of expired guest tuples during rebuild. |
-| **S9** | **No decision caching until U9** | No cross-request decision cache is implemented under this ADR; every request queries live local state so revocations take effect immediately. |
+| **S9** | **No decision caching until U9** | No cross-request decision cache is implemented under this ADR; every request queries live local state so subsequent `Check` calls observe committed local tuple revocations with zero cache TTL or WAN replication lag (distinct from in-flight request completion and caller token/session teardown). |
 
 ---
 
@@ -547,7 +588,7 @@ of the chosen topology:
 
 | Outage mode | Pi Household OpenFGA state | Practical household effect under Option C |
 |---|---|---|
-| **`wan_down`** | **Reachable & healthy** | Local Path B live authorization continues for unexpired tokens (including sensitive reads, interactive lock/garage actions with buffered local audit, and immediate local revocations). Degrades only once external Keycloak token TTL expires (`idp_unreachable`). |
+| **`wan_down`** | **Reachable & healthy** | Local Path B live authorization continues for unexpired tokens (including sensitive reads, interactive lock/garage actions with buffered local audit, and direct local tuple revocations with zero WAN replication lag). Degrades only once external Keycloak token TTL expires (`idp_unreachable`). |
 | **`shared_edge_down`** | **Reachable & healthy** | Remote Path A fails visibly; Path B local operation and local authorization are completely unaffected. |
 | **`vps_down`** | **Reachable & healthy** | Live local authorization continues. Durable audit buffers locally (sensitive actions proceed only if local audit buffering succeeds per ADR-0009); encrypted tuple backup exports queue until VPS returns. |
 | **`authz_unreachable`** (Pi OpenFGA container down, timed out, or SQLite corrupt) | **Unreachable** | **Strict ADR-0009 posture unchanged:** `CONTINUE` (non-sensitive reads, lights, predeclared safe-direction automations) and `EMERGENCY` proceed; every `FAIL CLOSED` and `BOUNDED` cell refuses, emits an audit record, and names `unavailable_dependency: "policy-decision-point"`. |
@@ -681,13 +722,16 @@ This ADR may move from `Proposed` to `Accepted` when a human reviewer confirms:
 1. Complete runtime, store, credential, and lifecycle isolation from
    `platform-edge`'s VPS OpenFGA instance is accepted as mandatory (Option A and
    Option B rejected).
-2. A dedicated Pi 5 OpenFGA container using embedded SQLite (`256 MiB` RAM cap,
-   `0.5` CPU cap, `OPENFGA_PLAYGROUND_ENABLED=false`, internal-only network,
-   authenticated B5 client access) is accepted as the smallest practical
-   topology on the 8 GB Pi 5 (Option C-PG and Option D rejected).
+2. A dedicated Pi 5 OpenFGA container using embedded SQLite (`SQLite (beta)`,
+   initial estimated target caps `256 MiB` RAM and `0.5` CPU subject to
+   empirical measurement, `OPENFGA_PLAYGROUND_ENABLED=false`, internal-only
+   network, authenticated B5 client access) is accepted as the smallest
+   practical topology on the 8 GB Pi 5 (Option C-PG and Option D rejected).
 3. The durability split — Git `.fga` model + canonical topology (#30) +
    encrypted asynchronous VPS tuple backup + deterministic fail-closed rebuild —
-   is accepted as consistent with ADR-0002.
+   is accepted as consistent with ADR-0002, including the bounded
+   offline-revocation RPO review obligation and the distinction between zero
+   WAN replication lag and non-zero end-to-end revocation latency.
 4. The exact ADR-0009 interaction is accepted: `wan_down` and `vps_down` no
    longer trigger `authz_unreachable`, while `authz_unreachable` remains
    strictly fail-closed and U1/U9 stay open.
@@ -695,6 +739,11 @@ This ADR may move from `Proposed` to `Accepted` when a human reviewer confirms:
    and vendor-neutral contract boundaries are accepted.
 6. The Issue #33 offline vs gated boundary is clear and contradicts no accepted
    ADR or repository contract.
+7. Empirical Pi 5 (`home-agent-pi`) benchmark measurements (idle/burst RSS,
+   NVMe usage, p50/p99 `Check` latency, and WAL concurrency/restart behavior)
+   are accepted as a required pre-production / acceptance verification item
+   (obligation O3) rather than treating the ADR's sizing estimates as measured
+   facts.
 
 ---
 
@@ -704,7 +753,7 @@ This ADR may move from `Proposed` to `Accepted` when a human reviewer confirms:
 |---|---|---|
 | **O1** | Author the declarative household `.fga` model, shared-edge gap analysis, contract-aligned `AuthorizationPort`, deterministic offline adapter, and policy-scenario suite without adding an `openfga` runtime dependency. | Issue #33 (unblocked offline) |
 | **O2** | **Atomic acceptance reconciliation (in the accepting change only — not before):** (1) execute the lifecycle transition through `governance/state.json` per [ADR-0021](ADR-0021-establish-machine-readable-governance-state.md)/[ADR-0023](ADR-0023-separate-governance-decision-dates-from-git-commit-timestamps.md) once the governance-state registry is active (never reusing the permanently expired [ADR-0024](ADR-0024-permit-one-atomic-pre-registry-governance-acceptance-bridge.md) pre-registry bridge); (2) update [`docs/decisions/INDEX.md`](INDEX.md) completely — remove ADR-0026's row and its `ADR-0026 is Proposed` blockquote from *Under review*, add ADR-0026 to *Implementation decisions* as `Accepted`, add an `### ADR-0026 acceptance record`, and update the top accepted-set/closed-U summary, the *Still blocked* U8 row, and the *Which ADRs apply* mapping; (3) mark [U8](../architecture/unresolved-decisions.md#u8) resolved **in place** in [`unresolved-decisions.md`](../architecture/unresolved-decisions.md) and its summary table; (4) update [`system-context.md`](../architecture/system-context.md), [`trust-boundaries.md`](../architecture/trust-boundaries.md), [`identity-and-authorization-flow.md`](../architecture/identity-and-authorization-flow.md), [`degraded-mode.md`](../architecture/degraded-mode.md) (specifically reflecting that `wan_down` and `vps_down` retain Pi-local OpenFGA while `authz_unreachable` and `idp_unreachable` remain unchanged), and any affected current-state mirrors ([`AGENTS.md`](../../AGENTS.md), [`docs/AGENTS.md`](../AGENTS.md)). | The accepting change |
-| **O3** | Define the digest-pinned `linux/arm64` Household OpenFGA Compose service in [`deploy/compose/`](../../deploy/compose/README.md) with `OPENFGA_DATASTORE_ENGINE=sqlite` (`SQLite (beta)`), explicit WAL and busy-timeout URI parameters (`?_journal_mode=WAL&_busy_timeout=...`), explicit `OPENFGA_DATASTORE_MAX_OPEN_CONNS` tuning, `OPENFGA_PLAYGROUND_ENABLED=false`, internal-only networking, B5 client auth, zero B4 runner reachability, explicit CPU/memory limits (`0.5` CPU / `256 MiB` RAM), and concurrency/restart verification on the Pi 5. | Post-acceptance deployment task contract |
+| **O3** | Define the digest-pinned `linux/arm64` Household OpenFGA Compose service in [`deploy/compose/`](../../deploy/compose/README.md) with `OPENFGA_DATASTORE_ENGINE=sqlite` (`SQLite (beta)`), explicit WAL and busy-timeout URI parameters (`?_journal_mode=WAL&_busy_timeout=...`), explicit `OPENFGA_DATASTORE_MAX_OPEN_CONNS` tuning, `OPENFGA_PLAYGROUND_ENABLED=false`, internal-only networking, B5 client auth, zero B4 runner reachability, and initial estimated CPU/memory limits (`0.5` CPU / `256 MiB` RAM); **before production reliance (and as pre-production / acceptance verification), benchmark and record empirical idle/burst RSS, NVMe footprint, p50/p99 `Check` latency, and SQLite WAL concurrency/restart stability on target `home-agent-pi` hardware, adjusting Compose caps if measured values require it.** | Post-acceptance deployment task contract |
 | **O4** | Implement the live `OpenFgaAuthorizationAdapter` behind `AuthorizationPort` with pinned `(store_id, authorization_model_id)` verification, strict `AuthorizationDecisionRequest` validation, `policy_model_version` mapping, `indeterminate` fail-closed handling, and B5 audit correlation. | Post-acceptance live-adapter task contract |
 | **O5** | Add a mechanical repository/Compose check asserting: no published host port on Household OpenFGA, `OPENFGA_PLAYGROUND_ENABLED=false`, explicit resource limits, zero network attachment to B4 runner sandboxes, and zero reference to `platform-edge`'s OpenFGA endpoint/store in `services/control-plane/`. | Post-acceptance deployment task contract |
 | **O6** | Author the encrypted off-Pi backup export job and Pi NVMe disaster-recovery rebuild runbook in [`docs/operations/`](../operations/INDEX.md), including a verified drill confirming expired guest tuples are pruned, the offline-revocation RPO operator-review checklist is completed to re-apply any unshipped `wan_down`/`vps_down` revocations, and the service stays fail-closed until model-pin verification succeeds. | Post-acceptance operations task contract |
