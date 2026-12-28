@@ -54,6 +54,7 @@ const TS_FANOUT = [
   '.prettierrc.json',
   '.prettierignore',
   'scripts/affected-targets.mjs',
+  'scripts/resolve-ci-refs.mjs',
   'scripts/check-workspace.mjs',
   'scripts/check-source-imports.mjs',
   'scripts/workspace-model.mjs',
@@ -78,7 +79,12 @@ const TS_FANOUT_PREFIXES = [
 ]
 
 /** Root configuration whose change affects the Python target. */
-const PY_FANOUT = ['pyproject.toml', 'uv.lock', '.github/workflows/checks.yml']
+const PY_FANOUT = [
+  'pyproject.toml',
+  'uv.lock',
+  'scripts/resolve-ci-refs.mjs',
+  '.github/workflows/checks.yml',
+]
 
 /**
  * Non-member paths (such as versioned execution profiles) whose changes must

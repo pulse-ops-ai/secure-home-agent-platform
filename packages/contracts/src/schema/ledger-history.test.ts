@@ -115,4 +115,63 @@ describe('historical ledger guard at the git seam (C-ADV-007B, C-MUT-006 kill)',
       verifyLedgerHistory({ ...options(repo), eventPath }, { 'foo@1.0.0': 'sha256:bbbb' }),
     ).toEqual(['accepted ledger entry rewritten: foo@1.0.0'])
   })
+
+  it('the CI event-path branch resolves merge_group.base_sha on merge queue commits', () => {
+    const { repo, baseSha } = fixtureRepo(A, { 'foo@1.0.0': 'sha256:bbbb' })
+    const eventPath = join(repo, 'merge-group-event.json')
+    writeFileSync(eventPath, JSON.stringify({ merge_group: { base_sha: baseSha } }))
+    expect(
+      verifyLedgerHistory({ ...options(repo), eventPath }, { 'foo@1.0.0': 'sha256:bbbb' }),
+    ).toEqual(['accepted ledger entry rewritten: foo@1.0.0'])
+  })
+
+  it('a merge_group event missing a valid base_sha fails closed instead of falling back', () => {
+    const head: Ledger = { ...A, 'bar@1.0.0': 'sha256:cccc' }
+    const { repo } = fixtureRepo(A, head)
+    for (const payload of [
+      { merge_group: { base_sha: '0'.repeat(40) } },
+      { merge_group: { base_sha: 'a'.repeat(41) } },
+      { merge_group: null },
+    ]) {
+      const eventPath = join(repo, 'merge-group-invalid.json')
+      writeFileSync(eventPath, JSON.stringify(payload))
+      expect(() => verifyLedgerHistory({ ...options(repo), eventPath }, head)).toThrow(
+        /merge_group\.base_sha/,
+      )
+    }
+  })
+
+  it('a shallow merge_group clone fetches base_sha from origin and fails closed if unreachable', () => {
+    const origin = mkdtempSync(join(tmpdir(), 'ledger-origin-'))
+    const seed = mkdtempSync(join(tmpdir(), 'ledger-seed-'))
+    const shallow = mkdtempSync(join(tmpdir(), 'ledger-shallow-'))
+    tempDirs.push(origin, seed, shallow)
+
+    git(origin, ['init', '--bare', '-q', '-b', 'main'])
+    git(seed, ['init', '-q', '-b', 'main'])
+    git(seed, ['remote', 'add', 'origin', origin])
+    writeLedger(seed, A)
+    git(seed, ['add', '-A'])
+    git(seed, ['commit', '-q', '-m', 'base'])
+    const baseSha = git(seed, ['rev-parse', 'HEAD'])
+    const rewritten: Ledger = { 'foo@1.0.0': 'sha256:bbbb' }
+    writeLedger(seed, rewritten)
+    git(seed, ['add', '-A'])
+    git(seed, ['commit', '-q', '-m', 'head'])
+    git(seed, ['push', '-q', 'origin', 'main'])
+    git(seed, ['push', '-q', 'origin', `${baseSha}:refs/heads/mq-base`])
+
+    git(shallow, ['clone', '-q', '--depth=1', `file://${origin}`, '.'])
+    expect(() => git(shallow, ['cat-file', '-e', `${baseSha}^{commit}`])).toThrow()
+
+    const okEvent = join(shallow, 'mq-shallow-ok.json')
+    writeFileSync(okEvent, JSON.stringify({ merge_group: { base_sha: baseSha } }))
+    expect(verifyLedgerHistory({ ...options(shallow), eventPath: okEvent }, rewritten)).toEqual([
+      'accepted ledger entry rewritten: foo@1.0.0',
+    ])
+
+    const badEvent = join(shallow, 'mq-shallow-unreachable.json')
+    writeFileSync(badEvent, JSON.stringify({ merge_group: { base_sha: 'deadbeef'.repeat(5) } }))
+    expect(() => verifyLedgerHistory({ ...options(shallow), eventPath: badEvent }, A)).toThrow()
+  })
 })
