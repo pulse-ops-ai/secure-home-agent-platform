@@ -123,3 +123,20 @@ def test_usage_stays_native_and_moneyless(golden_reports: dict[str, dict[str, An
             assert "usd" not in unit.lower() and "cost" not in unit.lower(), (
                 f"{name}: monetary unit {unit!r} — money is not modeled"
             )
+
+
+def test_transcript_terminal_uses_platform_semantic_vocabulary(
+    golden_reports: dict[str, dict[str, Any]],
+) -> None:
+    """ADR-0013 §3/§5 (T0.1): adapters normalize provider terminal frames
+    into the platform semantic vocabulary (`success` / `error` / `unknown`);
+    raw provider frame names (`result`, `session.result`) never leak upward."""
+    terminals = {
+        name: report["observation"]["terminal"].get("transcript_terminal")
+        for name, report in golden_reports.items()
+    }
+    for name, value in terminals.items():
+        assert value == "success", (
+            f"{name}: expected normalized transcript_terminal='success', got {value!r}"
+        )
+    assert len(set(terminals.values())) == 1, f"transcript_terminal diverged: {terminals}"

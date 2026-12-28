@@ -60,11 +60,65 @@ describe('observeRun — golden transcript', () => {
     expect(JSON.stringify(observation.usage)).not.toContain('0.0421')
   })
 
-  it('separates the exit code from the provider-reported outcome', () => {
+  it('separates the exit code from the provider-reported outcome and normalizes transcript_terminal', () => {
     expect(observation.terminal).toEqual({
       exit_code: 0,
       reported_outcome: 'success',
-      transcript_terminal: 'result',
+      transcript_terminal: 'success',
+    })
+  })
+})
+
+describe('observeRun — transcript_terminal semantic normalization (ADR-0013 §3/§5)', () => {
+  it.each([
+    [
+      'subtype success + is_error false',
+      '{"type":"result","subtype":"success","is_error":false}',
+      'success',
+    ],
+    ['subtype success without is_error', '{"type":"result","subtype":"success"}', 'success'],
+    ['is_error false without subtype', '{"type":"result","is_error":false}', 'success'],
+    [
+      'subtype error_during_execution + is_error true',
+      '{"type":"result","subtype":"error_during_execution","is_error":true}',
+      'error',
+    ],
+    [
+      'subtype error_max_turns even with is_error false',
+      '{"type":"result","subtype":"error_max_turns","is_error":false}',
+      'error',
+    ],
+    [
+      'contradictory subtype success + is_error true fails closed to error',
+      '{"type":"result","subtype":"success","is_error":true}',
+      'error',
+    ],
+    ['is_error true without subtype', '{"type":"result","is_error":true}', 'error'],
+    ['bare result frame fails closed to unknown', '{"type":"result"}', 'unknown'],
+    [
+      'unrecognized subtype fails closed to unknown',
+      '{"type":"result","subtype":"interrupted"}',
+      'unknown',
+    ],
+  ])('normalizes %s → %s', (_label, stdout, expected) => {
+    const observation = observeRun({ stdout, exit_code: 0, signalled: null }, BUDGET)
+    expect(observation.terminal.transcript_terminal).toBe(expected)
+    expect(observation.terminal.transcript_terminal).not.toBe('result')
+  })
+
+  it('carries exit 0 beside an error transcript unreconciled for core classification', () => {
+    const observation = observeRun(
+      {
+        stdout: '{"type":"result","subtype":"error_during_execution","is_error":true}',
+        exit_code: 0,
+        signalled: null,
+      },
+      BUDGET,
+    )
+    expect(observation.terminal).toEqual({
+      exit_code: 0,
+      reported_outcome: 'error_during_execution',
+      transcript_terminal: 'error',
     })
   })
 })

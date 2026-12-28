@@ -17,7 +17,7 @@
  * `runner-control` sequences it and obeys the answer.
  */
 import { describe, expect, it } from 'vitest'
-import { classifyTerminalObservations } from './terminal.js'
+import { classifyTerminalObservations, TRANSCRIPT_TERMINALS } from './terminal.js'
 
 describe('a clean exit alongside a kill signal cannot be established', () => {
   it('exit 0 with a signal is a conflict, not a success', () => {
@@ -39,6 +39,71 @@ describe('a clean exit alongside a kill signal cannot be established', () => {
       'success_claim_with_failure_exit',
     )
     expect(classified.established === false && classified.detail).toContain('124')
+  })
+})
+
+describe('transcript_terminal semantic vocabulary and exit-vs-transcript contradiction', () => {
+  it('publishes the closed normalized transcript_terminal vocabulary', () => {
+    expect(TRANSCRIPT_TERMINALS).toEqual(['success', 'error', 'unknown'])
+  })
+
+  it('exit 0 with normalized transcript_terminal success is established', () => {
+    expect(
+      classifyTerminalObservations({
+        exit_code: 0,
+        reported_outcome: 'success',
+        transcript_terminal: 'success',
+      }).established,
+    ).toBe(true)
+    expect(
+      classifyTerminalObservations({
+        exit_code: 0,
+        reported_outcome: '0',
+        transcript_terminal: 'success',
+      }).established,
+    ).toBe(true)
+  })
+
+  it.each(['error', 'unknown', 'result', 'session.result'])(
+    'exit 0 with transcript_terminal=%s is a transcript_contradicts_exit conflict',
+    (transcript_terminal) => {
+      const classified = classifyTerminalObservations({ exit_code: 0, transcript_terminal })
+      expect(classified.established).toBe(false)
+      expect(classified.established === false && classified.conflict).toBe(
+        'transcript_contradicts_exit',
+      )
+      expect(classified.established === false && classified.detail).toContain(transcript_terminal)
+    },
+  )
+
+  it('non-zero exit with transcript_terminal success is a transcript_contradicts_exit conflict across both provider dialects', () => {
+    // Reproduces both providers' failure-exit-beside-clean-transcript cases,
+    // including the L6 Copilot SIGTERM finding (exit 124 beside exitCode 0).
+    for (const obs of [
+      { exit_code: 1, reported_outcome: 'success', transcript_terminal: 'success' },
+      { exit_code: 1, reported_outcome: '0', transcript_terminal: 'success' },
+      {
+        exit_code: 124,
+        reported_outcome: '0',
+        transcript_terminal: 'success',
+        signalled: 'SIGTERM',
+      },
+    ]) {
+      const classified = classifyTerminalObservations(obs)
+      expect(classified.established).toBe(false)
+      expect(classified.established === false && classified.conflict).toBe(
+        'transcript_contradicts_exit',
+      )
+    }
+  })
+
+  it('non-zero exit alongside error or unknown transcript agrees on failure', () => {
+    expect(
+      classifyTerminalObservations({ exit_code: 1, transcript_terminal: 'error' }).established,
+    ).toBe(true)
+    expect(
+      classifyTerminalObservations({ exit_code: 1, transcript_terminal: 'unknown' }).established,
+    ).toBe(true)
   })
 })
 

@@ -97,6 +97,30 @@ if (scenario === 'oversize') {
   process.exit(0)
 }
 
+if (scenario === 'transcript_error') {
+  // Process exits 0 while the transcript terminates in error — carried
+  // unreconciled in the normalized platform vocabulary so the core
+  // classifies `transcript_contradicts_exit` -> INDETERMINATE.
+  line({
+    type: 'assistant',
+    message: { content: [{ type: 'text', text: 'Encountered an internal error.' }] },
+  })
+  line({
+    ...RESULT_BASE,
+    subtype: 'error_during_execution',
+    is_error: true,
+    result: 'Execution failed.',
+  })
+  process.exit(0)
+}
+
+if (scenario === 'exit_conflict') {
+  // Symmetric contradiction: process exits non-zero while the transcript
+  // terminates cleanly (`success`). Both facts travel unreconciled.
+  line({ ...RESULT_BASE, result: 'Claimed done.' })
+  process.exit(1)
+}
+
 if (scenario === 'hang') {
   const marker = process.env.STUB_RUNNING_MARKER
   if (marker) fs.writeFileSync(marker, 'running')

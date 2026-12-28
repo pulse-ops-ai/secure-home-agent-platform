@@ -135,3 +135,37 @@ def test_empty_grant_states_the_closed_set_rather_than_omitting_it(
         # `--tools ""` is the CLI's documented "disable all tools".
         at = argv.index("--tools")
         assert argv[at + 1] == "", argv
+
+
+def test_error_transcript_alongside_exit_zero_is_carried_unreconciled(
+    adapter: Adapter, tmp_path: Path
+) -> None:
+    """T0.1: a clean process exit beside a provider error transcript must
+    carry exit_code=0 and normalized transcript_terminal='error' unreconciled
+    so runner-core classifies `transcript_contradicts_exit` -> INDETERMINATE."""
+    run = run_adapter(
+        adapter, json.dumps(golden_invocation(adapter)), tmp_path, scenario="transcript_error"
+    )
+    assert run.returncode == 0
+    report = run.report
+    assert report["outcome"] == "observed", report
+    terminal = report["observation"]["terminal"]
+    assert terminal.get("exit_code") == 0, terminal
+    assert terminal.get("transcript_terminal") == "error", terminal
+
+
+def test_failure_exit_alongside_success_transcript_is_carried_unreconciled(
+    adapter: Adapter, tmp_path: Path
+) -> None:
+    """T0.1 symmetric contradiction: a failing process exit beside a clean
+    provider transcript carries exit_code=1 and normalized
+    transcript_terminal='success' unreconciled."""
+    run = run_adapter(
+        adapter, json.dumps(golden_invocation(adapter)), tmp_path, scenario="exit_conflict"
+    )
+    assert run.returncode == 0
+    report = run.report
+    assert report["outcome"] == "observed", report
+    terminal = report["observation"]["terminal"]
+    assert terminal.get("exit_code") == 1, terminal
+    assert terminal.get("transcript_terminal") == "success", terminal

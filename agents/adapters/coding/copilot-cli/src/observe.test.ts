@@ -75,11 +75,63 @@ describe('observeRun — golden two-surface run', () => {
     expect(JSON.stringify(observation.usage)).not.toContain('cost')
   })
 
-  it('separates the process exit from the CLI-reported outcome', () => {
+  it('separates the process exit from the CLI-reported outcome and normalizes transcript_terminal', () => {
     expect(observation.terminal).toEqual({
       exit_code: 0,
       reported_outcome: '0',
-      transcript_terminal: 'session.result',
+      transcript_terminal: 'success',
+    })
+  })
+})
+
+describe('observeRun — transcript_terminal semantic normalization (ADR-0013 §3/§5)', () => {
+  it.each([
+    ['session.result exitCode 0', '{"type":"session.result","result":{"exitCode":0}}', 'success'],
+    ['session.result exitCode 1', '{"type":"session.result","result":{"exitCode":1}}', 'error'],
+    [
+      'session.result exitCode 0 with result.success false fails closed',
+      '{"type":"session.result","result":{"exitCode":0,"success":false}}',
+      'error',
+    ],
+    [
+      'session.result exitCode 0 with result.error fails closed',
+      '{"type":"session.result","result":{"exitCode":0,"error":"failed"}}',
+      'error',
+    ],
+    [
+      'session.error frame without exitCode',
+      '{"type":"session.error","code":"provider_error"}',
+      'error',
+    ],
+    [
+      'bare session.result without exitCode fails closed to unknown',
+      '{"type":"session.result","result":{}}',
+      'unknown',
+    ],
+  ])('normalizes %s → %s', (_label, stdout, expected) => {
+    const observation = observeRun(
+      { stdout, events_jsonl: undefined, exit_code: 0, signalled: null },
+      BUDGET,
+    )
+    expect(observation.terminal.transcript_terminal).toBe(expected)
+    expect(observation.terminal.transcript_terminal).not.toBe('session.result')
+    expect(observation.terminal.transcript_terminal).not.toBe('session.error')
+  })
+
+  it('carries exit 0 beside an error transcript unreconciled for core classification', () => {
+    const observation = observeRun(
+      {
+        stdout: '{"type":"session.result","result":{"exitCode":1}}',
+        events_jsonl: '{"type":"session.shutdown","reason":"error"}',
+        exit_code: 0,
+        signalled: null,
+      },
+      BUDGET,
+    )
+    expect(observation.terminal).toEqual({
+      exit_code: 0,
+      reported_outcome: '1',
+      transcript_terminal: 'error',
     })
   })
 })
@@ -98,7 +150,7 @@ describe('observeRun — the L6 termination finding', () => {
     expect(observation.terminal).toEqual({
       exit_code: 124,
       reported_outcome: '0',
-      transcript_terminal: 'session.result',
+      transcript_terminal: 'success',
       signalled: 'SIGTERM',
     })
   })

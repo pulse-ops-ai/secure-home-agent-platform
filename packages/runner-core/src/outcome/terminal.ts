@@ -24,10 +24,27 @@
  * Any observation set with these fields is classifiable.
  */
 
+/**
+ * Closed platform semantic vocabulary for normalized `transcript_terminal`
+ * observations (ADR-0013 decisions 3 and 5).
+ *
+ * Adapters normalize provider-specific terminal frame names (`result`,
+ * `session.result`, `session.error`, …) into this vocabulary at the adapter
+ * boundary so provider frame names never leak upward into platform
+ * classification. `unknown` covers ambiguous or incomplete provider terminal
+ * frames and fails closed against a clean exit code.
+ */
+export const TRANSCRIPT_TERMINALS = ['success', 'error', 'unknown'] as const
+export type TranscriptTerminal = (typeof TRANSCRIPT_TERMINALS)[number]
+
 export interface TerminalObservationInput {
   readonly exit_code?: number
   /** The provider's own words about its outcome. Opaque, untrusted. */
   readonly reported_outcome?: string
+  /**
+   * Normalized semantic outcome of the provider transcript's terminal frame
+   * (`TRANSCRIPT_TERMINALS`: `'success' | 'error' | 'unknown'`).
+   */
   readonly transcript_terminal?: string
   readonly signalled?: string
 }
@@ -66,6 +83,30 @@ export const classifyTerminalObservations = (
     }
   }
 
+  // THE TRANSCRIPT IS THE THIRD OBSERVATION, and it was declared and
+  // never read. ADR-0013 carries these apart "precisely so they can
+  // DISAGREE" — both a clean exit beside a non-success transcript AND a
+  // failing exit beside a success transcript (the L6 Copilot SIGTERM
+  // finding: exit 124 alongside terminal `exitCode: 0`) are
+  // contradictions. Checked before raw `reported_outcome` so two
+  // adapters expressing the same contradiction classify identically
+  // regardless of how each provider spells `reported_outcome`.
+  if (transcript_terminal !== undefined && exit_code === 0 && transcript_terminal !== 'success') {
+    return {
+      established: false,
+      conflict: 'transcript_contradicts_exit',
+      detail: `the provider reported exit ${String(exit_code)} but its transcript terminated ${transcript_terminal}; the terminal state cannot be established`,
+    }
+  }
+
+  if (transcript_terminal === 'success' && exit_code !== undefined && exit_code !== 0) {
+    return {
+      established: false,
+      conflict: 'transcript_contradicts_exit',
+      detail: `the provider exited ${String(exit_code)} but its transcript terminated ${transcript_terminal}; the terminal state cannot be established`,
+    }
+  }
+
   // A success claim alongside a failing exit code. The claim is
   // untrusted on its own — it becomes a conflict only when the observed
   // exit contradicts it.
@@ -74,20 +115,6 @@ export const classifyTerminalObservations = (
       established: false,
       conflict: 'success_claim_with_failure_exit',
       detail: `the provider reported success but exited ${String(exit_code)}; the terminal state cannot be established`,
-    }
-  }
-
-  // THE TRANSCRIPT IS THE THIRD OBSERVATION, and it was declared and
-  // never read. ADR-0013 carries these apart "precisely so they can
-  // DISAGREE" — a transcript ending in error while the exit code says 0
-  // is exactly such a disagreement, and reading two of the three pairs
-  // let it seal COMPLETED. An observation nothing classifies is not an
-  // observation; it is a field.
-  if (transcript_terminal !== undefined && exit_code === 0 && transcript_terminal !== 'success') {
-    return {
-      established: false,
-      conflict: 'transcript_contradicts_exit',
-      detail: `the provider reported exit ${String(exit_code)} but its transcript terminated ${transcript_terminal}; the terminal state cannot be established`,
     }
   }
 
