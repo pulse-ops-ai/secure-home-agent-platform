@@ -47,6 +47,7 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -204,13 +205,33 @@ def _strip_jsonc_comments(text: str) -> str:
     return "".join(out)
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Fail closed on duplicate JSON object keys at any nesting level.
+
+    TypeScript 7 deep-merges duplicate `compilerOptions` objects while Python's
+    default `json.loads` silently keeps only the last key, which would let a
+    duplicate object smuggle unaudited options past static inspection.
+    """
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _loads_strict_json(text: str) -> Any:
+    """Parse JSON while rejecting duplicate object keys at any nesting level."""
+    return json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
+
+
 def _parse_tsconfig(path: Path) -> dict[str, Any]:
     """Parse a tsconfig JSON/JSONC file strictly; reject malformed inputs."""
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"{path}: expected a regular file")
     stripped = _strip_jsonc_comments(path.read_text(encoding="utf-8"))
     try:
-        parsed = json.loads(stripped)
+        parsed = _loads_strict_json(stripped)
     except json.JSONDecodeError as exc:
         raise ValueError(f"malformed JSON/JSONC: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -237,14 +258,14 @@ def _verify_evidence_integrity(
         )
 
     try:
-        doc = json.loads(evidence_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        doc = _loads_strict_json(evidence_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, ValueError) as exc:
         problems.append(f"{evidence_path.name}: invalid JSON ({exc})")
         return problems
 
     frozen_fixtures: dict[str, str] = doc.get("probeResults", {}).get("ts7LanguageFixtures", {})
-    if not fixtures_dir.is_dir():
-        problems.append(f"{fixtures_dir}: language fixture directory is missing")
+    if fixtures_dir.is_symlink() or not fixtures_dir.is_dir():
+        problems.append(f"{fixtures_dir}: language fixture directory must be a real directory")
         return problems
 
     on_disk: dict[str, str] = {}
@@ -314,7 +335,7 @@ def _owning_member(rel: str, registered_members: set[str]) -> str | None:
 def _shared_tsconfig_exports(root: Path = REPO) -> dict[str, str]:
     """Map exported `@secure-home/tsconfig/<subpath>` specifiers to repo-relative files."""
     manifest = root / "packages" / "tsconfig" / "package.json"
-    exports: dict[str, str] = json.loads(manifest.read_text(encoding="utf-8"))["exports"]
+    exports: dict[str, str] = _loads_strict_json(manifest.read_text(encoding="utf-8"))["exports"]
     return {
         f"@secure-home/tsconfig/{key.removeprefix('./')}": (
             "packages/tsconfig/" + value.removeprefix("./")
@@ -329,7 +350,8 @@ def _compiler_commands(
     found: dict[tuple[str, str], str] = {}
     targets = _tracked("*package.json", root=root) if manifests is None else manifests
     for rel in targets:
-        scripts = json.loads((root / rel).read_text(encoding="utf-8")).get("scripts", {})
+        raw_scripts = _loads_strict_json((root / rel).read_text(encoding="utf-8")).get("scripts")
+        scripts = raw_scripts if isinstance(raw_scripts, dict) else {}
         for name, body in scripts.items():
             if isinstance(body, str) and _TSC_SCRIPT_RE.search(body):
                 found[(rel, name)] = body
@@ -489,13 +511,24 @@ def _validate_config_with_ts7(root: Path, rel: str, *, tsc_bin: Path = TSC) -> l
     if not isinstance(resolved_opts, dict) or not resolved_opts:
         return [f"{rel}: `tsc --showConfig` resolved empty compilerOptions (broken config/extends)"]
 
-    check = subprocess.run(
-        [str(tsc_bin), "--noEmit", "--pretty", "false", "-p", rel],
-        capture_output=True,
-        text=True,
-        cwd=root,
-        check=False,
-    )
+    with tempfile.TemporaryDirectory(prefix="ts7-config-validate-") as scratch_dir:
+        build_info = Path(scratch_dir) / "tsconfig.tsbuildinfo"
+        check = subprocess.run(
+            [
+                str(tsc_bin),
+                "--noEmit",
+                "--pretty",
+                "false",
+                "--tsBuildInfoFile",
+                str(build_info),
+                "-p",
+                rel,
+            ],
+            capture_output=True,
+            text=True,
+            cwd=root,
+            check=False,
+        )
     combined = f"{check.stdout}\n{check.stderr}"
     config_errors = [
         line.strip()
@@ -622,9 +655,10 @@ def _command_baseline_problems(
             continue
 
         if root is not None and (root / manifest).is_file():
-            manifest_scripts = json.loads((root / manifest).read_text(encoding="utf-8")).get(
-                "scripts", {}
+            raw_scripts = _loads_strict_json((root / manifest).read_text(encoding="utf-8")).get(
+                "scripts"
             )
+            manifest_scripts = raw_scripts if isinstance(raw_scripts, dict) else {}
             if body.startswith("pnpm run deps && ") and "deps" not in manifest_scripts:
                 problems.append(
                     f"{manifest}:{script} invokes `pnpm run deps` but manifest declares no `deps` "
@@ -727,8 +761,8 @@ def _compiler_runtime_dependency_problems(root: Path, manifests: list[str]) -> l
     for rel in sorted(manifests):
         path = root / rel
         try:
-            pkg = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            pkg = _loads_strict_json(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
             problems.append(f"{rel}: unreadable package.json ({exc})")
             continue
         if not isinstance(pkg, dict):
@@ -1630,6 +1664,54 @@ def test_r1_conforming_package_extending_base_and_sibling_chain_is_admitted(
     )
 
 
+def test_r1_conforming_package_with_jsonc_schema_and_composite_is_clean(
+    tmp_path: Path,
+) -> None:
+    """R1 (JSONC + $schema + composite): preserves URL strings and leaves no .tsbuildinfo."""
+    new_rel = "packages/new-jsonc-sdk"
+    ws = _materialize_isolated_workspace(tmp_path, "r1-jsonc", extra_layers={new_rel: 3})
+    jsonc_config = (
+        "// Package tsconfig with JSONC comments and $schema URL.\n"
+        "{\n"
+        '  "$schema": "https://json.schemastore.org/tsconfig",\n'
+        "  /* Inherit audited test role */\n"
+        '  "extends": "@secure-home/tsconfig/test",\n'
+        '  "compilerOptions": {\n'
+        '    "noEmit": true\n'
+        "  }\n"
+        "}\n"
+    )
+    _add_member(
+        ws,
+        new_rel,
+        pkg_name="@secure-home/new-jsonc-sdk",
+        tsconfig=jsonc_config,
+        tsconfig_build={
+            "$schema": "https://json.schemastore.org/tsconfig",
+            "extends": "@secure-home/tsconfig/library",
+            "compilerOptions": {"composite": True},
+        },
+        source_code="export const schemaAware = true\n",
+    )
+
+    registered = _registered_workspace_members(ws)
+    new_configs = {f"{new_rel}/tsconfig.json", f"{new_rel}/tsconfig.build.json"}
+    problems = _compiler_config_problems(
+        ws,
+        set(EVIDENCE["surface"]["compilerConfigs"]),
+        EVIDENCE["configDispositions"],
+        _surviving_baseline_configs() | new_configs,
+        scope_exists=False,
+        registered_members=registered,
+        allowed_shared=set(_shared_tsconfig_exports(ws)),
+        frozen_options=set(EVIDENCE["surface"]["compilerOptions"]),
+        validate_live=True,
+    )
+    assert problems == [], problems
+    # Live tsc --noEmit validation must redirect .tsbuildinfo out of the workspace.
+    assert list(ws.rglob("*.tsbuildinfo")) == []
+
+
 # --- R2: Unauthorized historical evidence edits are REJECTED ----------------
 
 
@@ -1639,6 +1721,7 @@ def test_r1_conforming_package_extending_base_and_sibling_chain_is_admitted(
         "edit_json_entry",
         "mutate_evidence_bytes",
         "symlink_evidence",
+        "symlink_fixtures_dir",
         "mutate_fixture_bytes",
         "delete_fixture",
         "add_fixture",
@@ -1665,6 +1748,9 @@ def test_r2_unauthorized_historical_evidence_edits_are_rejected(
     elif mutation == "symlink_evidence":
         ev_copy.unlink()
         ev_copy.symlink_to(EVIDENCE_PATH)
+    elif mutation == "symlink_fixtures_dir":
+        shutil.rmtree(fx_copy)
+        fx_copy.symlink_to(FIXTURES)
     elif mutation == "mutate_fixture_bytes":
         target = fx_copy / "using-declaration.ts"
         target.write_text(target.read_text(encoding="utf-8") + "// tampered\n", encoding="utf-8")
@@ -1688,6 +1774,24 @@ def test_r2_unauthorized_historical_evidence_edits_are_rejected(
             "{ not valid json",
             {},
             "malformed JSON/JSONC",
+        ),
+        (
+            "unterminated_block_comment",
+            '/* unclosed comment\n{"extends": "@secure-home/tsconfig/test"}\n',
+            {},
+            "unterminated block comment",
+        ),
+        (
+            "duplicate_compiler_options_key",
+            (
+                "{\n"
+                '  "extends": "@secure-home/tsconfig/test",\n'
+                '  "compilerOptions": { "jsx": "react-jsx" },\n'
+                '  "compilerOptions": { "noEmit": true }\n'
+                "}\n"
+            ),
+            {},
+            "duplicate JSON key: 'compilerOptions'",
         ),
         (
             "missing_extends",
@@ -1785,6 +1889,46 @@ def test_r3_invalid_post_baseline_compiler_configs_are_rejected(
         validate_live=True,
     )
     assert any(expected_fragment in p for p in problems), (label, problems)
+
+
+@pytest.mark.parametrize(
+    ("label", "target_is_outside"),
+    [
+        ("in_member_symlink", False),
+        ("out_of_member_symlink", True),
+    ],
+)
+def test_r3_symlinked_relative_extends_is_rejected(
+    tmp_path: Path, label: str, target_is_outside: bool
+) -> None:
+    """R3 (symlinked extends): relative extends targeting a symlink must fail closed."""
+    new_rel = "packages/new-symlink-cfg"
+    ws = _materialize_isolated_workspace(tmp_path, f"r3-sym-{label}", extra_layers={new_rel: 3})
+    member = _add_member(
+        ws,
+        new_rel,
+        pkg_name="@secure-home/new-symlink-cfg",
+        tsconfig={"extends": "./tsconfig.link.json"},
+    )
+    if target_is_outside:
+        target = ws / "packages" / "tsconfig" / "base.json"
+    else:
+        target = member / "tsconfig.real.json"
+        target.write_text(json.dumps({"extends": "@secure-home/tsconfig/test"}) + "\n")
+    (member / "tsconfig.link.json").symlink_to(target)
+
+    problems = _compiler_config_problems(
+        ws,
+        set(EVIDENCE["surface"]["compilerConfigs"]),
+        EVIDENCE["configDispositions"],
+        _surviving_baseline_configs() | {f"{new_rel}/tsconfig.json"},
+        scope_exists=False,
+        registered_members=_registered_workspace_members(ws),
+        allowed_shared=set(_shared_tsconfig_exports(ws)),
+        frozen_options=set(EVIDENCE["surface"]["compilerOptions"]),
+        validate_live=True,
+    )
+    assert any("must not follow a symlink" in p for p in problems), (label, problems)
 
 
 @pytest.mark.parametrize(
@@ -2002,6 +2146,40 @@ def test_r4_compiler_runtime_manifest_dependencies_are_rejected(
 
     problems = _compiler_runtime_dependency_problems(ws, [f"{new_rel}/package.json"])
     assert any(dep in p and field in p for p in problems), (label, problems)
+
+
+def test_r4_duplicate_manifest_keys_rejected_and_null_scripts_safe(tmp_path: Path) -> None:
+    """Duplicate JSON keys in package.json fail closed; `"scripts": null` does not crash."""
+    new_rel = "packages/new-sdk"
+    ws = _materialize_isolated_workspace(tmp_path, "r4-manifest-edge", extra_layers={new_rel: 3})
+    member = _add_member(
+        ws,
+        new_rel,
+        pkg_name="@secure-home/new-sdk",
+        tsconfig={"extends": "@secure-home/tsconfig/test"},
+        tsconfig_build={"extends": "@secure-home/tsconfig/library"},
+    )
+    manifest = member / "package.json"
+    manifest.write_text(
+        "{\n"
+        '  "name": "@secure-home/new-sdk",\n'
+        '  "private": true,\n'
+        '  "dependencies": { "typescript": "catalog:" },\n'
+        '  "dependencies": {},\n'
+        '  "scripts": null\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    dep_problems = _compiler_runtime_dependency_problems(ws, [f"{new_rel}/package.json"])
+    assert any("duplicate JSON key: 'dependencies'" in p for p in dep_problems), dep_problems
+
+    # Clean manifest with `"scripts": null` is handled cleanly by `_compiler_commands`.
+    manifest.write_text(
+        json.dumps({"name": "@secure-home/new-sdk", "private": True, "scripts": None}, indent=2)
+        + "\n",
+        encoding="utf-8",
+    )
+    assert _compiler_commands(ws, [f"{new_rel}/package.json"]) == {}
 
 
 # --- R5: Existing baseline regressions remain DETECTED & REJECTED -----------
