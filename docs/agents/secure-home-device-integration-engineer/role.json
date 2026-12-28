@@ -1,0 +1,5 @@
+{
+  "schema": "agent-control-role/v1",
+  "description": "Build and verify offline Home Assistant adapters, household topology/state ingestion, and future bound-approval action-gateway mediation without live device actuation.",
+  "skills": ["secure-home-workspace-gates"]
+}

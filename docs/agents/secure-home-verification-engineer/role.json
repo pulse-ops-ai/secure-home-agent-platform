@@ -1,0 +1,5 @@
+{
+  "schema": "agent-control-role/v1",
+  "description": "Perform independent architectural, security, conformance, and proof-quality verification across Secure Home code, adapters, policies, knowledge, and OpenSpec changes.",
+  "skills": ["secure-home-workspace-gates"]
+}

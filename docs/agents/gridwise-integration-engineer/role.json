@@ -1,0 +1,5 @@
+{
+  "schema": "agent-control-role/v1",
+  "description": "Maintain Secure Home's upstream Gridwise energy-intelligence consumer boundary, typed signal contracts, and household energy-semantics knowledge boundaries.",
+  "skills": ["secure-home-workspace-gates"]
+}

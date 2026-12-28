@@ -163,7 +163,8 @@ check_index docs/operations/INDEX.md
 # 3. Directories must explain themselves
 #
 # Rule: every directory needs a README.md (or an INDEX.md, for indexed
-# folders), EXCEPT a pure grouping directory — one that holds only
+# folders, or SKILL.md for canonical portable skill bundles under
+# docs/skills/*/), EXCEPT a pure grouping directory — one that holds only
 # subdirectories and no files of its own. A package's source and test trees are
 # excluded: they are code, and the package's own README already covers them.
 # (The repository-level tests/ directory is NOT excluded — it documents the
@@ -181,6 +182,10 @@ for root in $SCAN_ROOTS; do
     case "$dir" in */src|*/src/*|*/tests|*/tests/*) continue ;; esac
     [ -f "$dir/README.md" ] && continue
     [ -f "$dir/INDEX.md" ] && continue
+    # Canonical portable skill bundles under docs/skills/<id>/ are strictly
+    # validated by `agent-control` (ACP-AGI-2), which forbids extra README.md
+    # files inside a skill bundle; SKILL.md is the bundle's self-description.
+    case "$dir" in docs/skills/*) [ -f "$dir/SKILL.md" ] && continue ;; esac
     # A pure grouping directory holds no files of its own.
     if [ -z "$(find "$dir" -maxdepth 1 -type f -print -quit)" ] \
        && [ -n "$(find "$dir" -mindepth 1 -maxdepth 1 -type d -print -quit)" ]; then
