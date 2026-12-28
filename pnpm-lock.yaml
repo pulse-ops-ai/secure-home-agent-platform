@@ -484,6 +484,9 @@ importers:
       '@secure-home/errors':
         specifier: workspace:*
         version: link:../../packages/errors
+      '@secure-home/events':
+        specifier: workspace:*
+        version: link:../../packages/events
       '@secure-home/logging':
         specifier: workspace:*
         version: link:../../packages/logging
