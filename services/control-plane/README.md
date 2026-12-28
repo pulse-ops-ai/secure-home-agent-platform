@@ -46,7 +46,7 @@ Household control plane.
 | Household State | `src/household-state/` | Default honest `unavailable` placeholder (`UnconfiguredHouseholdStateBoundary`) plus opt-in topology-backed read-only garage-door state service (`GarageDoorStateService`, `TopologyBackedHouseholdStateBoundary`, `HouseholdStateModule.forLiveAdapter`) and offline executable demo (issues #26, #31) |
 | Home Assistant Read-Only Client (Offline) | `src/home-assistant/` | Strictly isolated offline read-only WebSocket client, opaque `HomeAssistantCredentialBox`, non-admin registry reads (`list_for_display`), and canonical `GarageDoorStateOutcome` normalizer (issue #29); not wired into default bootstrap until U10 / issue #15 |
 | Authorization Port | `src/authorization/` | Separate module; PDP request excludes payloads/commands; `FailClosedAuthorizationPort` denies and audits every denial |
-| Audit Port | `src/audit/` | Separate contract from logging; `InMemoryAuditPort` explicitly marked `ephemeral_bootstrap_memory` until U11 |
+| Audit & Outage Buffering | `src/audit/` | Separate contract from logging; backward-compatible `InMemoryAuditPort` plus typed `@secure-home/events` builders, redaction-by-construction, causal correlation traces, and fail-closed local outage-buffered sink (`BufferedHouseholdAuditSink`) until U11 (issue #34) |
 | Household Topology | `src/topology/` | Strict Zod canonical topology schema, mandatory sensitivity floors, zero-fuzzy deterministic resolver, and offline substrate registry drift detection (issue #30) |
 
 ### Household Topology (`src/topology/`)
@@ -179,6 +179,38 @@ decisions):
 
 See [`src/identity/README.md`](src/identity/README.md) for details and
 [`openspec/changes/caller-authentication/`](../../openspec/changes/caller-authentication/proposal.md)
+for the governing specification and assurance plan.
+
+### Typed Household Audit Events & Outage Buffering (`src/audit/`)
+
+The typed household audit module (GitHub issue #34) provides contract-validated
+audit event construction, end-to-end correlation/causation tracing,
+redaction-by-construction, and a local VPS-outage buffering boundary backed by
+pure in-memory/test adapters (no database or persistence toolkit — U11 remains
+open):
+
+- **Typed builders & traces (`audit-events.ts`):** Builds and validates every
+  `HouseholdAuditEvent` variant from `@secure-home/events`
+  (`household.authn.succeeded`, `household.authn.failed`,
+  `household.authz.decided`, `household.authz.binding_failure`,
+  `household.state.read`, `household.degraded.refused`) with injectable UTC
+  clocks, monotonic unique event IDs, explicit `principal` and
+  `agent_provenance` attribution, and causal `causation_id` trace chaining.
+- **Redaction by construction (`audit-redaction.ts`):** Uses explicit
+  allowlisted field picking, prototype-pollution key rejection (`__proto__`,
+  `constructor`, `prototype`), and linear-time secret/credential/cookie/URL/
+  prompt scrubbing layered over `@secure-home/logging` before validation and
+  emission.
+- **Sink boundary & local outage buffer (`audit-sink.ts`):** Defines
+  `HouseholdAuditSink` and `LocalAuditBuffer` ports with
+  `InMemoryHouseholdAuditSink`, bounded FIFO `InMemoryAuditBuffer`, and
+  `BufferedHouseholdAuditSink`. Primary outages buffer locally with explicit
+  `audit.buffered` warning signaling (ADR-0009), replay in FIFO order without
+  duplication on recovery (`flushBuffer()` / `drainTo()`), and fail closed with
+  `AuditBufferOverflowError` when full (zero silent drops).
+
+See [`src/audit/README.md`](src/audit/README.md) for API usage and
+[`openspec/changes/typed-audit-events/`](../../openspec/changes/typed-audit-events/proposal.md)
 for the governing specification and assurance plan.
 
 ## What does not belong here
