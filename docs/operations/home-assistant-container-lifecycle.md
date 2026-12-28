@@ -96,10 +96,14 @@ updating any descriptor:
 # Inspect the multi-arch manifest index and extract the linux/arm64 digest:
 docker buildx imagetools inspect "ghcr.io/home-assistant/home-assistant:<HA_RELEASE_TAG>"
 
-# Alternative using standard Docker CLI after pulling the release tag explicitly
-# for linux/arm64 (record the resulting RepoDigests sha256 value):
+# Alternative querying the OCI registry manifest index directly via standard Docker CLI
+# (no image pull required; extracts the linux/arm64 manifest digest from .manifests[]):
 # docker manifest inspect "ghcr.io/home-assistant/home-assistant:<HA_RELEASE_TAG>" \
 #   | jq -r '.manifests[] | select(.platform.os=="linux" and .platform.architecture=="arm64") | .digest'
+#
+# Or, after pulling explicitly for linux/arm64, inspect the local image's RepoDigests:
+# docker pull --platform linux/arm64 "ghcr.io/home-assistant/home-assistant:<HA_RELEASE_TAG>"
+# docker image inspect --format '{{index .RepoDigests 0}}' "ghcr.io/home-assistant/home-assistant:<HA_RELEASE_TAG>"
 ```
 
 Record three non-secret provenance facts alongside every pin bump (and in
@@ -202,8 +206,9 @@ Track 3 Pi baseline (`docs/operations/pi-deployment-baseline.md`).
 | `/var/lib/home-assistant` | NVMe (`ext4`, `noatime`) | `root:root` | `0750` | Parent root for Home Assistant runtime state | No | **NEVER** |
 | `/var/lib/home-assistant/config` | NVMe (`ext4`, `noatime`) | `root:root` | `0700` | Live household `configuration.yaml`, `automations.yaml`, `secrets.yaml`, `.storage/` (`auth`, config entries, registries), `home-assistant_v2.db` SQLite recorder | **Yes (`/config`, RW)** | **NEVER** |
 | `/var/lib/home-assistant/backups` | NVMe (`ext4`, `noatime`) | `root:root` | `0700` | Short-lived root-only staging directory for SQLite snapshots and `age`/`gpg` encryption before off-host transfer | **NEVER** | **NEVER** |
+| `/opt/secure-home/home-assistant` | NVMe (`ext4`, `noatime`) | `root:root` | `0750` | Operator-staged copy of reviewed `deploy/home-assistant/` (`docker-compose.yml` and non-secret `.env` image digest pin) once Tier (b)/(c) authorized | **NEVER** | **NEVER** |
 | `/var/lib/secure-home/*` | NVMe (`ext4`, `noatime`) | `secure-home:secure-home` | `0700` | Household OpenFGA SQLite DB, local audit buffer, Secure Home backup staging | **NEVER** | Stage B control plane / OpenFGA only (never B4 runners) |
-| `/opt/secure-home/*` | NVMe (`ext4`, `noatime`) | `root:secure-home` | `0750` | Reviewed Secure Home configs, `.fga` model pins, provenance manifest | **NEVER** | Stage B control plane (RO) |
+| `/opt/secure-home/config` | NVMe (`ext4`, `noatime`) | `root:secure-home` | `0750` | Reviewed Secure Home configs, `.fga` model pins, public backup recipient key (and `/opt/secure-home/provenance.json`) | **NEVER** | Stage B control plane (RO) |
 | `/run/secure-home/secrets` | Dedicated `noswap` `tmpfs` | `secure-home:secure-home` | `0700` | Stage B `0400` credential files (`ha_read_token`, `openfga_client_key`, `openfga_authn_config.yaml`) | **NEVER** | Stage B credential-holding containers only (never B4 runners) |
 | `/var/run/docker.sock` | Host socket | `root:docker` | `0660` | Docker Engine control socket | **NEVER** | **NEVER** |
 
@@ -211,9 +216,9 @@ Idempotent Stage A directory creation (operator-executed only after Tier c
 authorization):
 
 ```sh
-sudo install -d -o root -g root -m 0750 /var/lib/home-assistant
+sudo install -d -o root -g root -m 0750 /var/lib/home-assistant /opt/secure-home/home-assistant
 sudo install -d -o root -g root -m 0700 /var/lib/home-assistant/config /var/lib/home-assistant/backups
-stat -c '%a %U:%G %n' /var/lib/home-assistant /var/lib/home-assistant/config /var/lib/home-assistant/backups
+stat -c '%a %U:%G %n' /var/lib/home-assistant /var/lib/home-assistant/config /var/lib/home-assistant/backups /opt/secure-home/home-assistant
 ```
 
 **Hard Git hygiene rule:** Nothing inside `/var/lib/home-assistant/config` ever
@@ -242,8 +247,8 @@ If `MemoryLimit=false` (or the fourth column of `/proc/cgroups` for `memory` is
 authorized Stage A maintenance window:
 
 ```sh
-# 1. Back up the current boot cmdline first:
-sudo cp -a /boot/firmware/cmdline.txt /boot/firmware/cmdline.txt.bak
+# 1. Back up the current boot cmdline first (plain `cp` — /boot/firmware is FAT32/vfat, so `cp -a` fails/warns preserving POSIX ownership):
+sudo cp /boot/firmware/cmdline.txt /boot/firmware/cmdline.txt.bak
 
 # 2. Inspect existing line (CRITICAL: /boot/firmware/cmdline.txt MUST remain ONE single line):
 cat /boot/firmware/cmdline.txt
@@ -484,6 +489,13 @@ iifname $TAILSCALE_IFACE ip saddr $TAILSCALE_CGNAT tcp dport $HA_HTTP_PORT \
 iifname $LAN_IFACE ip saddr $LAN_SUBNET udp dport { $MDNS_UDP, $SSDP_UDP } accept \
   comment "Stage A: LAN-only mDNS and SSDP device discovery (IPv4)"
 
+# Optional active-SSDP M-SEARCH reply rule (enable ONLY if active SSDP devices
+# fail discovery and `nft-input-drop` logs dropped LAN replies from sport 1900):
+# Linux conntrack `established,related` does NOT match unicast UDP replies to an
+# outbound multicast SSDP M-SEARCH (239.255.255.250:1900). Keep strictly $LAN_IFACE.
+# iifname $LAN_IFACE ip saddr $LAN_SUBNET udp sport $SSDP_UDP accept \
+#   comment "Optional: LAN-only unicast replies to outbound SSDP M-SEARCH"
+
 # Optional IPv6 link-local mDNS for HomeKit / Matter / Thread devices on $LAN_IFACE only:
 iifname $LAN_IFACE ip6 saddr fe80::/10 udp dport $MDNS_UDP accept \
   comment "Stage A: LAN-only link-local IPv6 mDNS discovery"
@@ -620,11 +632,21 @@ key encryption:
 
 ### 10.2 Consistent SQLite capture and on-host encryption procedure
 
+**Execution prerequisites:**
+
+- **Privileges:** Run both backup methods as **`root`** (via `sudo` or a root
+  `systemd` timer) so the script can read `0700 root:root`
+  `/var/lib/home-assistant/config` and stage files in `0700 root:root`
+  `/var/lib/home-assistant/backups`.
+- **Host packages:** Requires `age` (or `gpg`), `zstd`, `sqlite3`, and `jq`
+  (`sqlite3` and `jq` are installed by the Track 3 baseline; install `age` and
+  `zstd` with `sudo apt-get install -y --no-install-recommends age zstd`).
+
 **Never `tar` or `cp` a live `home-assistant_v2.db` while Home Assistant holds
 open SQLite WAL descriptors.** Choose one of two consistent methods:
 
 - **Method A — Cold-consistent capture (recommended for pre-upgrade and
-  scheduled maintenance windows; ~10–20 s local pause):**
+  scheduled maintenance windows; ~10–20 s local pause; run as `root`):**
 
   ```sh
   set -euo pipefail
@@ -640,14 +662,28 @@ open SQLite WAL descriptors.** Choose one of two consistent methods:
   # 1. Stop Home Assistant cleanly (honors stop_grace_period: 60s for WAL flush):
   docker compose -f /opt/secure-home/home-assistant/docker-compose.yml stop home-assistant
 
-  # 2. Verify SQLite recorder integrity before archiving:
+  # 2. Verify SQLite recorder integrity before archiving (fail closed: sqlite3 exits 0 even
+  #    on corruption; leave HA stopped on failure to avoid further writes to a damaged DB):
   if [ -f /var/lib/home-assistant/config/home-assistant_v2.db ]; then
-    sqlite3 -readonly /var/lib/home-assistant/config/home-assistant_v2.db 'PRAGMA integrity_check;'
+    INTEGRITY="$(sqlite3 -readonly /var/lib/home-assistant/config/home-assistant_v2.db 'PRAGMA integrity_check;')"
+    if [ "$INTEGRITY" != "ok" ]; then
+      echo "SQLite integrity_check failed: ${INTEGRITY}" >&2
+      exit 1
+    fi
   fi
 
-  # 3. Record exact running OCI image digest alongside the backup (required for safe restore/rollback):
-  DIGEST="$(docker inspect --format '{{.Image}} {{index .RepoDigests 0}}' home-assistant 2>/dev/null || echo unknown)"
-  jq -n --arg ts "$TS" --arg digest "$DIGEST" '{timestamp_utc: $ts, image_provenance: $digest}' > "$MANIFEST"
+  # 3. Record exact running OCI image provenance alongside the backup (fail closed:
+  #    query container .Config.Image/.Image, then image .RepoDigests — never suppress errors):
+  CONFIGURED_IMAGE="$(docker inspect --format '{{.Config.Image}}' home-assistant)"
+  IMAGE_ID="$(docker inspect --format '{{.Image}}' home-assistant)"
+  REPO_DIGEST="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE_ID")"
+  jq -n \
+    --arg ts "$TS" \
+    --arg configured_image "$CONFIGURED_IMAGE" \
+    --arg image_id "$IMAGE_ID" \
+    --arg repo_digest "$REPO_DIGEST" \
+    '{timestamp_utc: $ts, configured_image: $configured_image, image_id: $image_id, repo_digest: $repo_digest}' \
+    > "$MANIFEST"
 
   # 4. Create compressed archive excluding transient logs/caches, then restart HA immediately:
   tar --zstd -cf "$ARCHIVE_PLAIN" \
@@ -659,19 +695,32 @@ open SQLite WAL descriptors.** Choose one of two consistent methods:
 
   docker compose -f /opt/secure-home/home-assistant/docker-compose.yml start home-assistant
 
-  # 5. Encrypt with off-Pi public age recipient key and immediately remove plaintext archive:
+  # 5. Encrypt with off-Pi public age recipient key, remove plaintext archive, and hash basenames
+  #    so `sha256sum -c ha-config-<TS>.sha256` works cleanly on off-host/workstation directories:
   age -r "$(cat /opt/secure-home/config/backup-age-recipient.pub)" -o "$ARCHIVE_ENC" "$ARCHIVE_PLAIN"
   rm -f "$ARCHIVE_PLAIN"
-  sha256sum "$ARCHIVE_ENC" "$MANIFEST" > "${STAGE}/ha-config-${TS}.sha256"
+  (cd "$STAGE" && sha256sum "$(basename "$ARCHIVE_ENC")" "$(basename "$MANIFEST")" > "ha-config-${TS}.sha256")
   ```
 
 - **Method B — Online zero-downtime consistent capture (daily automated
-  snapshots):** Snapshot `home-assistant_v2.db` first via
-  `sqlite3 /var/lib/home-assistant/config/home-assistant_v2.db ".backup '${STAGE}/home-assistant_v2.db'"`
-  (verifying `PRAGMA integrity_check;` on the copy), archive `/var/lib/home-assistant/config`
-  with `--exclude='home-assistant_v2.db*'` alongside the consistent SQLite
-  backup file, encrypt immediately with `age`, and remove all plaintext staging
-  files.
+  snapshots; run as `root`):**
+  1. Create a temporary staging tree (`WORK="$(mktemp -d "${STAGE}/.work.${TS}.XXXXXX")"`,
+     cleaned up unconditionally in the `EXIT` trap) containing `config/`.
+  2. Copy `/var/lib/home-assistant/config` into `${WORK}/config` excluding live
+     SQLite files (`home-assistant_v2.db*`) and transient logs/caches
+     (`home-assistant.log*`, `OZW_Log.txt`, `tts/*`, `deps/*`).
+  3. Capture a consistent online SQLite snapshot directly at the canonical
+     member path **`${WORK}/config/home-assistant_v2.db`** via
+     `sqlite3 /var/lib/home-assistant/config/home-assistant_v2.db ".backup '${WORK}/config/home-assistant_v2.db'"`,
+     and fail closed unless
+     `sqlite3 -readonly "${WORK}/config/home-assistant_v2.db" 'PRAGMA integrity_check;'`
+     returns exact `"ok"`.
+  4. Archive `-C "$WORK" config` (so the archive member path is identically
+     `config/home-assistant_v2.db` and restores cleanly with §11's
+     `tar --zstd -xf - -C /var/lib/home-assistant`), write the identical
+     fail-closed `ha-config-${TS}.manifest.json` (`configured_image`,
+     `image_id`, `repo_digest`), encrypt with `age`, hash basenames inside
+     `$STAGE`, and remove all plaintext staging files.
 
 ### 10.3 Off-host retention and verification cadence
 
@@ -718,9 +767,9 @@ open SQLite WAL descriptors.** Choose one of two consistent methods:
 3. **Decrypt and restore the verified off-host backup:**
    - On the **operator workstation** (never copying the private decryption key
      onto the Pi!), verify `sha256sum -c ha-config-<TS>.sha256`, inspect
-     `ha-config-<TS>.manifest.json` to read the **exact pinned `linux/arm64`
-     SHA-256 digest** matching that backup, and stream-decrypt over SSH into
-     `/var/lib/home-assistant/`:
+     `ha-config-<TS>.manifest.json` (`repo_digest` and `configured_image`) to
+     read the **exact pinned `linux/arm64` SHA-256 digest** matching that
+     backup, and stream-decrypt over SSH into `/var/lib/home-assistant/`:
 
      ```sh
      # Run on the OPERATOR WORKSTATION (private age key never touches the Pi):
@@ -729,20 +778,29 @@ open SQLite WAL descriptors.** Choose one of two consistent methods:
            'sudo tar --zstd -xf - -C /var/lib/home-assistant'
      ```
 
-   - On the Pi, verify ownership, permissions, and SQLite integrity before
-     starting the container:
+   - On the Pi, verify ownership, permissions, and fail-closed SQLite
+     integrity before starting the container:
 
      ```sh
      sudo chmod 0700 /var/lib/home-assistant/config
-     sudo sqlite3 -readonly /var/lib/home-assistant/config/home-assistant_v2.db 'PRAGMA integrity_check;'
-     # Expect: ok
+     if [ -f /var/lib/home-assistant/config/home-assistant_v2.db ]; then
+       INTEGRITY="$(sudo sqlite3 -readonly /var/lib/home-assistant/config/home-assistant_v2.db 'PRAGMA integrity_check;')"
+       if [ "$INTEGRITY" != "ok" ]; then
+         echo "Restored SQLite integrity_check failed: ${INTEGRITY}" >&2
+         exit 1
+       fi
+     fi
      ```
 
-4. **Pull the exact matching pinned `linux/arm64` digest and start container:**
-   - Set `HA_IMAGE_DIGEST` to the exact digest recorded in
-     `ha-config-<TS>.manifest.json` (never a newer floating tag — avoids
+4. **Stage the reviewed descriptor, pull the exact matching pinned `linux/arm64` digest, and start container:**
+   - Stage the reviewed `deploy/home-assistant/` descriptor into
+     `/opt/secure-home/home-assistant/` (`docker-compose.yml` and non-secret
+     `.env`, `0750 root:root`), setting `HA_IMAGE_DIGEST` to the exact
+     `sha256` hex digest recorded in `ha-config-<TS>.manifest.json`'s
+     `repo_digest` / `configured_image` (never a newer floating tag — avoids
      unexpected schema migration during disaster recovery!).
-   - Run `docker compose up -d` (operator-executed only).
+   - Run `docker compose -f /opt/secure-home/home-assistant/docker-compose.yml up -d`
+     (operator-executed only).
 5. **Re-attach any USB radio hardware (if used):**
    - Plug coordinator(s) in (confirming `ModemManager.service` is `masked`),
      check `/dev/serial/by-id/`, update the Compose `devices:` path if
@@ -819,12 +877,13 @@ open SQLite WAL descriptors.** Choose one of two consistent methods:
    sudo install -d -o root -g root -m 0700 /var/lib/home-assistant/config
    ```
 
-3. **Restore the exact pre-upgrade backup snapshot** (§11 step 3) and verify
-   `sqlite3 -readonly /var/lib/home-assistant/config/home-assistant_v2.db 'PRAGMA integrity_check;'`
-   returns `ok`.
-4. **Revert `HA_IMAGE_DIGEST` to the exact pre-upgrade `linux/arm64` SHA-256
-   digest** recorded in `ha-config-<TS>.manifest.json`.
-5. **Start the container (`docker compose up -d`)** and verify `healthy` status,
+3. **Restore the exact pre-upgrade backup snapshot** (§11 step 3) and enforce
+   the same fail-closed `[ "$INTEGRITY" = "ok" ]` check on
+   `sqlite3 -readonly /var/lib/home-assistant/config/home-assistant_v2.db 'PRAGMA integrity_check;'`.
+4. **Revert `HA_IMAGE_DIGEST` in `/opt/secure-home/home-assistant/` to the exact
+   pre-upgrade `linux/arm64` SHA-256 digest** recorded in
+   `ha-config-<TS>.manifest.json` (`repo_digest` / `configured_image`).
+5. **Start the container (`docker compose -f /opt/secure-home/home-assistant/docker-compose.yml up -d`)** and verify `healthy` status,
    owner login, entity availability, and clean logs. Delete
    `/var/lib/home-assistant/config.failed.<TS>` only after confirming stable
    operation and capturing any needed root-cause notes.
@@ -901,7 +960,7 @@ sudo nft -c -f /etc/nftables.conf && sudo nft -f /etc/nftables.conf
 |---|---|---|
 | `docker info` shows `MemoryLimit=false` or Compose warns about memory limits | `/boot/firmware/cmdline.txt` lacks `cgroup_enable=memory cgroup_memory=1` or host has not rebooted | Follow §4.1, ensure `/boot/firmware/cmdline.txt` stays a single line, reboot, and re-verify before launching HA. |
 | Container fails to start after `cap_drop: [ALL]` | Pinned `s6-overlay` image version needs an additional non-privileged init capability | Inspect `docker logs home-assistant` for exact `EPERM` syscall, verify against §8 forbidden capability list (never add `SYS_ADMIN`/`privileged: true`), and record the verified minimal `cap_add` set in `deploy/home-assistant/README.md`. |
-| LAN devices (HomeKit/Matter/Kasa/mDNS) are not discovered | `nftables` dropped `5353/udp` or `1900/udp`, wrong `$LAN_SUBNET`, or `avahi-daemon` conflict | Inspect `journalctl -k | grep nft-input-drop`, verify `$LAN_SUBNET` and `$LAN_IFACE` in `/etc/nftables.conf`, and check `ss -ulnp | grep 5353`. |
+| LAN devices (HomeKit/Matter/Kasa/mDNS/SSDP) are not discovered | `nftables` dropped `5353/udp`, `1900/udp`, or unicast replies to outbound multicast SSDP `M-SEARCH` (`sport 1900`), wrong `$LAN_SUBNET`, or `avahi-daemon` conflict | Inspect `journalctl -k | grep nft-input-drop`, verify `$LAN_SUBNET` and `$LAN_IFACE` in `/etc/nftables.conf`, check `ss -ulnp | grep 5353`, and enable the optional LAN-only `udp sport $SSDP_UDP` rule in §7.2 if SSDP replies are dropped. |
 | USB Zigbee/Z-Wave stick disconnects or fails to open | `ModemManager.service` is active or device mapped via volatile `/dev/ttyUSB0` | Mask `ModemManager.service` (§9.2), switch to `/dev/serial/by-id/...`, and use a short shielded USB 2.0 extension cable. |
 | `home-assistant_v2.db` reports corruption after upgrade/rollback or crash | `SIGKILL` occurred mid-WAL-flush or image digest was downgraded without snapshot restore | Never downgrade without snapshot restore (§12.2–§12.3); confirm `stop_grace_period: 60s`, restore the verified pre-upgrade backup, and run `PRAGMA integrity_check;`. |
 
