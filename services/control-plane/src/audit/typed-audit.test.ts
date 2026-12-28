@@ -1165,8 +1165,16 @@ describe('adversarial redaction-by-construction & prototype safety (Issue #34)',
     ])
   })
 
-  it('prevents polynomial ReDoS on adversarial URL, path, and prompt inputs (B1)', () => {
-    const hostileInputs = ['(/'.repeat(10_000), '(https://'.repeat(5_000), 'prompt'.repeat(5_000)]
+  it('prevents polynomial ReDoS on adversarial URL, path, PEM, and prompt inputs (B1, R1, R2)', () => {
+    const pemPrefix = ['-----BEGIN', ' '].join('')
+    const hostileInputs = [
+      '(/'.repeat(10_000),
+      '(https://'.repeat(5_000),
+      'https://'.repeat(10_000),
+      'a://'.repeat(10_000),
+      pemPrefix.repeat(10_000),
+      'prompt'.repeat(5_000),
+    ]
 
     for (const input of hostileInputs) {
       const startMs = Date.now()
@@ -1250,16 +1258,24 @@ describe('adversarial redaction-by-construction & prototype safety (Issue #34)',
       ),
     ).toBe(false)
 
-    // 2. Colon/equals-prefixed scheme URL and path queries
+    // 2. Colon/equals-prefixed scheme URL, combined userinfo+query URL, IPv6 URL, and path queries
     const colonUrl = `ha:https://ha.local:8123/api/states?code=${sentinels.rawSentinel}`
+    const combinedUserinfoQueryUrl = `url=https://ha-user:${sentinels.rawSentinel}@ha.local:8123/api/states?code=${sentinels.rawSentinel}`
+    const ipv6QueryUrl = `https://[::1]:8123/api/states?code=${sentinels.rawSentinel}`
     const equalsPath = `endpoint=/api/states?code=${sentinels.rawSentinel}`
-    for (const candidate of [colonUrl, equalsPath]) {
+    for (const candidate of [colonUrl, combinedUserinfoQueryUrl, ipv6QueryUrl, equalsPath]) {
       expect(containsForbiddenAuditSecret(candidate)).toBe(true)
       const scrubbed = redactAuditText(candidate)
       expect(scrubbed).not.toContain(sentinels.rawSentinel)
+      expect(scrubbed).not.toContain('ha-user:')
+      expect(scrubbed).not.toContain('code=')
       expect(containsForbiddenAuditSecret(scrubbed)).toBe(false)
       expect(redactAuditText(scrubbed)).toBe(scrubbed)
     }
+    expect(redactAuditText(combinedUserinfoQueryUrl)).toBe(
+      `url=https://${REDACTED_VALUE}@ha.local:8123/api/states`,
+    )
+    expect(redactAuditText(ipv6QueryUrl)).toBe('https://[::1]:8123/api/states')
 
     // 3. Full PEM private key block AND truncated PEM block (entire base64 body scrubbed)
     const fullPem = `prefix ${sentinels.pemHeader}\n${pemBody}\n${pemFooter} suffix`

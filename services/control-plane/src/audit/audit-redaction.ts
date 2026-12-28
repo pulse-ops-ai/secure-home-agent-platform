@@ -116,13 +116,16 @@ function findPemMarker(text: string, prefix: string, fromIndex: number): [number
       return null
     }
     const labelStart = start + prefix.length
-    const suffixIdx = text.indexOf(PEM_PRIVATE_KEY_SUFFIX, labelStart)
-    if (suffixIdx === -1) {
-      return null
-    }
-    const label = text.slice(labelStart, suffixIdx)
-    if (isPemLabelSegment(label)) {
-      return [start, suffixIdx + PEM_PRIVATE_KEY_SUFFIX.length]
+    const windowEnd = Math.min(
+      text.length,
+      labelStart + MAX_PEM_LABEL_LENGTH + PEM_PRIVATE_KEY_SUFFIX.length,
+    )
+    const relSuffixIdx = text.slice(labelStart, windowEnd).indexOf(PEM_PRIVATE_KEY_SUFFIX)
+    if (relSuffixIdx !== -1) {
+      const label = text.slice(labelStart, labelStart + relSuffixIdx)
+      if (isPemLabelSegment(label)) {
+        return [start, labelStart + relSuffixIdx + PEM_PRIVATE_KEY_SUFFIX.length]
+      }
     }
     cursor = labelStart
   }
@@ -190,11 +193,127 @@ const KNOWN_SECRET_PREFIX_RE = new RegExp(
   'g',
 )
 
-// Disjoint O(n) URL and path query patterns: lookbehind delimiters are excluded
-// from the repeated body class so adversarial inputs like `"(/".repeat(10_000)`
-// and `"(https://".repeat(5_000)` execute in linear time.
-const SCHEME_URL_QUERY_RE = /(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/[^\s([{"'`?#]+)\?([^\s#]+)/gi
+// Disjoint O(n) path query regex: lookbehind delimiters are excluded from the
+// repeated body class so adversarial inputs like `"(/".repeat(10_000)` execute
+// in linear time. Scheme URL queries use a dedicated single-pass O(n) indexOf
+// scanner below so `"https://".repeat(10_000)`, IPv6 literals, and
+// `[REDACTED]@host` userinfo URLs are all handled without regex backtracking.
 const PATH_QUERY_RE = /(?<=^|[\s([{"'`=:,])(\/[^\s([{"'`=:,?#]*)\?([^\s#]+)/g
+
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+}
+
+function isUrlSchemeChar(code: number): boolean {
+  return (
+    isAsciiAlpha(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 43 || // '+'
+    code === 45 || // '-'
+    code === 46 // '.'
+  )
+}
+
+function isWhitespaceCode(code: number): boolean {
+  return code <= 32 || code === 160 || code === 0xfeff
+}
+
+function isSchemeUrlBodyStopChar(code: number): boolean {
+  // Stops on whitespace, ?, #, (, ), {, }, ", ', ` while allowing `[` and `]`
+  // so both `[REDACTED]@host` and IPv6 `[::1]:8123` URLs are matched cleanly.
+  return (
+    isWhitespaceCode(code) ||
+    code === 63 || // '?'
+    code === 35 || // '#'
+    code === 40 || // '('
+    code === 41 || // ')'
+    code === 123 || // '{'
+    code === 125 || // '}'
+    code === 34 || // '"'
+    code === 39 || // "'"
+    code === 96 // '`'
+  )
+}
+
+function hasValidPrecedingUrlScheme(text: string, sepIndex: number): boolean {
+  let schemeStart = sepIndex
+  while (schemeStart > 0 && isUrlSchemeChar(text.charCodeAt(schemeStart - 1))) {
+    schemeStart -= 1
+  }
+  return schemeStart < sepIndex && isAsciiAlpha(text.charCodeAt(schemeStart))
+}
+
+function scanNextSchemeUrlQuery(
+  text: string,
+  fromIndex: number,
+): { readonly queryStart: number; readonly queryEnd: number } | null {
+  let searchCursor = fromIndex
+  while (searchCursor < text.length) {
+    const sep = text.indexOf('://', searchCursor)
+    if (sep === -1) {
+      return null
+    }
+    const bodyStart = sep + 3
+    if (!hasValidPrecedingUrlScheme(text, sep)) {
+      searchCursor = bodyStart
+      continue
+    }
+
+    let bodyEnd = bodyStart
+    while (bodyEnd < text.length && !isSchemeUrlBodyStopChar(text.charCodeAt(bodyEnd))) {
+      bodyEnd += 1
+    }
+
+    if (bodyEnd > bodyStart && bodyEnd < text.length && text.charCodeAt(bodyEnd) === 63) {
+      let queryEnd = bodyEnd + 1
+      while (
+        queryEnd < text.length &&
+        !isWhitespaceCode(text.charCodeAt(queryEnd)) &&
+        text.charCodeAt(queryEnd) !== 35
+      ) {
+        queryEnd += 1
+      }
+      if (queryEnd > bodyEnd + 1) {
+        return { queryStart: bodyEnd, queryEnd }
+      }
+      searchCursor = queryEnd
+      continue
+    }
+
+    searchCursor = Math.max(bodyEnd, bodyStart)
+  }
+  return null
+}
+
+function containsSchemeUrlQuery(text: string): boolean {
+  return scanNextSchemeUrlQuery(text, 0) !== null
+}
+
+function scrubSchemeUrlQueries(text: string): string {
+  let outCursor = 0
+  let searchCursor = 0
+  let out = ''
+  let changed = false
+
+  while (searchCursor < text.length) {
+    const found = scanNextSchemeUrlQuery(text, searchCursor)
+    if (found === null) {
+      if (!changed) {
+        return text
+      }
+      out += text.slice(outCursor)
+      return out
+    }
+    changed = true
+    const queryText = text.slice(found.queryStart + 1, found.queryEnd)
+    out += text.slice(outCursor, found.queryStart)
+    out += preserveTrailingDelimiters(queryText)
+    outCursor = found.queryEnd
+    searchCursor = found.queryEnd
+  }
+
+  return changed ? out : text
+}
 
 const URL_USERINFO_CHECK_RE = /(?<![A-Za-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/([^/\s?#]+)@/gi
 const BARE_QUERY_CHECK_RE = /(?<=^|[\s([{"'`])\?([A-Za-z0-9_.-]+=[^\s#]+)/g
@@ -323,13 +442,11 @@ export function stripControlCharacters(text: string): string {
 export function redactAuditText(text: string): string {
   const withoutPem = redactPemPrivateKeyBlocks(text)
   const normalized = withoutPem.replace(CONTROL_CHAR_RE, ' ')
-  const scrubbed = redactSensitiveText(normalized)
+  const baseScrubbed = redactSensitiveText(normalized)
     .replace(REDACTED_DOUBLE_BRACKET_RE, REDACTED_VALUE)
     .replace(AUTH_DOUBLE_REDACTED_RE, `$1${REDACTED_VALUE}`)
-    .replace(
-      SCHEME_URL_QUERY_RE,
-      (_match, base: string, query: string) => `${base}${preserveTrailingDelimiters(query)}`,
-    )
+
+  const scrubbed = scrubSchemeUrlQueries(baseScrubbed)
     .replace(
       PATH_QUERY_RE,
       (_match, base: string, query: string) => `${base}${preserveTrailingDelimiters(query)}`,
@@ -388,8 +505,7 @@ export function containsForbiddenAuditSecret(text: string): boolean {
     return true
   }
 
-  SCHEME_URL_QUERY_RE.lastIndex = 0
-  if (SCHEME_URL_QUERY_RE.test(text)) {
+  if (containsSchemeUrlQuery(text)) {
     return true
   }
 
