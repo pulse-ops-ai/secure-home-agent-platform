@@ -206,6 +206,7 @@ action in its own change.
 | [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md) | Place runner-control by workload class — household control on the Pi, coding execution off it | **Proposed** | [`services/runner-control/`](../../services/runner-control/), [`deploy/`](../../deploy/) | [U4](../architecture/unresolved-decisions.md#u4) — runner-control placement (issue #9) |
 | [ADR-0025](ADR-0025-select-home-assistant-credential-strategy.md) | Select Home Assistant credential strategy | **Proposed** | [`services/control-plane/`](../../services/control-plane/), [`deploy/`](../../deploy/) | [U10](../architecture/unresolved-decisions.md#u10) — Home Assistant credential strategy (issue #15) |
 | [ADR-0026](ADR-0026-choose-household-openfga-topology.md) | Choose a dedicated local-first Pi OpenFGA runtime and store for household authorization | **Proposed** | [`services/control-plane/`](../../services/control-plane/), [`deploy/`](../../deploy/) | [U8](../architecture/unresolved-decisions.md#u8) — household OpenFGA runtime and store topology (issue #13) |
+| [ADR-0027](ADR-0027-select-agent-run-workload-identity.md) | Select short-lived, run-scoped workload identity for agent runs | **Proposed** | [`services/control-plane/`](../../services/control-plane/), [`services/runner-control/`](../../services/runner-control/), [`profiles/`](../../profiles/), [`deploy/`](../../deploy/) | [U2](../architecture/unresolved-decisions.md#u2) — workload-identity mechanism for runner credentials (issue #7) |
 
 > **ADR-0020 is `Proposed`.** [U4](../architecture/unresolved-decisions.md#u4) is
 > **still open**, and L9 (#57) remains gated. It selects a deployment topology
@@ -222,6 +223,21 @@ action in its own change.
 > behaves as `FAIL CLOSED`). It proposes a dedicated local-first Pi household
 > OpenFGA runtime and store topology as the working direction inside the space
 > [ADR-0002](ADR-0002-adopt-hybrid-home-deployment-profile.md),
+> [ADR-0008](ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md),
+> and [ADR-0009](ADR-0009-define-degraded-mode-and-offline-authorization.md)
+> already define — it changes no accepted ADR and no contract.
+>
+> **ADR-0027 is `Proposed`.** [U2](../architecture/unresolved-decisions.md#u2) is
+> **still open**, no workload-identity issuer is deployed, no live agent run
+> credential is minted, and [U3](../architecture/unresolved-decisions.md#u3)
+> (L6 envelope issuer) and [U4](../architecture/unresolved-decisions.md#u4)
+> (`runner-control` placement) remain open. It proposes a local-first Pi
+> Ed25519 run-scoped workload-identity architecture with host-side per-run
+> socket-proxy delivery, durable Pi-local revocation, and zero Appetura or
+> `platform-edge` runtime dependencies as the working direction inside the space
+> [ADR-0004](ADR-0004-treat-agents-as-clients.md),
+> [ADR-0006](ADR-0006-separate-agent-implementation-profile-run-and-automation.md),
+> [ADR-0007](ADR-0007-route-local-remote-and-cloud-execution-explicitly.md),
 > [ADR-0008](ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md),
 > and [ADR-0009](ADR-0009-define-degraded-mode-and-offline-authorization.md)
 > already define — it changes no accepted ADR and no contract.
