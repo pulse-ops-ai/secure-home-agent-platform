@@ -31,10 +31,13 @@ and exact parity with `projectOpenApiDocument(HOUSEHOLD_OPERATION_CATALOG, ...)`
   (`/v1/garage/doors`, `/v1/garage/doors/door:garage-main/close`)
 - **THEN** the projected document contains strictly
   `GET /v1/garage/doors/{doorId}/state` with required path parameter `doorId`,
-  zero query parameters, `200` -> `GarageDoorStateResourceResponse`, `default`
-  -> `ProblemDetails`, and `x-mcp.eligible === false`
-- **AND** disallowed methods and extra routes fail closed with `404` and zero
-  substrate reads
+  zero query parameters, `200` (`application/json`) ->
+  `GarageDoorStateResourceResponse`, `default` (`application/problem+json`) ->
+  `ProblemDetails`, `GetGarageDoorState.errorResponses` aligned 1-to-1 with
+  runtime error codes (including `authorization.binding_failure` and
+  `state.ambiguous`), and `x-mcp.eligible === false`
+- **AND** disallowed methods (including implicit `HEAD`) and extra routes fail
+  closed with `404` and zero substrate reads
 
 ### Requirement: Fail-Closed Authentication, Spoofing Rejection, and Contract Input Validation
 
@@ -73,7 +76,10 @@ IDs with `400 validation.invalid_input` and zero sensor reads).
   `?fields=id`, or `?includes=area`
 - **WHEN** `GET /v1/garage/doors/{doorId}/state` is invoked
 - **THEN** the server returns `400` RFC 9457 `ProblemDetails`
-  (`validation.invalid_input`) with structured `field_errors`
+  (`validation.invalid_input`) with structured `field_errors` and templated
+  `instance: "/v1/garage/doors/{doorId}/state"` without echoing raw Home
+  Assistant entity IDs or secret-shaped path segments in HTTP responses,
+  headers, or structured logs
 - **AND** invokes `GarageDoorSubstrateReader` zero times
 
 ### Requirement: Non-Disclosing Relationship Authorization and Post-Permit Canonical Binding Before Any Sensor Read
@@ -115,14 +121,21 @@ request's `HouseholdAuditTrace` BEFORE any substrate read occurs.
   (`unavailable_dependency: "policy-decision-point"`), and invokes
   `GarageDoorSubstrateReader` zero times
 
-#### Scenario: Post-permit binding verification blocks unmapped or non-garage permits
+#### Scenario: Post-permit binding verification blocks unmapped, non-garage, or ambiguous-primary permits
 
 - **GIVEN** a permissive authorization decision for an unmapped ID (`door:ghost`)
-  or non-garage device (`lock:front-door`)
+  or non-garage device (`lock:front-door`), OR a garage door whose topology
+  declares multiple equal-priority primary `capability:garage_door` entities
+  without an explicit `primary_entity_id` (`door:garage-ambiguous`)
 - **WHEN** Step C verifies canonical topology binding after `permit`
-- **THEN** the server emits `household.authz.binding_failure` on the trace,
-  returns uniform non-disclosing `404` (`PUBLIC_RESOURCE_NOT_FOUND_DETAIL`),
-  and invokes `GarageDoorSubstrateReader` zero times
+- **THEN** unmapped or non-garage permits emit `household.authz.binding_failure`
+  on the trace, return uniform non-disclosing `404`
+  (`PUBLIC_RESOURCE_NOT_FOUND_DETAIL`), and invoke `GarageDoorSubstrateReader`
+  zero times
+- **AND** ambiguous-primary doors return uniform non-disclosing `403` to
+  unauthorized callers and fail closed for authorized callers with `409
+  state.ambiguous`, `household.authz.binding_failure`, zero candidate/substrate
+  disclosure, and zero substrate reads
 
 ### Requirement: Post-Permit Normalized Garage-Door State Reads, Track 2 State Integrity, and Outage-Buffered Audit
 

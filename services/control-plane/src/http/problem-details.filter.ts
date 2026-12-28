@@ -13,7 +13,7 @@ import {
   type StructuredLogger,
 } from '@secure-home/logging'
 
-import { sanitizeCorrelationHeader, stripQueryString } from './request-context.hook.js'
+import { sanitizeCorrelationHeader, sanitizeRequestPath } from './request-context.hook.js'
 
 export interface ProblemDetails {
   readonly type: string
@@ -27,6 +27,7 @@ export interface ProblemDetails {
 
 interface HttpRequestLike {
   readonly url?: string
+  readonly routeOptions?: { readonly url?: string }
   readonly method?: string
   readonly headers?: Readonly<Record<string, string | readonly string[] | undefined>>
 }
@@ -79,7 +80,21 @@ function resolvePublicDetail(exception: unknown, status: number, isHttp: boolean
     rawDetail = httpException.message
   }
 
-  return redactSensitiveText(rawDetail)
+  const redacted = redactSensitiveText(rawDetail)
+  const cannotMatch = /^(Cannot [A-Z]+ )(\/.+)$/.exec(redacted)
+  if (cannotMatch !== null && cannotMatch[1] !== undefined && cannotMatch[2] !== undefined) {
+    return `${cannotMatch[1]}${sanitizeRequestPath(cannotMatch[2])}`
+  }
+  const routeNotFoundMatch = /^(Route [A-Z]+:)(\/.+?)( not found)$/.exec(redacted)
+  if (
+    routeNotFoundMatch !== null &&
+    routeNotFoundMatch[1] !== undefined &&
+    routeNotFoundMatch[2] !== undefined &&
+    routeNotFoundMatch[3] !== undefined
+  ) {
+    return `${routeNotFoundMatch[1]}${sanitizeRequestPath(routeNotFoundMatch[2])}${routeNotFoundMatch[3]}`
+  }
+  return redacted
 }
 
 function resolveCorrelationId(
@@ -124,7 +139,7 @@ export class ProblemDetailsFilter implements ExceptionFilter {
 
     const detail = resolvePublicDetail(exception, status, isHttp)
     const correlationId = resolveCorrelationId(this.contextStore, request)
-    const instance = stripQueryString(request.url ?? '/')
+    const instance = sanitizeRequestPath(request.url ?? '/', request.routeOptions?.url)
 
     // Preserve canonical @secure-home/contracts RFC 9457 ProblemDetails payloads
     // thrown by 4xx domain/authentication/authorization exceptions OR explicit
@@ -155,7 +170,7 @@ export class ProblemDetailsFilter implements ExceptionFilter {
         const sanitizedCanonical: ProblemDetailsT = {
           ...canonical,
           detail: redactSensitiveText(canonical.detail),
-          instance: stripQueryString(canonical.instance ?? instance),
+          instance: sanitizeRequestPath(canonical.instance ?? instance, request.routeOptions?.url),
           ...(canonical.unavailable_dependency !== undefined
             ? { unavailable_dependency: redactSensitiveText(canonical.unavailable_dependency) }
             : {}),

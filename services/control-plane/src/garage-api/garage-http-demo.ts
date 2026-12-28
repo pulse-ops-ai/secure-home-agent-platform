@@ -26,12 +26,25 @@ import { fileURLToPath } from 'node:url'
 import { GetGarageDoorState, validateOperationResponse } from '@secure-home/api-contracts'
 import {
   ProblemDetails,
+  type AuthorizationReasonCodeT,
   type GarageDoorStateResourceResponseT,
+  type HouseholdPrincipalT,
   type ProblemDetailsT,
+  type StateOutcomeKindT,
 } from '@secure-home/contracts'
-import { type HouseholdAuditEventT } from '@secure-home/events'
+import {
+  type BindingMismatchKindT,
+  type HouseholdAuditEventT,
+  type HouseholdEventTypeT,
+} from '@secure-home/events'
 
-import { HOUSEHOLD_GARAGE_FIXTURE_TUPLES } from '../authorization/index.js'
+import {
+  fgaAreaRef,
+  fgaCapabilityClassRef,
+  fgaDeviceRef,
+  HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+  type FgaRelationshipTuple,
+} from '../authorization/index.js'
 import { FakeHomeAssistantServer } from '../home-assistant/fake-server.js'
 import {
   HomeAssistantCredentialBox,
@@ -65,8 +78,22 @@ export interface GarageHttpDemoScenarioRecord {
   readonly problemCode?: string
   readonly warningCodes: readonly string[]
   readonly substrateReadCount: number
-  readonly auditEventTypes: readonly string[]
-  readonly auditCausalChainValid: boolean
+  readonly expectedAuditEventTypes: readonly HouseholdEventTypeT[]
+  readonly auditEventTypes: readonly HouseholdEventTypeT[]
+  readonly auditTraceVerified: boolean
+  readonly passed: boolean
+}
+
+export interface GarageHttpInternalVerificationRecord {
+  readonly id: string
+  readonly title: string
+  readonly correlationId: string
+  readonly outcome: string
+  readonly flushedCount: number
+  readonly remainingCount: number
+  readonly duplicateCount: number
+  readonly replayedAuditEventTypes: readonly HouseholdEventTypeT[]
+  readonly auditTraceVerified: boolean
   readonly passed: boolean
 }
 
@@ -75,17 +102,20 @@ export interface GarageHttpOfflineDemoReport {
   readonly endpoint: string
   readonly operationId: string
   readonly executedAtIso: string
-  readonly totalScenarios: number
-  readonly passedScenarios: number
+  readonly totalHttpScenarios: number
+  readonly passedHttpScenarios: number
+  readonly totalInternalVerifications: number
+  readonly passedInternalVerifications: number
   readonly allPassed: boolean
   readonly allContractsValid: boolean
   readonly allZeroReadDenialsVerified: boolean
-  readonly allAuditTracesJoined: boolean
+  readonly allAuditTracesVerified: boolean
   readonly receivedHaCommandTypes: readonly string[]
   readonly zeroActuationCommands: boolean
   readonly zeroSubstrateLeakage: boolean
   readonly zeroSecretLeakage: boolean
-  readonly scenarios: readonly GarageHttpDemoScenarioRecord[]
+  readonly httpScenarios: readonly GarageHttpDemoScenarioRecord[]
+  readonly internalVerifications: readonly GarageHttpInternalVerificationRecord[]
 }
 
 const READ_ONLY_COMMAND_SET: ReadonlySet<string> = new Set(READ_ONLY_HA_COMMAND_TYPES)
@@ -97,14 +127,18 @@ const SUBSTRATE_LEAK_SENTINELS: readonly string[] = Object.freeze([
   'binary_sensor.left_garage_door_contact',
   'cover.right_garage_door',
   'binary_sensor.right_garage_door_contact',
+  'cover.ambiguous_garage_a',
+  'cover.ambiguous_garage_b',
   'lock.front_door',
   'camera.front_porch',
 ])
 
+const EXPECTED_ERROR_CODES: ReadonlySet<string> = new Set(GetGarageDoorState.errorResponses)
+
 /**
- * Combined offline household topology aligned with `HOUSEHOLD_GARAGE_FIXTURE_TUPLES`
- * (`door:garage-main`, `door:garage-left`, `door:garage-right`, `lock:front-door`,
- * `camera:front-porch`).
+ * Combined offline household topology aligned with `createGovernedDemoAuthorizationTuples()`
+ * (`door:garage-main`, `door:garage-left`, `door:garage-right`,
+ * `door:garage-ambiguous`, `lock:front-door`, `camera:front-porch`).
  */
 export function createGovernedDemoTopology(): HouseholdTopology {
   return parseHouseholdTopology({
@@ -171,6 +205,19 @@ export function createGovernedDemoTopology(): HouseholdTopology {
         primary_entity_id: 'entity:garage-right-cover',
         entity_ids: ['entity:garage-right-cover', 'entity:garage-right-contact'],
         substrate_device_id: 'ha_dev_garage_right',
+      },
+      {
+        id: 'door:garage-ambiguous',
+        home_id: 'home:primary',
+        area_id: 'area:garage',
+        name: 'Ambiguous Garage Door',
+        aliases: ['ambiguous garage'],
+        capability_class: 'capability:garage_door',
+        sensitivity: 'household-sensitive',
+        // Intentionally omits `primary_entity_id` with two equal-priority primary
+        // entities so authorized reads fail closed without guessing.
+        entity_ids: ['entity:garage-ambiguous-cover-a', 'entity:garage-ambiguous-cover-b'],
+        substrate_device_id: 'ha_dev_garage_ambiguous',
       },
       {
         id: 'lock:front-door',
@@ -277,6 +324,32 @@ export function createGovernedDemoTopology(): HouseholdTopology {
         priority: 10,
       },
       {
+        id: 'entity:garage-ambiguous-cover-a',
+        home_id: 'home:primary',
+        area_id: 'area:garage',
+        device_id: 'door:garage-ambiguous',
+        name: 'Ambiguous Garage Door Primary Cover A',
+        aliases: [],
+        capability_class: 'capability:garage_door',
+        sensitivity: 'household-sensitive',
+        substrate_entity_id: 'cover.ambiguous_garage_a',
+        role: 'primary',
+        priority: 0,
+      },
+      {
+        id: 'entity:garage-ambiguous-cover-b',
+        home_id: 'home:primary',
+        area_id: 'area:garage',
+        device_id: 'door:garage-ambiguous',
+        name: 'Ambiguous Garage Door Primary Cover B',
+        aliases: [],
+        capability_class: 'capability:garage_door',
+        sensitivity: 'household-sensitive',
+        substrate_entity_id: 'cover.ambiguous_garage_b',
+        role: 'primary',
+        priority: 0,
+      },
+      {
         id: 'entity:front-door-lock',
         home_id: 'home:primary',
         area_id: 'area:front-entry',
@@ -304,6 +377,27 @@ export function createGovernedDemoTopology(): HouseholdTopology {
       },
     ],
   })
+}
+
+/**
+ * Extends `HOUSEHOLD_GARAGE_FIXTURE_TUPLES` with hierarchy and capability-class
+ * bindings for `door:garage-ambiguous` so authorization evaluates normally
+ * before post-permit ambiguous-topology binding failure runs.
+ */
+export function createGovernedDemoAuthorizationTuples(): readonly FgaRelationshipTuple[] {
+  return Object.freeze([
+    ...HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+    {
+      user: fgaAreaRef('area:garage'),
+      relation: 'parent_area',
+      object: fgaDeviceRef('door:garage-ambiguous'),
+    },
+    {
+      user: fgaCapabilityClassRef('capability:garage_door'),
+      relation: 'capability_class',
+      object: fgaDeviceRef('door:garage-ambiguous'),
+    },
+  ])
 }
 
 function makeHaState(
@@ -388,16 +482,66 @@ async function pushAndWait(
   await waiter
 }
 
-function verifyCausalChain(
-  events: readonly HouseholdAuditEventT[],
-  expectedCorrelationId: string,
-): boolean {
-  if (events.length === 0) {
+interface StrictAuditExpectation {
+  readonly eventTypes: readonly HouseholdEventTypeT[]
+  readonly principal: HouseholdPrincipalT
+  readonly authzOutcome?: 'permitted' | 'denied' | 'indeterminate'
+  readonly authzReasonCode?: AuthorizationReasonCodeT
+  readonly authnFailureReasonCode?: AuthorizationReasonCodeT
+  readonly bindingMismatchKind?: BindingMismatchKindT
+  readonly stateOutcome?: StateOutcomeKindT
+}
+
+function principalsEqual(a: HouseholdPrincipalT, b: HouseholdPrincipalT): boolean {
+  if (a.sub !== b.sub || a.principal_type !== b.principal_type || a.acting.kind !== b.acting.kind) {
     return false
   }
+  if (a.acting.kind === 'delegated' && b.acting.kind === 'delegated') {
+    return a.acting.sub === b.acting.sub
+  }
+  return true
+}
+
+/**
+ * Strictly validates an entire audit trace for one request:
+ * - Exact length and exact ordered `event_type` sequence
+ * - Single consistent `correlation_id` and `request_id`
+ * - Exact causal `causation_id` chain (`events[i].causation_id === events[i-1].event_id`)
+ * - Exact principal & delegated/autonomous acting attribution on every event
+ * - Consistent `decision_id` joining `household.authz.decided` to
+ *   `household.state.read` / `household.authz.binding_failure`, and response
+ *   `meta.causation_id` matching the terminal `household.state.read.event_id`.
+ */
+function verifyStrictAuditTrace(
+  events: readonly HouseholdAuditEventT[],
+  correlationId: string,
+  expected: StrictAuditExpectation,
+  responseCausationId?: string,
+): boolean {
+  if (events.length !== expected.eventTypes.length || events.length === 0) {
+    return false
+  }
+
+  const sharedRequestId = events[0]?.request_id
+  if (sharedRequestId === undefined) {
+    return false
+  }
+
+  let authzDecisionId: string | undefined
+
   for (let i = 0; i < events.length; i += 1) {
     const current = events[i]
-    if (current === undefined || current.correlation_id !== expectedCorrelationId) {
+    const expectedType = expected.eventTypes[i]
+    if (current === undefined || expectedType === undefined) {
+      return false
+    }
+    if (current.event_type !== expectedType) {
+      return false
+    }
+    if (current.correlation_id !== correlationId || current.request_id !== sharedRequestId) {
+      return false
+    }
+    if (!principalsEqual(current.principal, expected.principal)) {
       return false
     }
     if (i > 0) {
@@ -406,9 +550,122 @@ function verifyCausalChain(
         return false
       }
     }
+
+    if (current.event_type === 'household.authn.failed') {
+      if (
+        expected.authnFailureReasonCode !== undefined &&
+        current.reason_code !== expected.authnFailureReasonCode
+      ) {
+        return false
+      }
+    } else if (current.event_type === 'household.authz.decided') {
+      authzDecisionId = current.decision_id
+      if (expected.authzOutcome !== undefined && current.outcome !== expected.authzOutcome) {
+        return false
+      }
+      if (
+        expected.authzReasonCode !== undefined &&
+        current.reason_code !== expected.authzReasonCode
+      ) {
+        return false
+      }
+    } else if (current.event_type === 'household.state.read') {
+      if (authzDecisionId === undefined || current.decision_id !== authzDecisionId) {
+        return false
+      }
+      if (expected.stateOutcome !== undefined && current.state_outcome !== expected.stateOutcome) {
+        return false
+      }
+      if (responseCausationId !== undefined && current.event_id !== responseCausationId) {
+        return false
+      }
+    } else if (current.event_type === 'household.authz.binding_failure') {
+      if (authzDecisionId === undefined || current.decision_id !== authzDecisionId) {
+        return false
+      }
+      if (
+        expected.bindingMismatchKind !== undefined &&
+        current.mismatch_kind !== expected.bindingMismatchKind
+      ) {
+        return false
+      }
+    }
   }
+
   return true
 }
+
+const DEMO_PRINCIPALS = Object.freeze({
+  unauthenticated: Object.freeze({
+    sub: 'unauthenticated',
+    principal_type: 'user',
+    acting: Object.freeze({ kind: 'autonomous' }),
+  }) satisfies HouseholdPrincipalT,
+  homeowner: Object.freeze({
+    sub: 'user:homeowner',
+    principal_type: 'user',
+    acting: Object.freeze({ kind: 'autonomous' }),
+  }) satisfies HouseholdPrincipalT,
+  neighbor: Object.freeze({
+    sub: 'user:neighbor',
+    principal_type: 'user',
+    acting: Object.freeze({ kind: 'autonomous' }),
+  }) satisfies HouseholdPrincipalT,
+  guestActive: Object.freeze({
+    sub: 'user:guest-active',
+    principal_type: 'user',
+    acting: Object.freeze({ kind: 'autonomous' }),
+  }) satisfies HouseholdPrincipalT,
+  guestExpired: Object.freeze({
+    sub: 'user:guest-expired',
+    principal_type: 'user',
+    acting: Object.freeze({ kind: 'autonomous' }),
+  }) satisfies HouseholdPrincipalT,
+  delegatedAgent: Object.freeze({
+    sub: 'agent:home-status',
+    principal_type: 'agent',
+    acting: Object.freeze({ kind: 'delegated', sub: 'user:homeowner' }),
+  }) satisfies HouseholdPrincipalT,
+  autonomousAgent: Object.freeze({
+    sub: 'agent:home-status',
+    principal_type: 'agent',
+    acting: Object.freeze({ kind: 'autonomous' }),
+  }) satisfies HouseholdPrincipalT,
+  rogueAgent: Object.freeze({
+    sub: 'agent:rogue',
+    principal_type: 'agent',
+    acting: Object.freeze({ kind: 'delegated', sub: 'user:homeowner' }),
+  }) satisfies HouseholdPrincipalT,
+  expiredDelegateAgent: Object.freeze({
+    sub: 'agent:expired-delegate',
+    principal_type: 'agent',
+    acting: Object.freeze({ kind: 'delegated', sub: 'user:homeowner' }),
+  }) satisfies HouseholdPrincipalT,
+})
+
+const TRACE_AUTHORIZED_READ: readonly HouseholdEventTypeT[] = Object.freeze([
+  'household.authn.succeeded',
+  'household.authz.decided',
+  'household.state.read',
+])
+const TRACE_AUTHZ_DENIED: readonly HouseholdEventTypeT[] = Object.freeze([
+  'household.authn.succeeded',
+  'household.authz.decided',
+])
+const TRACE_PDP_DEGRADED: readonly HouseholdEventTypeT[] = Object.freeze([
+  'household.authn.succeeded',
+  'household.authz.decided',
+  'household.degraded.refused',
+])
+const TRACE_BINDING_FAILURE: readonly HouseholdEventTypeT[] = Object.freeze([
+  'household.authn.succeeded',
+  'household.authz.decided',
+  'household.authz.binding_failure',
+])
+const TRACE_AUTHN_FAILED: readonly HouseholdEventTypeT[] = Object.freeze(['household.authn.failed'])
+const TRACE_INPUT_REJECTED: readonly HouseholdEventTypeT[] = Object.freeze([
+  'household.authn.succeeded',
+])
 
 /**
  * Executes the complete self-contained offline HTTP demonstration against a
@@ -452,6 +709,16 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       }),
       makeHaState('binary_sensor.right_garage_door_contact', 'on', initialTs, {
         device_class: 'garage_door',
+      }),
+      // Both equal-priority primary covers for door:garage-ambiguous report fresh closed,
+      // proving the endpoint fails closed rather than silently picking one entity.
+      makeHaState('cover.ambiguous_garage_a', 'closed', initialTs, {
+        device_class: 'garage',
+        current_position: 0,
+      }),
+      makeHaState('cover.ambiguous_garage_b', 'closed', initialTs, {
+        device_class: 'garage',
+        current_position: 0,
       }),
     ],
     onGetStates: ({ subscriptionId, reply }) => {
@@ -506,11 +773,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
     tokens.expiredDelegateAgent,
   ])
 
-  const scenarios: GarageHttpDemoScenarioRecord[] = []
+  const httpScenarios: GarageHttpDemoScenarioRecord[] = []
+  const internalVerifications: GarageHttpInternalVerificationRecord[] = []
   const rawPayloadsForLeakScan: string[] = []
   let allContractsValid = true
   let allZeroReadDenialsVerified = true
-  let allAuditTracesJoined = true
+  let allAuditTracesVerified = true
 
   let haClient: ReadOnlyHomeAssistantClient | undefined
   let controlPlane: RunningGovernedControlPlane | undefined
@@ -546,7 +814,7 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       reader: countingReader,
       authorization: {
         kind: 'openfga_reference',
-        tuples: HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+        tuples: createGovernedDemoAuthorizationTuples(),
       },
       audit: {
         bufferCapacity: 4,
@@ -564,7 +832,7 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       readonly bearerJws?: string
       readonly extraHeaders?: Readonly<Record<string, string>>
       readonly expectZeroReads?: boolean
-      readonly expectAuditEvents?: boolean
+      readonly expectedAudit: StrictAuditExpectation
       readonly evaluate: (ctx: {
         readonly status: number
         readonly body: unknown
@@ -572,7 +840,7 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         readonly echoedCorrelationId: string | null
         readonly substrateReadCount: number
         readonly auditEvents: readonly HouseholdAuditEventT[]
-        readonly auditCausalChainValid: boolean
+        readonly auditTraceVerified: boolean
       }) => {
         readonly passed: boolean
         readonly outcome: string
@@ -609,13 +877,17 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       const metrics = countingReader.getMetrics()
       const substrateReadCount = metrics.totalStateReadCalls
 
+      let responseCausationId: string | undefined
       if (res.status === 200) {
         const valid = validateOperationResponse(GetGarageDoorState, body)
         if (!valid.ok) {
           allContractsValid = false
+        } else {
+          responseCausationId = valid.value.meta.causation_id
         }
       } else {
-        if (!ProblemDetails.safeParse(body).success) {
+        const parsedProblem = ProblemDetails.safeParse(body)
+        if (!parsedProblem.success || !EXPECTED_ERROR_CODES.has(parsedProblem.data.code)) {
           allContractsValid = false
         }
       }
@@ -627,13 +899,17 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       const auditEvents = await activeControlPlane.auditSink.queryByCorrelationId(correlationId)
       rawPayloadsForLeakScan.push(JSON.stringify(auditEvents))
 
-      const auditCausalChainValid =
-        params.expectAuditEvents === false
-          ? true
-          : verifyCausalChain(auditEvents, correlationId) && echoedCorrelationId === correlationId
+      const auditTraceVerified =
+        echoedCorrelationId === correlationId &&
+        verifyStrictAuditTrace(
+          auditEvents,
+          correlationId,
+          params.expectedAudit,
+          responseCausationId,
+        )
 
-      if (params.expectAuditEvents !== false && !auditCausalChainValid) {
-        allAuditTracesJoined = false
+      if (!auditTraceVerified) {
+        allAuditTracesVerified = false
       }
 
       const evalResult = params.evaluate({
@@ -643,15 +919,15 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         echoedCorrelationId,
         substrateReadCount,
         auditEvents,
-        auditCausalChainValid,
+        auditTraceVerified,
       })
 
       const scenarioPassed =
         evalResult.passed &&
         (params.expectZeroReads !== true || substrateReadCount === 0) &&
-        (params.expectAuditEvents === false || auditCausalChainValid)
+        auditTraceVerified
 
-      scenarios.push(
+      httpScenarios.push(
         Object.freeze({
           id: params.id,
           title: params.title,
@@ -667,14 +943,16 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
           ...(evalResult.problemCode !== undefined ? { problemCode: evalResult.problemCode } : {}),
           warningCodes: Object.freeze([...evalResult.warningCodes]),
           substrateReadCount,
+          expectedAuditEventTypes: Object.freeze([...params.expectedAudit.eventTypes]),
           auditEventTypes: Object.freeze(auditEvents.map((e) => e.event_type)),
-          auditCausalChainValid,
+          auditTraceVerified,
           passed: scenarioPassed,
         }),
       )
 
       return { status: res.status, body, correlationId, auditEvents }
     }
+
     // 1. Authorized fresh closed — human homeowner
     await invokeHttp({
       id: '01-homeowner-closed-fresh',
@@ -682,7 +960,14 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       path: '/v1/garage/doors/door:garage-main/state',
       caller: 'user:homeowner',
       bearerJws: tokens.homeowner,
-      evaluate: ({ status, body, substrateReadCount, auditEvents }) => {
+      expectedAudit: {
+        eventTypes: TRACE_AUTHORIZED_READ,
+        principal: DEMO_PRINCIPALS.homeowner,
+        authzOutcome: 'permitted',
+        authzReasonCode: 'relationship_permitted',
+        stateOutcome: 'known',
+      },
+      evaluate: ({ status, body, substrateReadCount }) => {
         const res = body as GarageDoorStateResourceResponseT
         const ok =
           status === 200 &&
@@ -690,9 +975,7 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
           res.data.value.position === 'closed' &&
           res.data.freshness.status === 'fresh' &&
           res.meta.warnings.length === 0 &&
-          substrateReadCount > 0 &&
-          auditEvents.map((e) => e.event_type).join(',') ===
-            'household.authn.succeeded,household.authz.decided,household.state.read'
+          substrateReadCount > 0
         return {
           passed: ok,
           outcome: res.data.outcome,
@@ -711,17 +994,20 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       path: '/v1/garage/doors/door:garage-main/state',
       caller: 'agent:home-status (for user:homeowner)',
       bearerJws: tokens.delegatedAgent,
-      evaluate: ({ status, body, auditEvents }) => {
+      expectedAudit: {
+        eventTypes: TRACE_AUTHORIZED_READ,
+        principal: DEMO_PRINCIPALS.delegatedAgent,
+        authzOutcome: 'permitted',
+        authzReasonCode: 'relationship_permitted',
+        stateOutcome: 'known',
+      },
+      evaluate: ({ status, body }) => {
         const res = body as GarageDoorStateResourceResponseT
-        const readEvt = auditEvents.find((e) => e.event_type === 'household.state.read')
         const ok =
           status === 200 &&
           res.data.outcome === 'known' &&
           res.data.value.position === 'closed' &&
-          res.data.freshness.status === 'fresh' &&
-          readEvt?.principal.sub === 'agent:home-status' &&
-          readEvt.principal.acting.kind === 'delegated' &&
-          readEvt.principal.acting.sub === 'user:homeowner'
+          res.data.freshness.status === 'fresh'
         return {
           passed: ok,
           outcome: res.data.outcome,
@@ -741,6 +1027,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       path: '/v1/garage/doors/door:garage-main/state',
       caller: 'user:homeowner',
       bearerJws: tokens.homeowner,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHORIZED_READ,
+        principal: DEMO_PRINCIPALS.homeowner,
+        authzOutcome: 'permitted',
+        stateOutcome: 'known',
+      },
       evaluate: ({ status, body }) => {
         const res = body as GarageDoorStateResourceResponseT
         const ok =
@@ -789,6 +1081,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         path: '/v1/garage/doors/door:garage-main/state',
         caller: 'user:homeowner',
         bearerJws: tokens.homeowner,
+        expectedAudit: {
+          eventTypes: TRACE_AUTHORIZED_READ,
+          principal: DEMO_PRINCIPALS.homeowner,
+          authzOutcome: 'permitted',
+          stateOutcome: 'known',
+        },
         evaluate: ({ status, body }) => {
           const res = body as GarageDoorStateResourceResponseT
           const ok =
@@ -852,6 +1150,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         path: '/v1/garage/doors/door:garage-main/state',
         caller: 'user:homeowner',
         bearerJws: tokens.homeowner,
+        expectedAudit: {
+          eventTypes: TRACE_AUTHORIZED_READ,
+          principal: DEMO_PRINCIPALS.homeowner,
+          authzOutcome: 'permitted',
+          stateOutcome: 'known',
+        },
         evaluate: ({ status, body }) => {
           const res = body as GarageDoorStateResourceResponseT
           const ok =
@@ -892,6 +1196,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         path: '/v1/garage/doors/door:garage-main/state',
         caller: 'user:homeowner',
         bearerJws: tokens.homeowner,
+        expectedAudit: {
+          eventTypes: TRACE_AUTHORIZED_READ,
+          principal: DEMO_PRINCIPALS.homeowner,
+          authzOutcome: 'permitted',
+          stateOutcome: 'unknown',
+        },
         evaluate: ({ status, body }) => {
           const res = body as GarageDoorStateResourceResponseT
           const ok =
@@ -925,6 +1235,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         path: '/v1/garage/doors/door:garage-main/state',
         caller: 'user:homeowner',
         bearerJws: tokens.homeowner,
+        expectedAudit: {
+          eventTypes: TRACE_AUTHORIZED_READ,
+          principal: DEMO_PRINCIPALS.homeowner,
+          authzOutcome: 'permitted',
+          stateOutcome: 'unavailable',
+        },
         evaluate: ({ status, body }) => {
           const res = body as GarageDoorStateResourceResponseT
           const ok =
@@ -971,6 +1287,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         path: '/v1/garage/doors/door:garage-main/state',
         caller: 'user:homeowner',
         bearerJws: tokens.homeowner,
+        expectedAudit: {
+          eventTypes: TRACE_AUTHORIZED_READ,
+          principal: DEMO_PRINCIPALS.homeowner,
+          authzOutcome: 'permitted',
+          stateOutcome: 'ambiguous',
+        },
         evaluate: ({ status, body }) => {
           const res = body as GarageDoorStateResourceResponseT
           const ok =
@@ -1013,6 +1335,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         path: '/v1/garage/doors/door:garage-main/state',
         caller: 'user:homeowner',
         bearerJws: tokens.homeowner,
+        expectedAudit: {
+          eventTypes: TRACE_AUTHORIZED_READ,
+          principal: DEMO_PRINCIPALS.homeowner,
+          authzOutcome: 'permitted',
+          stateOutcome: 'unavailable',
+        },
         evaluate: ({ status, body }) => {
           const res = body as GarageDoorStateResourceResponseT
           const ok =
@@ -1051,6 +1379,14 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         makeHaState('binary_sensor.right_garage_door_contact', 'on', recoveryTs, {
           device_class: 'garage_door',
         }),
+        makeHaState('cover.ambiguous_garage_a', 'closed', recoveryTs, {
+          device_class: 'garage',
+          current_position: 0,
+        }),
+        makeHaState('cover.ambiguous_garage_b', 'closed', recoveryTs, {
+          device_class: 'garage',
+          current_position: 0,
+        }),
       ])
       await authHeld
       const waitConnected = waitForConnectionState(haClient, 'connected')
@@ -1064,6 +1400,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         path: '/v1/garage/doors/door:garage-main/state',
         caller: 'user:homeowner',
         bearerJws: tokens.homeowner,
+        expectedAudit: {
+          eventTypes: TRACE_AUTHORIZED_READ,
+          principal: DEMO_PRINCIPALS.homeowner,
+          authzOutcome: 'permitted',
+          stateOutcome: 'known',
+        },
         evaluate: ({ status, body }) => {
           const res = body as GarageDoorStateResourceResponseT
           const ok =
@@ -1090,6 +1432,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       path: '/v1/garage/doors/door:garage-left/state',
       caller: 'user:homeowner',
       bearerJws: tokens.homeowner,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHORIZED_READ,
+        principal: DEMO_PRINCIPALS.homeowner,
+        authzOutcome: 'permitted',
+        stateOutcome: 'known',
+      },
       evaluate: ({ status, body }) => {
         const res = body as GarageDoorStateResourceResponseT
         const ok =
@@ -1113,6 +1461,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       path: '/v1/garage/doors/door:garage-right/state',
       caller: 'user:homeowner',
       bearerJws: tokens.homeowner,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHORIZED_READ,
+        principal: DEMO_PRINCIPALS.homeowner,
+        authzOutcome: 'permitted',
+        stateOutcome: 'known',
+      },
       evaluate: ({ status, body }) => {
         const res = body as GarageDoorStateResourceResponseT
         const ok =
@@ -1139,14 +1493,18 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       caller: 'user:neighbor',
       bearerJws: tokens.neighbor,
       expectZeroReads: true,
-      evaluate: ({ status, body, auditEvents }) => {
+      expectedAudit: {
+        eventTypes: TRACE_AUTHZ_DENIED,
+        principal: DEMO_PRINCIPALS.neighbor,
+        authzOutcome: 'denied',
+        authzReasonCode: 'relationship_denied',
+      },
+      evaluate: ({ status, body }) => {
         const prob = body as ProblemDetailsT
         const ok =
           status === 403 &&
           prob.code === 'authorization.denied' &&
-          prob.deciding_control === 'authorization' &&
-          auditEvents.map((e) => e.event_type).join(',') ===
-            'household.authn.succeeded,household.authz.decided'
+          prob.deciding_control === 'authorization'
         return { passed: ok, outcome: 'denied', problemCode: prob.code, warningCodes: [] }
       },
     })
@@ -1157,6 +1515,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       caller: 'user:neighbor',
       bearerJws: tokens.neighbor,
       expectZeroReads: true,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHZ_DENIED,
+        principal: DEMO_PRINCIPALS.neighbor,
+        authzOutcome: 'denied',
+        authzReasonCode: 'relationship_denied',
+      },
       evaluate: ({ status, body }) => {
         const prob = body as ProblemDetailsT
         const mainProb = neighborMain.body as ProblemDetailsT
@@ -1165,7 +1529,8 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
           prob.code === mainProb.code &&
           prob.detail === mainProb.detail &&
           prob.title === mainProb.title &&
-          prob.type === mainProb.type
+          prob.type === mainProb.type &&
+          prob.instance === mainProb.instance
         return { passed: ok, outcome: 'denied', problemCode: prob.code, warningCodes: [] }
       },
     })
@@ -1176,6 +1541,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       caller: 'user:neighbor',
       bearerJws: tokens.neighbor,
       expectZeroReads: true,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHZ_DENIED,
+        principal: DEMO_PRINCIPALS.neighbor,
+        authzOutcome: 'denied',
+        authzReasonCode: 'relationship_denied',
+      },
       evaluate: ({ status, body }) => {
         const prob = body as ProblemDetailsT
         const missingProb = neighborMissing.body as ProblemDetailsT
@@ -1184,7 +1555,8 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
           prob.code === missingProb.code &&
           prob.detail === missingProb.detail &&
           prob.title === missingProb.title &&
-          prob.type === missingProb.type
+          prob.type === missingProb.type &&
+          prob.instance === missingProb.instance
         return { passed: ok, outcome: 'denied', problemCode: prob.code, warningCodes: [] }
       },
     })
@@ -1197,12 +1569,14 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       caller: 'user:homeowner (expired)',
       bearerJws: tokens.expiredHomeowner,
       expectZeroReads: true,
-      evaluate: ({ status, body, auditEvents }) => {
+      expectedAudit: {
+        eventTypes: TRACE_AUTHN_FAILED,
+        principal: DEMO_PRINCIPALS.unauthenticated,
+        authnFailureReasonCode: 'credential_expired',
+      },
+      evaluate: ({ status, body }) => {
         const prob = body as ProblemDetailsT
-        const ok =
-          status === 401 &&
-          prob.code === 'authentication.expired' &&
-          auditEvents.map((e) => e.event_type).join(',') === 'household.authn.failed'
+        const ok = status === 401 && prob.code === 'authentication.expired'
         return { passed: ok, outcome: 'unauthenticated', problemCode: prob.code, warningCodes: [] }
       },
     })
@@ -1212,6 +1586,11 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       path: '/v1/garage/doors/door:garage-main/state',
       caller: 'anonymous',
       expectZeroReads: true,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHN_FAILED,
+        principal: DEMO_PRINCIPALS.unauthenticated,
+        authnFailureReasonCode: 'authentication_invalid',
+      },
       evaluate: ({ status, body }) => {
         const prob = body as ProblemDetailsT
         const ok = status === 401 && prob.code === 'authentication.required'
@@ -1227,6 +1606,11 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       bearerJws: tokens.homeowner,
       extraHeaders: { 'x-platform-edge-sub': 'user:homeowner' },
       expectZeroReads: true,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHN_FAILED,
+        principal: DEMO_PRINCIPALS.unauthenticated,
+        authnFailureReasonCode: 'authentication_invalid',
+      },
       evaluate: ({ status, body }) => {
         const prob = body as ProblemDetailsT
         const ok = status === 401 && prob.code === 'authentication.invalid'
@@ -1241,18 +1625,24 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         title: 'Missing delegation (agent:rogue) -> 403 (0 reads)',
         caller: 'agent:rogue',
         bearerJws: tokens.rogueAgent,
+        principal: DEMO_PRINCIPALS.rogueAgent,
+        reason: 'delegation_missing' as const,
       },
       {
         id: '12b-agent-autonomous',
         title: 'Autonomous agent on sensitive door -> 403 (0 reads)',
         caller: 'agent:home-status (autonomous)',
         bearerJws: tokens.autonomousAgent,
+        principal: DEMO_PRINCIPALS.autonomousAgent,
+        reason: 'autonomous_not_permitted' as const,
       },
       {
         id: '12c-agent-expired-delegation',
         title: 'Expired delegation (agent:expired-delegate) -> 403 (0 reads)',
         caller: 'agent:expired-delegate',
         bearerJws: tokens.expiredDelegateAgent,
+        principal: DEMO_PRINCIPALS.expiredDelegateAgent,
+        reason: 'delegation_denied' as const,
       },
     ] as const) {
       await invokeHttp({
@@ -1262,6 +1652,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         caller: item.caller,
         bearerJws: item.bearerJws,
         expectZeroReads: true,
+        expectedAudit: {
+          eventTypes: TRACE_AUTHZ_DENIED,
+          principal: item.principal,
+          authzOutcome: 'denied',
+          authzReasonCode: item.reason,
+        },
         evaluate: ({ status, body }) => {
           const prob = body as ProblemDetailsT
           const ok =
@@ -1287,14 +1683,18 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       caller: 'user:homeowner',
       bearerJws: tokens.homeowner,
       expectZeroReads: true,
-      evaluate: ({ status, body, auditEvents }) => {
+      expectedAudit: {
+        eventTypes: TRACE_PDP_DEGRADED,
+        principal: DEMO_PRINCIPALS.homeowner,
+        authzOutcome: 'indeterminate',
+        authzReasonCode: 'dependency_unavailable',
+      },
+      evaluate: ({ status, body }) => {
         const prob = body as ProblemDetailsT
         const ok =
           status === 503 &&
           prob.code === 'degraded.dependency_unavailable' &&
-          prob.unavailable_dependency === 'policy-decision-point' &&
-          auditEvents.map((e) => e.event_type).join(',') ===
-            'household.authn.succeeded,household.authz.decided,household.degraded.refused'
+          prob.unavailable_dependency === 'policy-decision-point'
         return { passed: ok, outcome: 'degraded_refused', problemCode: prob.code, warningCodes: [] }
       },
     })
@@ -1306,6 +1706,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       caller: 'user:homeowner',
       bearerJws: tokens.homeowner,
       expectZeroReads: true,
+      expectedAudit: {
+        eventTypes: TRACE_PDP_DEGRADED,
+        principal: DEMO_PRINCIPALS.homeowner,
+        authzOutcome: 'indeterminate',
+        authzReasonCode: 'policy_model_incompatible',
+      },
       evaluate: ({ status, body }) => {
         const prob = body as ProblemDetailsT
         const ok =
@@ -1317,7 +1723,8 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
     })
     controlPlane.openFgaAdapter?.setAvailability('healthy')
 
-    // 14. Audit sink outage (buffers locally + audit.buffered warning), buffer overflow -> 503 fail-closed, FIFO replay on recovery
+    // 14. Audit outage buffering, PRE-READ overflow (0 reads), FIFO replay (internal verification),
+    //     AND POST-READ final audit-write overflow (reads > 0, HTTP 503, ZERO household state returned!)
     controlPlane.primaryAuditSink?.simulateOutage('VPS audit sink unreachable', 'vps_down')
     const bufferedRead = await invokeHttp({
       id: '14a-audit-outage-buffered',
@@ -1325,6 +1732,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       path: '/v1/garage/doors/door:garage-main/state',
       caller: 'user:homeowner',
       bearerJws: tokens.homeowner,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHORIZED_READ,
+        principal: DEMO_PRINCIPALS.homeowner,
+        authzOutcome: 'permitted',
+        stateOutcome: 'known',
+      },
       evaluate: ({ status, body }) => {
         const res = body as GarageDoorStateResourceResponseT
         const ok =
@@ -1342,15 +1755,18 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       },
     })
 
-    // Buffer now holds 3/4 events; next authorized read needs 3 events -> overflows on authz -> 503 fail-closed (ZERO sensor reads!)
+    // 14b: PRE-READ audit overflow (buffer has 3/4 slots; authn takes 4/4, authz overflows -> 503, 0 sensor reads!)
     await invokeHttp({
-      id: '14b-audit-buffer-overflow',
-      title: 'Audit buffer overflow -> 503 fail-closed (0 reads, never returns unaudited state)',
+      id: '14b-audit-overflow-pre-read',
+      title: 'Pre-read audit overflow (authz step) -> 503 fail-closed (0 reads)',
       path: '/v1/garage/doors/door:garage-main/state',
       caller: 'user:homeowner',
       bearerJws: tokens.homeowner,
       expectZeroReads: true,
-      expectAuditEvents: false,
+      expectedAudit: {
+        eventTypes: ['household.authn.succeeded'],
+        principal: DEMO_PRINCIPALS.homeowner,
+      },
       evaluate: ({ status, body }) => {
         const prob = body as ProblemDetailsT
         const ok =
@@ -1359,38 +1775,141 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
           prob.unavailable_dependency === 'audit-primary-sink'
         return {
           passed: ok,
-          outcome: 'audit_overflow_refused',
+          outcome: 'pre_read_audit_overflow_refused',
           problemCode: prob.code,
           warningCodes: [],
         }
       },
     })
 
-    // Restore primary sink and verify FIFO replay without duplicates
+    // 14c (Internal recovery verification): restore primary sink and verify FIFO replay without duplicates
     controlPlane.primaryAuditSink?.restore()
-    const drain = await controlPlane.bufferedAuditSink?.flushBuffer()
-    const replayedTrace = controlPlane.primaryAuditSink?.getTrace(bufferedRead.correlationId) ?? []
-    const replayOk =
-      drain !== undefined &&
-      drain.flushedCount === 4 &&
-      drain.remainingCount === 0 &&
-      replayedTrace.length === 3 &&
-      verifyCausalChain(replayedTrace, bufferedRead.correlationId)
-    scenarios.push(
+    const drain1 = await controlPlane.bufferedAuditSink?.flushBuffer()
+    const drain1SecondPass = await controlPlane.bufferedAuditSink?.flushBuffer()
+    const replayedTrace1 = controlPlane.primaryAuditSink?.getTrace(bufferedRead.correlationId) ?? []
+    const replayTrace1Valid = verifyStrictAuditTrace(replayedTrace1, bufferedRead.correlationId, {
+      eventTypes: TRACE_AUTHORIZED_READ,
+      principal: DEMO_PRINCIPALS.homeowner,
+      authzOutcome: 'permitted',
+      stateOutcome: 'known',
+    })
+    const replay1Ok =
+      drain1 !== undefined &&
+      drain1.flushedCount === 4 &&
+      drain1.remainingCount === 0 &&
+      drain1SecondPass?.flushedCount === 0 &&
+      replayTrace1Valid
+    if (!replayTrace1Valid) {
+      allAuditTracesVerified = false
+    }
+    internalVerifications.push(
       Object.freeze({
         id: '14c-audit-fifo-replay',
-        title: 'Audit outage recovery -> FIFO replay to primary sink with zero duplicates',
-        method: 'GET' as const,
-        path: '/v1/garage/doors/door:garage-main/state',
-        caller: 'system:audit-replay',
-        httpStatus: 200,
+        title: 'Internal recovery: FIFO buffer replay after pre-read overflow with zero duplicates',
         correlationId: bufferedRead.correlationId,
-        outcome: replayOk ? 'replayed_fifo' : 'replay_failed',
-        warningCodes: Object.freeze([]),
-        substrateReadCount: 0,
-        auditEventTypes: Object.freeze(replayedTrace.map((e) => e.event_type)),
-        auditCausalChainValid: replayOk,
-        passed: replayOk,
+        outcome: replay1Ok ? 'replayed_fifo_no_duplicates' : 'replay_failed',
+        flushedCount: drain1?.flushedCount ?? 0,
+        remainingCount: drain1?.remainingCount ?? -1,
+        duplicateCount: drain1SecondPass?.flushedCount ?? 0,
+        replayedAuditEventTypes: Object.freeze(replayedTrace1.map((e) => e.event_type)),
+        auditTraceVerified: replayTrace1Valid,
+        passed: replay1Ok,
+      }),
+    )
+
+    // 14d: POST-READ final audit-write overflow!
+    // Pre-fill 2/4 buffer slots via an unauthorized neighbor request during outage, leaving
+    // exactly 2 slots so the authorized homeowner request buffers authn (3/4) + authz (4/4),
+    // reads sensor state (reads > 0), and overflows specifically when writing `household.state.read`!
+    // Server MUST fail closed with HTTP 503 and return ZERO household state / position data!
+    controlPlane.primaryAuditSink?.simulateOutage(
+      'VPS audit sink unreachable (post-read)',
+      'vps_down',
+    )
+    await invokeHttp({
+      id: '14d1-audit-prefill-denied',
+      title: 'Audit outage pre-fill (denied neighbor -> 2/4 buffer slots occupied, 0 reads)',
+      path: '/v1/garage/doors/door:garage-main/state',
+      caller: 'user:neighbor',
+      bearerJws: tokens.neighbor,
+      expectZeroReads: true,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHZ_DENIED,
+        principal: DEMO_PRINCIPALS.neighbor,
+        authzOutcome: 'denied',
+        authzReasonCode: 'relationship_denied',
+      },
+      evaluate: ({ status, body }) => {
+        const prob = body as ProblemDetailsT
+        const ok = status === 403 && prob.code === 'authorization.denied'
+        return { passed: ok, outcome: 'denied', problemCode: prob.code, warningCodes: [] }
+      },
+    })
+    const postReadOverflow = await invokeHttp({
+      id: '14d2-audit-overflow-post-read',
+      title:
+        'Post-read audit overflow (state.read step) -> 503 fail-closed (reads > 0, zero state returned)',
+      path: '/v1/garage/doors/door:garage-main/state',
+      caller: 'user:homeowner',
+      bearerJws: tokens.homeowner,
+      expectedAudit: {
+        eventTypes: ['household.authn.succeeded', 'household.authz.decided'],
+        principal: DEMO_PRINCIPALS.homeowner,
+        authzOutcome: 'permitted',
+      },
+      evaluate: ({ status, body, responseText, substrateReadCount }) => {
+        const prob = body as ProblemDetailsT
+        const ok =
+          status === 503 &&
+          prob.code === 'degraded.dependency_unavailable' &&
+          prob.unavailable_dependency === 'audit-primary-sink' &&
+          substrateReadCount > 0 &&
+          !responseText.includes('"position"') &&
+          !responseText.includes('"closed"') &&
+          !responseText.includes('"known"')
+        return {
+          passed: ok,
+          outcome: 'post_read_audit_overflow_refused',
+          problemCode: prob.code,
+          warningCodes: [],
+        }
+      },
+    })
+
+    // 14e (Internal recovery verification): restore primary sink & flush post-read overflow buffer
+    controlPlane.primaryAuditSink?.restore()
+    const drain2 = await controlPlane.bufferedAuditSink?.flushBuffer()
+    const replayedPostRead =
+      controlPlane.primaryAuditSink?.getTrace(postReadOverflow.correlationId) ?? []
+    const replayPostReadValid = verifyStrictAuditTrace(
+      replayedPostRead,
+      postReadOverflow.correlationId,
+      {
+        eventTypes: ['household.authn.succeeded', 'household.authz.decided'],
+        principal: DEMO_PRINCIPALS.homeowner,
+        authzOutcome: 'permitted',
+      },
+    )
+    const replay2Ok =
+      drain2 !== undefined &&
+      drain2.flushedCount === 4 &&
+      drain2.remainingCount === 0 &&
+      replayPostReadValid
+    if (!replayPostReadValid) {
+      allAuditTracesVerified = false
+    }
+    internalVerifications.push(
+      Object.freeze({
+        id: '14e-audit-post-read-recovery',
+        title: 'Internal recovery: FIFO replay after post-read state.read audit overflow',
+        correlationId: postReadOverflow.correlationId,
+        outcome: replay2Ok ? 'replayed_fifo_no_duplicates' : 'replay_failed',
+        flushedCount: drain2?.flushedCount ?? 0,
+        remainingCount: drain2?.remainingCount ?? -1,
+        duplicateCount: 0,
+        replayedAuditEventTypes: Object.freeze(replayedPostRead.map((e) => e.event_type)),
+        auditTraceVerified: replayPostReadValid,
+        passed: replay2Ok,
       }),
     )
 
@@ -1403,7 +1922,7 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       },
       {
         id: '15b-raw-ha-id-rejected',
-        title: 'Raw HA entity ID ("cover.garage_main") -> 400 (0 reads)',
+        title: 'Raw HA entity ID ("cover.garage_main") -> 400 (0 reads, templated instance)',
         path: '/v1/garage/doors/cover.garage_main/state',
       },
       {
@@ -1424,9 +1943,17 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         caller: 'user:homeowner',
         bearerJws: tokens.homeowner,
         expectZeroReads: true,
-        evaluate: ({ status, body }) => {
+        expectedAudit: {
+          eventTypes: TRACE_INPUT_REJECTED,
+          principal: DEMO_PRINCIPALS.homeowner,
+        },
+        evaluate: ({ status, body, responseText }) => {
           const prob = body as ProblemDetailsT
-          const ok = status === 400 && prob.code === 'validation.invalid_input'
+          const ok =
+            status === 400 &&
+            prob.code === 'validation.invalid_input' &&
+            prob.instance === GetGarageDoorState.path &&
+            !responseText.includes('cover.garage_main')
           return { passed: ok, outcome: 'invalid_input', problemCode: prob.code, warningCodes: [] }
         },
       })
@@ -1439,6 +1966,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       caller: 'user:homeowner',
       bearerJws: tokens.homeowner,
       expectZeroReads: true,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHZ_DENIED,
+        principal: DEMO_PRINCIPALS.homeowner,
+        authzOutcome: 'denied',
+        authzReasonCode: 'capability_missing',
+      },
       evaluate: ({ status, body }) => {
         const prob = body as ProblemDetailsT
         const ok =
@@ -1456,6 +1989,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       path: '/v1/garage/doors/door:garage-main/state',
       caller: 'user:guest-active',
       bearerJws: tokens.guestActive,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHORIZED_READ,
+        principal: DEMO_PRINCIPALS.guestActive,
+        authzOutcome: 'permitted',
+        stateOutcome: 'known',
+      },
       evaluate: ({ status, body }) => {
         const res = body as GarageDoorStateResourceResponseT
         const ok = status === 200 && res.data.outcome === 'known'
@@ -1476,6 +2015,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       caller: 'user:guest-expired',
       bearerJws: tokens.guestExpired,
       expectZeroReads: true,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHZ_DENIED,
+        principal: DEMO_PRINCIPALS.guestExpired,
+        authzOutcome: 'denied',
+        authzReasonCode: 'relationship_denied',
+      },
       evaluate: ({ status, body }) => {
         const prob = body as ProblemDetailsT
         const ok = status === 403 && prob.code === 'authorization.denied'
@@ -1531,6 +2076,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         path: '/v1/garage/doors/door:garage-left/state',
         caller: 'user:homeowner',
         bearerJws: tokens.homeowner,
+        expectedAudit: {
+          eventTypes: TRACE_AUTHORIZED_READ,
+          principal: DEMO_PRINCIPALS.homeowner,
+          authzOutcome: 'permitted',
+          stateOutcome: 'known',
+        },
         evaluate: ({ status, body }) => {
           const res = body as GarageDoorStateResourceResponseT
           const ok =
@@ -1573,7 +2124,6 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         }),
         '2026-08-06T12:05:00.000Z',
       )
-      // Advance local clock past futureTs -> MUST stay unknown!
       currentTimeMs = Date.parse('2026-08-06T12:15:05.000Z')
       await invokeHttp({
         id: '17b-track2-future-skew-catchup',
@@ -1581,6 +2131,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         path: '/v1/garage/doors/door:garage-main/state',
         caller: 'user:homeowner',
         bearerJws: tokens.homeowner,
+        expectedAudit: {
+          eventTypes: TRACE_AUTHORIZED_READ,
+          principal: DEMO_PRINCIPALS.homeowner,
+          authzOutcome: 'permitted',
+          stateOutcome: 'unknown',
+        },
         evaluate: ({ status, body }) => {
           const res = body as GarageDoorStateResourceResponseT
           const ok =
@@ -1618,6 +2174,14 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         makeHaState('binary_sensor.right_garage_door_contact', 'off', '2026-08-06T12:15:15.000Z', {
           device_class: 'garage_door',
         }),
+        makeHaState('cover.ambiguous_garage_a', 'closed', '2026-08-06T12:15:15.000Z', {
+          device_class: 'garage',
+          current_position: 0,
+        }),
+        makeHaState('cover.ambiguous_garage_b', 'closed', '2026-08-06T12:15:15.000Z', {
+          device_class: 'garage',
+          current_position: 0,
+        }),
       ])
       await haClient.refreshStates()
       currentTimeMs = Date.parse('2026-08-06T12:15:22.000Z')
@@ -1636,6 +2200,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         path: '/v1/garage/doors/door:garage-main/state',
         caller: 'user:homeowner',
         bearerJws: tokens.homeowner,
+        expectedAudit: {
+          eventTypes: TRACE_AUTHORIZED_READ,
+          principal: DEMO_PRINCIPALS.homeowner,
+          authzOutcome: 'permitted',
+          stateOutcome: 'unknown',
+        },
         evaluate: ({ status, body }) => {
           const res = body as GarageDoorStateResourceResponseT
           const ok =
@@ -1698,6 +2268,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         path: '/v1/garage/doors/door:garage-left/state',
         caller: 'user:homeowner',
         bearerJws: tokens.homeowner,
+        expectedAudit: {
+          eventTypes: TRACE_AUTHORIZED_READ,
+          principal: DEMO_PRINCIPALS.homeowner,
+          authzOutcome: 'permitted',
+          stateOutcome: 'known',
+        },
         evaluate: ({ status, body }) => {
           const res = body as GarageDoorStateResourceResponseT
           const ok =
@@ -1751,6 +2327,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
         path: '/v1/garage/doors/door:garage-right/state',
         caller: 'user:homeowner',
         bearerJws: tokens.homeowner,
+        expectedAudit: {
+          eventTypes: TRACE_AUTHORIZED_READ,
+          principal: DEMO_PRINCIPALS.homeowner,
+          authzOutcome: 'permitted',
+          stateOutcome: 'ambiguous',
+        },
         evaluate: ({ status, body }) => {
           const res = body as GarageDoorStateResourceResponseT
           const ok =
@@ -1769,6 +2351,65 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       })
     }
 
+    // 18. Ambiguous-topology garage door (`door:garage-ambiguous`, two equal-priority primary entities):
+    //     - Unauthorized neighbor -> indistinguishable 403 (0 reads, 0 candidate disclosure)
+    //     - Authorized homeowner -> fail-closed 409 state.ambiguous (0 reads, 0 candidate/HA disclosure, binding_failure audited)
+    await invokeHttp({
+      id: '18a-ambiguous-topology-neighbor-denied',
+      title: 'Ambiguous topology door:garage-ambiguous (unauthorized) -> uniform 403 (0 reads)',
+      path: '/v1/garage/doors/door:garage-ambiguous/state',
+      caller: 'user:neighbor',
+      bearerJws: tokens.neighbor,
+      expectZeroReads: true,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHZ_DENIED,
+        principal: DEMO_PRINCIPALS.neighbor,
+        authzOutcome: 'denied',
+        authzReasonCode: 'relationship_denied',
+      },
+      evaluate: ({ status, body, responseText }) => {
+        const prob = body as ProblemDetailsT
+        const mainProb = neighborMain.body as ProblemDetailsT
+        const ok =
+          status === 403 &&
+          prob.code === mainProb.code &&
+          prob.detail === mainProb.detail &&
+          prob.instance === mainProb.instance &&
+          !responseText.includes('entity:garage-ambiguous-cover')
+        return { passed: ok, outcome: 'denied', problemCode: prob.code, warningCodes: [] }
+      },
+    })
+    await invokeHttp({
+      id: '18b-ambiguous-topology-homeowner-fail-closed',
+      title:
+        'Ambiguous topology door:garage-ambiguous (authorized) -> fail-closed 409 state.ambiguous (0 reads)',
+      path: '/v1/garage/doors/door:garage-ambiguous/state',
+      caller: 'user:homeowner',
+      bearerJws: tokens.homeowner,
+      expectZeroReads: true,
+      expectedAudit: {
+        eventTypes: TRACE_BINDING_FAILURE,
+        principal: DEMO_PRINCIPALS.homeowner,
+        authzOutcome: 'permitted',
+        bindingMismatchKind: 'resource_id',
+      },
+      evaluate: ({ status, body, responseText }) => {
+        const prob = body as ProblemDetailsT
+        const ok =
+          status === 409 &&
+          prob.code === 'state.ambiguous' &&
+          prob.instance === GetGarageDoorState.path &&
+          !responseText.includes('entity:garage-ambiguous-cover') &&
+          !responseText.includes('cover.ambiguous_garage')
+        return {
+          passed: ok,
+          outcome: 'ambiguous_topology_refused',
+          problemCode: prob.code,
+          warningCodes: [],
+        }
+      },
+    })
+
     // 16c: Advance clock to guest expiry boundary (18:00:00Z) -> previously permitted guest immediately denied (0 reads, zero caching)
     currentTimeMs = Date.parse('2026-08-06T18:00:00.000Z')
     await invokeHttp({
@@ -1778,6 +2419,12 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
       caller: 'user:guest-active (at expiry)',
       bearerJws: tokens.guestActive,
       expectZeroReads: true,
+      expectedAudit: {
+        eventTypes: TRACE_AUTHZ_DENIED,
+        principal: DEMO_PRINCIPALS.guestActive,
+        authzOutcome: 'denied',
+        authzReasonCode: 'relationship_denied',
+      },
       evaluate: ({ status, body }) => {
         const prob = body as ProblemDetailsT
         const ok = status === 403 && prob.code === 'authorization.denied'
@@ -1805,12 +2452,14 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
   )
   const zeroSecretLeakage = secretSentinels.every((secret) => !combinedSerialized.includes(secret))
 
-  const passedScenarios = scenarios.filter((s) => s.passed).length
+  const passedHttpScenarios = httpScenarios.filter((s) => s.passed).length
+  const passedInternalVerifications = internalVerifications.filter((v) => v.passed).length
   const allPassed =
-    passedScenarios === scenarios.length &&
+    passedHttpScenarios === httpScenarios.length &&
+    passedInternalVerifications === internalVerifications.length &&
     allContractsValid &&
     allZeroReadDenialsVerified &&
-    allAuditTracesJoined &&
+    allAuditTracesVerified &&
     zeroActuationCommands &&
     zeroSubstrateLeakage &&
     zeroSecretLeakage
@@ -1820,17 +2469,20 @@ export async function runGarageHttpOfflineDemo(): Promise<GarageHttpOfflineDemoR
     endpoint: GetGarageDoorState.path,
     operationId: GetGarageDoorState.operationId,
     executedAtIso: now().toISOString(),
-    totalScenarios: scenarios.length,
-    passedScenarios,
+    totalHttpScenarios: httpScenarios.length,
+    passedHttpScenarios,
+    totalInternalVerifications: internalVerifications.length,
+    passedInternalVerifications,
     allPassed,
     allContractsValid,
     allZeroReadDenialsVerified,
-    allAuditTracesJoined,
+    allAuditTracesVerified,
     receivedHaCommandTypes,
     zeroActuationCommands,
     zeroSubstrateLeakage,
     zeroSecretLeakage,
-    scenarios: Object.freeze(scenarios),
+    httpScenarios: Object.freeze(httpScenarios),
+    internalVerifications: Object.freeze(internalVerifications),
   })
 }
 
@@ -1838,17 +2490,19 @@ export function formatGarageHttpDemoReport(report: GarageHttpOfflineDemoReport):
   const lines: string[] = [
     `=== ${report.title} ===`,
     `Endpoint: ${report.endpoint} (${report.operationId})`,
-    `Scenarios passed: ${String(report.passedScenarios)}/${String(report.totalScenarios)} | ` +
+    `HTTP scenarios passed: ${String(report.passedHttpScenarios)}/${String(report.totalHttpScenarios)} | ` +
+      `Internal recovery verifications passed: ${String(report.passedInternalVerifications)}/${String(report.totalInternalVerifications)} | ` +
       `contracts_valid=${String(report.allContractsValid)} | ` +
       `zero_read_denials=${String(report.allZeroReadDenialsVerified)} | ` +
-      `audit_traces_joined=${String(report.allAuditTracesJoined)} | ` +
+      `audit_traces_verified=${String(report.allAuditTracesVerified)} | ` +
       `zero_actuation=${String(report.zeroActuationCommands)} | ` +
       `zero_substrate_leak=${String(report.zeroSubstrateLeakage)} | ` +
       `zero_secret_leak=${String(report.zeroSecretLeakage)}`,
     '',
+    '--- HTTP Scenarios ---',
   ]
 
-  for (const s of report.scenarios) {
+  for (const s of report.httpScenarios) {
     const marker = s.passed ? 'PASS' : 'FAIL'
     const stateDesc =
       s.position !== undefined
@@ -1860,6 +2514,16 @@ export function formatGarageHttpDemoReport(report: GarageHttpOfflineDemoReport):
     lines.push(
       `[${marker}] ${s.id} | HTTP ${String(s.httpStatus)} | ${s.caller} | ${stateDesc}${warnings} | ` +
         `reads=${String(s.substrateReadCount)} | audit=[${s.auditEventTypes.join(' -> ')}]`,
+    )
+  }
+
+  lines.push('', '--- Internal Recovery Verifications (non-HTTP) ---')
+  for (const v of report.internalVerifications) {
+    const marker = v.passed ? 'INTERNAL PASS' : 'INTERNAL FAIL'
+    lines.push(
+      `[${marker}] ${v.id} | ${v.outcome} | flushed=${String(v.flushedCount)} ` +
+        `remaining=${String(v.remainingCount)} duplicates=${String(v.duplicateCount)} | ` +
+        `replayed=[${v.replayedAuditEventTypes.join(' -> ')}]`,
     )
   }
 

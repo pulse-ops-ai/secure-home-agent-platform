@@ -16,16 +16,19 @@ export {
   type RunningGovernedControlPlane,
 } from './garage-api.module.js'
 export {
+  GARAGE_DOOR_API_RUNTIME_ERROR_CODES,
   GarageDoorApiService,
   type HandleGetGarageDoorStateInput,
   type HandleGetGarageDoorStateResult,
 } from './garage-door-api.service.js'
 export { GarageDoorController } from './garage-door.controller.js'
 export {
+  createGovernedDemoAuthorizationTuples,
   createGovernedDemoTopology,
   formatGarageHttpDemoReport,
   runGarageHttpOfflineDemo,
   type GarageHttpDemoScenarioRecord,
+  type GarageHttpInternalVerificationRecord,
   type GarageHttpOfflineDemoReport,
 } from './garage-http-demo.js'
 export {

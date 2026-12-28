@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
+import { Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import {
   GetGarageDoorState,
@@ -73,7 +74,9 @@ import {
   type RunningGovernedControlPlane,
   startGovernedControlPlane,
 } from './garage-api.module.js'
+import { GARAGE_DOOR_API_RUNTIME_ERROR_CODES } from './garage-door-api.service.js'
 import {
+  createGovernedDemoAuthorizationTuples,
   createGovernedDemoTopology,
   formatGarageHttpDemoReport,
   runGarageHttpOfflineDemo,
@@ -89,9 +92,40 @@ const RAW_SUBSTRATE_SENTINELS: readonly string[] = [
   'binary_sensor.left_garage_door_contact',
   'cover.right_garage_door',
   'binary_sensor.right_garage_door_contact',
+  'cover.ambiguous_garage_a',
+  'cover.ambiguous_garage_b',
   'lock.front_door',
   'camera.front_porch',
 ]
+
+function createLogCapture(): {
+  readonly stream: Writable
+  raw(): string
+  records(): Array<Record<string, unknown>>
+} {
+  let buffer = ''
+  const stream = new Writable({
+    write(chunk: unknown, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+      buffer +=
+        typeof chunk === 'string'
+          ? chunk
+          : Buffer.isBuffer(chunk)
+            ? chunk.toString('utf8')
+            : String(chunk)
+      callback()
+    },
+  })
+  return {
+    stream,
+    raw: () => buffer,
+    records: () =>
+      buffer
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as Record<string, unknown>),
+  }
+}
 
 function makeHaState(
   entityId: string,
@@ -242,6 +276,7 @@ async function createGovernedHarness(
     readonly authorization?: GovernedAuthorizationOption
     readonly bufferCapacity?: number
     readonly auditSink?: HouseholdAuditSink
+    readonly logDestination?: Writable
   } = {},
 ): Promise<GovernedHttpHarness> {
   const haAuthToken = `test-ha-${randomBytes(16).toString('hex')}`
@@ -277,6 +312,14 @@ async function createGovernedHarness(
       }),
       makeHaState('binary_sensor.right_garage_door_contact', 'on', initialTs, {
         device_class: 'garage_door',
+      }),
+      makeHaState('cover.ambiguous_garage_a', 'closed', initialTs, {
+        device_class: 'garage',
+        current_position: 0,
+      }),
+      makeHaState('cover.ambiguous_garage_b', 'closed', initialTs, {
+        device_class: 'garage',
+        current_position: 0,
       }),
     ],
     onGetStates: ({ subscriptionId, reply }) => {
@@ -348,7 +391,8 @@ async function createGovernedHarness(
   })
 
   const controlPlane = await startGovernedControlPlane({
-    silentLogs: true,
+    silentLogs: options.logDestination === undefined,
+    ...(options.logDestination !== undefined ? { logDestination: options.logDestination } : {}),
     identity: {
       verifier: issuer.verifierConfig,
       normalization: issuer.defaultNormalizationPolicy,
@@ -357,7 +401,7 @@ async function createGovernedHarness(
     reader,
     authorization: options.authorization ?? {
       kind: 'openfga_reference',
-      tuples: HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+      tuples: createGovernedDemoAuthorizationTuples(),
     },
     audit: {
       ...(options.bufferCapacity !== undefined ? { bufferCapacity: options.bufferCapacity } : {}),
@@ -416,9 +460,13 @@ describe('Governed GET /v1/garage/doors/{doorId}/state API (Issue #35)', () => {
     expect(getOp?.responses['200']?.content['application/json'].schema).toEqual({
       $ref: '#/components/schemas/GarageDoorStateResourceResponse',
     })
-    expect(getOp?.responses['default']?.content['application/json'].schema).toEqual({
+    expect(getOp?.responses['default']?.content['application/problem+json'].schema).toEqual({
       $ref: '#/components/schemas/ProblemDetails',
     })
+    expect('application/json' in (getOp?.responses['default']?.content ?? {})).toBe(false)
+    expect(GetGarageDoorState.errorResponses).toEqual(GARAGE_DOOR_API_RUNTIME_ERROR_CODES)
+    expect(GetGarageDoorState.errorResponses).toContain('authorization.binding_failure')
+    expect(GetGarageDoorState.errorResponses).toContain('state.ambiguous')
     expect(getOp?.['x-capability']).toBe('household.garage.read')
     expect(getOp?.['x-side-effect']).toBe('read-only')
     expect(getOp?.['x-mcp']).toMatchObject({ eligible: false })
@@ -1258,25 +1306,42 @@ describe('Governed GET /v1/garage/doors/{doorId}/state API (Issue #35)', () => {
       'household.state.read',
     ])
 
-    // 2. Overflow specifically at Step E (`household.state.read`): buffer capacity 2 -> authn(1/2), authz(2/2), state.read(OVERFLOW!) -> MUST fail closed 503 and NEVER return household state!
+    // 2. Overflow specifically at Step E (`household.state.read`): buffer capacity 2 -> authn(1/2), authz(2/2),
+    //    authorized sensor read occurs (reads > 0), then state.read(OVERFLOW!) -> MUST fail closed 503 and NEVER return household state!
     const h2 = await createGovernedHarness({ bufferCapacity: 2 })
     h2.controlPlane.primaryAuditSink?.simulateOutage('VPS offline', 'vps_down')
+    h2.reader.reset()
+    const corrPostReadOverflow = 'corr-overflow-state-read'
     const resOverflowStateRead = await fetch(
       `${h2.controlPlane.url}/v1/garage/doors/door:garage-main/state`,
       {
         headers: {
           authorization: `Bearer ${h2.tokens.homeowner}`,
-          'x-correlation-id': 'corr-overflow-state-read',
+          'x-correlation-id': corrPostReadOverflow,
         },
       },
     )
     expect(resOverflowStateRead.status).toBe(503)
+    expect(resOverflowStateRead.headers.get('content-type')).toContain('application/problem+json')
+    // Distinguish explicitly from pre-read overflow: authorized sensor read occurred before final audit write overflowed
+    expect(h2.reader.getMetrics().totalStateReadCalls).toBeGreaterThan(0)
     const overflowText = await resOverflowStateRead.text()
     assertNoSubstrateOrSecretLeak(overflowText, h2.allSecrets)
     const probStateRead = JSON.parse(overflowText) as ProblemDetailsT
+    expect(ProblemDetails.safeParse(probStateRead).success).toBe(true)
     expect(probStateRead.code).toBe('degraded.dependency_unavailable')
     expect(probStateRead.unavailable_dependency).toBe('audit-primary-sink')
     expect(overflowText).not.toContain('"position"')
+    expect(overflowText).not.toContain('"closed"')
+    expect(overflowText).not.toContain('"known"')
+    expect(overflowText).not.toContain('entity:garage-main')
+
+    const bufferedBeforeStateReadOverflow =
+      await h2.controlPlane.auditSink.queryByCorrelationId(corrPostReadOverflow)
+    assertCausalAuditChain(bufferedBeforeStateReadOverflow, corrPostReadOverflow, [
+      'household.authn.succeeded',
+      'household.authz.decided',
+    ])
   })
 
   it('rejects aliases, raw HA entity IDs, and query parameters with 400 and ZERO reads; enforces non-disclosing denial and post-permit binding failure on non-garage/unmapped IDs', async () => {
@@ -1711,19 +1776,315 @@ describe('Governed GET /v1/garage/doors/{doorId}/state API (Issue #35)', () => {
     expect(report.allPassed).toBe(true)
     expect(report.allContractsValid).toBe(true)
     expect(report.allZeroReadDenialsVerified).toBe(true)
-    expect(report.allAuditTracesJoined).toBe(true)
+    expect(report.allAuditTracesVerified).toBe(true)
     expect(report.zeroActuationCommands).toBe(true)
     expect(report.zeroSubstrateLeakage).toBe(true)
     expect(report.zeroSecretLeakage).toBe(true)
-    expect(report.passedScenarios).toBe(report.totalScenarios)
-    expect(report.totalScenarios).toBeGreaterThanOrEqual(40)
+    expect(report.passedHttpScenarios).toBe(report.totalHttpScenarios)
+    expect(report.totalHttpScenarios).toBeGreaterThanOrEqual(44)
+    expect(report.passedInternalVerifications).toBe(report.totalInternalVerifications)
+    expect(report.totalInternalVerifications).toBeGreaterThanOrEqual(2)
+
+    const preReadOverflow = report.httpScenarios.find((s) => s.id === '14b-audit-overflow-pre-read')
+    expect(preReadOverflow?.httpStatus).toBe(503)
+    expect(preReadOverflow?.substrateReadCount).toBe(0)
+    expect(preReadOverflow?.auditTraceVerified).toBe(true)
+
+    const postReadOverflow = report.httpScenarios.find(
+      (s) => s.id === '14d2-audit-overflow-post-read',
+    )
+    expect(postReadOverflow?.httpStatus).toBe(503)
+    expect(postReadOverflow?.substrateReadCount).toBeGreaterThan(0)
+    expect(postReadOverflow?.outcome).toBe('post_read_audit_overflow_refused')
+    expect(postReadOverflow?.auditTraceVerified).toBe(true)
+
+    const ambigNeighbor = report.httpScenarios.find(
+      (s) => s.id === '18a-ambiguous-topology-neighbor-denied',
+    )
+    expect(ambigNeighbor?.httpStatus).toBe(403)
+    expect(ambigNeighbor?.substrateReadCount).toBe(0)
+    expect(ambigNeighbor?.auditTraceVerified).toBe(true)
+
+    const ambigHomeowner = report.httpScenarios.find(
+      (s) => s.id === '18b-ambiguous-topology-homeowner-fail-closed',
+    )
+    expect(ambigHomeowner?.httpStatus).toBe(409)
+    expect(ambigHomeowner?.problemCode).toBe('state.ambiguous')
+    expect(ambigHomeowner?.substrateReadCount).toBe(0)
+    expect(ambigHomeowner?.auditTraceVerified).toBe(true)
+
+    expect(report.internalVerifications.map((v) => v.id)).toEqual([
+      '14c-audit-fifo-replay',
+      '14e-audit-post-read-recovery',
+    ])
 
     const formatted = formatGarageHttpDemoReport(report)
     expect(formatted).toContain('GET /v1/garage/doors/{doorId}/state')
+    expect(formatted).toContain('HTTP scenarios passed:')
+    expect(formatted).toContain('Internal recovery verifications passed:')
     expect(formatted).toContain('contracts_valid=true')
     expect(formatted).toContain('zero_read_denials=true')
-    expect(formatted).toContain('audit_traces_joined=true')
+    expect(formatted).toContain('audit_traces_verified=true')
     expect(formatted).toContain('zero_actuation=true')
+  })
+
+  it('never reflects raw Home Assistant entity IDs or secret-shaped path segments in ProblemDetails.instance, HTTP responses, headers, or structured Winston logs', async () => {
+    const logCapture = createLogCapture()
+    const h = await createGovernedHarness({ logDestination: logCapture.stream })
+    const baseUrl = h.controlPlane.url
+
+    const haProbeIds = ['cover.main_garage_door', 'cover.garage_main'] as const
+    const secretPathSentinels: readonly string[] = [
+      ['gh', 'p_', 'S'.repeat(24)].join(''),
+      ['sk', '-', 'T'.repeat(24)].join(''),
+      [
+        'Be',
+        'arer ',
+        'ey',
+        'JhbGciOiJFZERTQSJ9',
+        '.',
+        'eyJzdWIiOiJ1c2VyOmF0dGFja2VyIn0',
+        '.',
+        'c2lnbmF0dXJlMTIzNA',
+      ].join(''),
+      ['SYNTH-PATH-SECRET-', '98765'].join(''),
+    ]
+    const allForbiddenValues: readonly string[] = [
+      ...haProbeIds,
+      ...secretPathSentinels,
+      ...h.allSecrets,
+    ]
+
+    const probeRequests: Array<{
+      readonly name: string
+      readonly path: string
+      readonly headers: Readonly<Record<string, string>>
+      readonly expectedStatus: number
+      readonly expectedInstance: string
+      readonly expectedCode?: string
+    }> = []
+
+    for (const haId of haProbeIds) {
+      probeRequests.push(
+        {
+          name: `auth-ha-${haId}`,
+          path: `/v1/garage/doors/${encodeURIComponent(haId)}/state`,
+          headers: { authorization: `Bearer ${h.tokens.homeowner}` },
+          expectedStatus: 400,
+          expectedInstance: '/v1/garage/doors/{doorId}/state',
+          expectedCode: 'validation.invalid_input',
+        },
+        {
+          name: `unauth-ha-${haId}`,
+          path: `/v1/garage/doors/${encodeURIComponent(haId)}/state`,
+          headers: {},
+          expectedStatus: 401,
+          expectedInstance: '/v1/garage/doors/{doorId}/state',
+          expectedCode: 'authentication.required',
+        },
+        {
+          name: `notfound-ha-${haId}`,
+          path: `/v1/garage/doors/${encodeURIComponent(haId)}/close`,
+          headers: { authorization: `Bearer ${h.tokens.homeowner}` },
+          expectedStatus: 404,
+          expectedInstance: '/v1/garage/doors/{doorId}/close',
+        },
+      )
+    }
+
+    for (let i = 0; i < secretPathSentinels.length; i += 1) {
+      const sentinel = secretPathSentinels[i]!
+      probeRequests.push(
+        {
+          name: `auth-secret-${i}`,
+          path: `/v1/garage/doors/${encodeURIComponent(sentinel)}/state`,
+          headers: { authorization: `Bearer ${h.tokens.homeowner}` },
+          expectedStatus: 400,
+          expectedInstance: '/v1/garage/doors/{doorId}/state',
+          expectedCode: 'validation.invalid_input',
+        },
+        {
+          name: `unauth-secret-${i}`,
+          path: `/v1/garage/doors/${encodeURIComponent(sentinel)}/state`,
+          headers: {},
+          expectedStatus: 401,
+          expectedInstance: '/v1/garage/doors/{doorId}/state',
+          expectedCode: 'authentication.required',
+        },
+        {
+          name: `notfound-secret-${i}`,
+          path: `/v1/garage/doors/${encodeURIComponent(sentinel)}/close`,
+          headers: { authorization: `Bearer ${h.tokens.homeowner}` },
+          expectedStatus: 404,
+          expectedInstance: '/v1/garage/doors/{doorId}/close',
+        },
+      )
+    }
+
+    for (const probe of probeRequests) {
+      h.reader.reset()
+      const res = await fetch(`${baseUrl}${probe.path}`, { headers: probe.headers })
+      const responseBodyText = await res.text()
+      const serializedHeaders = JSON.stringify(Object.fromEntries(res.headers.entries()))
+
+      expect(res.status, probe.name).toBe(probe.expectedStatus)
+      expect(res.headers.get('content-type'), probe.name).toContain('application/problem+json')
+      expect(h.reader.getMetrics().totalStateReadCalls, probe.name).toBe(0)
+
+      const parsed = JSON.parse(responseBodyText) as Record<string, unknown>
+      expect(parsed['instance'], probe.name).toBe(probe.expectedInstance)
+      if (probe.expectedCode !== undefined) {
+        expect(parsed['code'], probe.name).toBe(probe.expectedCode)
+      }
+
+      for (const forbidden of allForbiddenValues) {
+        expect(responseBodyText, `${probe.name} body`).not.toContain(forbidden)
+        expect(serializedHeaders, `${probe.name} headers`).not.toContain(forbidden)
+      }
+    }
+
+    // Close control plane cleanly so Winston flushes all buffered request-completion/rejection logs.
+    await h.controlPlane.close('log_capture_flush')
+
+    const rawLogs = logCapture.raw()
+    const records = logCapture.records()
+    expect(records.length).toBeGreaterThan(0)
+
+    const completedLogs = records.filter((r) => r['message'] === 'http.request.completed')
+    expect(completedLogs.length).toBeGreaterThanOrEqual(probeRequests.length)
+    expect(completedLogs.some((r) => r['url'] === '/v1/garage/doors/{doorId}/state')).toBe(true)
+    expect(completedLogs.some((r) => r['url'] === '/v1/garage/doors/{doorId}/close')).toBe(true)
+
+    for (const forbidden of allForbiddenValues) {
+      expect(rawLogs, 'Winston raw logs').not.toContain(forbidden)
+      expect(rawLogs, 'Winston raw logs (encoded)').not.toContain(encodeURIComponent(forbidden))
+    }
+  })
+
+  it('fails closed on ambiguous garage-door topology (multiple equal primary entities without primary_entity_id) with non-disclosing 403 for unauthorized callers and 409 state.ambiguous with ZERO reads for authorized callers', async () => {
+    const h = await createGovernedHarness()
+    const baseUrl = h.controlPlane.url
+
+    const forbiddenCandidateDisclosures: readonly string[] = [
+      'cover.ambiguous_garage_a',
+      'cover.ambiguous_garage_b',
+      'entity:garage-ambiguous-cover-a',
+      'entity:garage-ambiguous-cover-b',
+      ...h.allSecrets,
+    ]
+
+    // 1. Unauthorized user:neighbor receives uniform non-disclosing 403 indistinguishable from door:garage-main & door:nonexistent, with ZERO reads
+    h.reader.reset()
+    const corrBaseline = 'corr-ambig-neighbor-baseline'
+    const baselineRes = await fetch(`${baseUrl}/v1/garage/doors/door:nonexistent/state`, {
+      headers: {
+        authorization: `Bearer ${h.tokens.neighbor}`,
+        'x-correlation-id': corrBaseline,
+      },
+    })
+    const baselineProb = (await baselineRes.json()) as ProblemDetailsT
+
+    h.reader.reset()
+    const corrNeighbor = 'corr-ambig-neighbor-denied'
+    const neighborRes = await fetch(`${baseUrl}/v1/garage/doors/door:garage-ambiguous/state`, {
+      headers: {
+        authorization: `Bearer ${h.tokens.neighbor}`,
+        'x-correlation-id': corrNeighbor,
+      },
+    })
+    const neighborText = await neighborRes.text()
+    expect(neighborRes.status).toBe(403)
+    expect(neighborRes.headers.get('content-type')).toContain('application/problem+json')
+    expect(h.reader.getMetrics().totalStateReadCalls).toBe(0)
+    for (const sentinel of forbiddenCandidateDisclosures) {
+      expect(neighborText).not.toContain(sentinel)
+    }
+
+    const neighborProb = JSON.parse(neighborText) as ProblemDetailsT
+    expect(ProblemDetails.safeParse(neighborProb).success).toBe(true)
+    expect(neighborProb.code).toBe('authorization.denied')
+    expect(neighborProb.title).toBe(baselineProb.title)
+    expect(neighborProb.detail).toBe(baselineProb.detail)
+    expect(neighborProb.type).toBe(baselineProb.type)
+    expect(neighborProb.instance).toBe('/v1/garage/doors/{doorId}/state')
+
+    const neighborTrace = await h.controlPlane.auditSink.queryByCorrelationId(corrNeighbor)
+    assertCausalAuditChain(neighborTrace, corrNeighbor, [
+      'household.authn.succeeded',
+      'household.authz.decided',
+    ])
+    expect(neighborTrace[1]?.outcome).toBe('denied')
+
+    // 2. Authorized user:homeowner AND delegated agent:home-status fail closed with 409 state.ambiguous,
+    //    ZERO sensor reads (never guessing `known:closed`!), zero candidate/substrate disclosure, and complete causal trace.
+    const authorizedCallers: ReadonlyArray<{
+      readonly label: string
+      readonly bearerJws: string
+      readonly expectedSub: string
+      readonly expectedType: 'user' | 'agent'
+    }> = [
+      {
+        label: 'homeowner',
+        bearerJws: h.tokens.homeowner,
+        expectedSub: 'user:homeowner',
+        expectedType: 'user',
+      },
+      {
+        label: 'delegated-agent',
+        bearerJws: h.tokens.delegatedAgentForHomeowner,
+        expectedSub: 'agent:home-status',
+        expectedType: 'agent',
+      },
+    ]
+
+    for (const caller of authorizedCallers) {
+      h.reader.reset()
+      const corrId = `corr-ambig-authorized-${caller.label}`
+      const res = await fetch(`${baseUrl}/v1/garage/doors/door:garage-ambiguous/state`, {
+        headers: {
+          authorization: `Bearer ${caller.bearerJws}`,
+          'x-correlation-id': corrId,
+        },
+      })
+      const responseText = await res.text()
+      expect(res.status, caller.label).toBe(409)
+      expect(res.headers.get('content-type'), caller.label).toContain('application/problem+json')
+      expect(h.reader.getMetrics().totalStateReadCalls, caller.label).toBe(0)
+      expect(h.reader.getMetrics().getHealthCalls, caller.label).toBe(0)
+
+      for (const sentinel of forbiddenCandidateDisclosures) {
+        expect(responseText, caller.label).not.toContain(sentinel)
+      }
+      expect(responseText, caller.label).not.toContain('"closed"')
+      expect(responseText, caller.label).not.toContain('"known"')
+
+      const prob = JSON.parse(responseText) as ProblemDetailsT
+      expect(ProblemDetails.safeParse(prob).success, caller.label).toBe(true)
+      expect(prob.code, caller.label).toBe('state.ambiguous')
+      expect(GetGarageDoorState.errorResponses).toContain(prob.code)
+      expect(prob.instance, caller.label).toBe('/v1/garage/doors/{doorId}/state')
+      expect(prob.correlation_id, caller.label).toBe(corrId)
+
+      const trace = await h.controlPlane.auditSink.queryByCorrelationId(corrId)
+      assertNoSubstrateOrSecretLeak(JSON.stringify(trace), h.allSecrets)
+      assertCausalAuditChain(trace, corrId, [
+        'household.authn.succeeded',
+        'household.authz.decided',
+        'household.authz.binding_failure',
+      ])
+      expect(trace.every((evt) => evt.principal.sub === caller.expectedSub)).toBe(true)
+      expect(trace.every((evt) => evt.principal.principal_type === caller.expectedType)).toBe(true)
+      if (
+        trace[1]?.event_type === 'household.authz.decided' &&
+        trace[2]?.event_type === 'household.authz.binding_failure'
+      ) {
+        expect(trace[1].outcome).toBe('permitted')
+        expect(trace[2].decision_id).toBe(trace[1].decision_id)
+        expect(trace[2].mismatch_kind).toBe('resource_id')
+        expect(trace[2].expected_resource_id).toBe('door:garage-ambiguous')
+        expect(trace[2].observed_resource_id).toBe('door:garage-ambiguous')
+      }
+    }
   })
 
   it('rejects PlatformResourceId-shaped aliases and non-device canonical IDs (home/area/entity) with ZERO reads and no redirect (N6)', async () => {
@@ -2199,18 +2560,26 @@ describe('Governed GET /v1/garage/doors/{doorId}/state API (Issue #35)', () => {
     expect(human.exitCode).toBe(0)
     expect(human.stderr).toBe('')
     expect(human.stdout).toContain('GET /v1/garage/doors/{doorId}/state')
+    expect(human.stdout).toContain('HTTP scenarios passed:')
+    expect(human.stdout).toContain('Internal recovery verifications passed:')
     expect(human.stdout).toContain('contracts_valid=true')
     expect(human.stdout).toContain('zero_read_denials=true')
+    expect(human.stdout).toContain('audit_traces_verified=true')
 
     const jsonRes = await runCli(['--json'])
     expect(jsonRes.exitCode).toBe(0)
     expect(jsonRes.stderr).toBe('')
     const parsed = JSON.parse(jsonRes.stdout) as {
       readonly allPassed: boolean
-      readonly totalScenarios: number
-      readonly passedScenarios: number
+      readonly allAuditTracesVerified: boolean
+      readonly totalHttpScenarios: number
+      readonly passedHttpScenarios: number
+      readonly totalInternalVerifications: number
+      readonly passedInternalVerifications: number
     }
     expect(parsed.allPassed).toBe(true)
-    expect(parsed.passedScenarios).toBe(parsed.totalScenarios)
+    expect(parsed.allAuditTracesVerified).toBe(true)
+    expect(parsed.passedHttpScenarios).toBe(parsed.totalHttpScenarios)
+    expect(parsed.passedInternalVerifications).toBe(parsed.totalInternalVerifications)
   })
 })

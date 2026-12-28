@@ -31,6 +31,7 @@ import {
   type HouseholdPrincipalT,
   type HouseholdResourceRefT,
   type PlatformResourceIdT,
+  type ProblemCodeT,
   type ProblemFieldErrorT,
   type ResponseWarningT,
 } from '@secure-home/contracts'
@@ -66,9 +67,9 @@ import {
 import {
   buildGarageDoorStateResourceResponse,
   GARAGE_DOOR_CAPABILITY_CLASS,
+  type CanonicalGarageDoorLookupResult,
   type GarageDoorStateService,
 } from '../household-state/index.js'
-import { stripQueryString } from '../http/index.js'
 import {
   authenticationFailureToProblemDetails,
   resolveCallerCorrelationContext,
@@ -90,6 +91,26 @@ const HOUSEHOLD_STATE_BOUNDARY_DEPENDENCY = 'household-state-boundary'
 
 const UNIFORM_AUTHZ_DENIED_DETAIL = 'Authorization policy denied the requested household read.'
 const UNIFORM_DELEGATION_DENIED_DETAIL = 'Authorization policy denied the delegated household read.'
+const UNIFORM_AMBIGUOUS_BINDING_DETAIL =
+  'The requested garage door has an ambiguous primary entity binding and cannot be read safely without explicit disambiguation.'
+
+/**
+ * Exhaustive set of RFC 9457 `ProblemDetails` error codes emitted by
+ * `GarageDoorApiService` on HTTP error responses — aligned 1-to-1 with
+ * `GetGarageDoorState.errorResponses`.
+ */
+export const GARAGE_DOOR_API_RUNTIME_ERROR_CODES: readonly ProblemCodeT[] = Object.freeze([
+  'validation.invalid_input',
+  'authentication.required',
+  'authentication.invalid',
+  'authentication.expired',
+  'authorization.denied',
+  'authorization.delegation_denied',
+  'authorization.binding_failure',
+  'degraded.dependency_unavailable',
+  'resource.not_found',
+  'state.ambiguous',
+])
 
 export interface HandleGetGarageDoorStateInput {
   readonly rawDoorId: unknown
@@ -305,7 +326,10 @@ export class GarageDoorApiService {
   public async handleGetGarageDoorState(
     input: HandleGetGarageDoorStateInput,
   ): Promise<HandleGetGarageDoorStateResult> {
-    const instance = stripQueryString(input.rawUrl.length > 0 ? input.rawUrl : '/')
+    // Use the canonical route template for `ProblemDetails.instance` and authn
+    // rejection logs so caller-supplied raw HA entity IDs or secret-shaped path
+    // segments are never echoed into HTTP responses or logs.
+    const instance = GetGarageDoorState.path
 
     // -----------------------------------------------------------------------
     // Step A — Correlation + B3 Authentication + Spoofing Protection + Audit
@@ -514,22 +538,24 @@ export class GarageDoorApiService {
 
     // -----------------------------------------------------------------------
     // Step C — Canonical Resource Binding + Authorization BEFORE Sensor Read
-    //          (NEVER return 404 before authorization!)
+    //          (NEVER return 404 or 409 before authorization!)
     // -----------------------------------------------------------------------
-    const canonicalBinding =
+    const canonicalLookup: CanonicalGarageDoorLookupResult =
       this.#garageDoorStateService !== undefined
-        ? this.#garageDoorStateService.findCanonicalGarageDoor(doorId)
-        : undefined
+        ? this.#garageDoorStateService.lookupCanonicalGarageDoor(doorId)
+        : Object.freeze({ outcome: 'not_found' as const })
 
     const authzResource: HouseholdResourceRefT =
-      canonicalBinding !== undefined
-        ? canonicalBinding.resource
-        : Object.freeze({
-            kind: 'device',
-            id: doorId,
-            sensitivity: GetGarageDoorState.sensitivity,
-            capability_class: GARAGE_DOOR_CAPABILITY_CLASS,
-          })
+      canonicalLookup.outcome === 'bound'
+        ? canonicalLookup.binding.resource
+        : canonicalLookup.outcome === 'ambiguous'
+          ? canonicalLookup.resource
+          : Object.freeze({
+              kind: 'device',
+              id: doorId,
+              sensitivity: GetGarageDoorState.sensitivity,
+              capability_class: GARAGE_DOOR_CAPABILITY_CLASS,
+            })
 
     const authzRequest: AuthorizationDecisionRequestT = {
       contract_id: AUTHORIZATION_DECISION_REQUEST_ID,
@@ -791,6 +817,39 @@ export class GarageDoorApiService {
         }),
       )
     }
+
+    if (canonicalLookup.outcome === 'ambiguous') {
+      const bindingFailureEvent = trace.bindingFailure({
+        boundary: 'action_mediation',
+        decisionId: decision.decision_id,
+        expectedAction: GetGarageDoorState.capability,
+        observedAction: GetGarageDoorState.capability,
+        expectedResourceId: doorId,
+        observedResourceId: doorId,
+        mismatchKind: 'resource_id',
+        policyModelVersion: decision.policy_model_version,
+      })
+      await this.#recordAuditOrFailClosed(
+        bindingFailureEvent,
+        correlation,
+        instance,
+        recordBufferedWarning,
+      )
+
+      throw new GarageApiProblemException(
+        createProblemDetails({
+          code: 'state.ambiguous',
+          title: 'Ambiguous household resource binding',
+          detail: UNIFORM_AMBIGUOUS_BINDING_DETAIL,
+          requestId: correlation.request_id,
+          correlationId: correlation.correlation_id,
+          instance,
+        }),
+      )
+    }
+
+    const canonicalBinding =
+      canonicalLookup.outcome === 'bound' ? canonicalLookup.binding : undefined
 
     if (
       canonicalBinding === undefined ||

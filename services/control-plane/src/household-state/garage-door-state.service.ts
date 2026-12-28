@@ -270,6 +270,22 @@ export interface CanonicalGarageDoorBinding {
   readonly boundEntities: readonly TopologyEntity[]
 }
 
+export type CanonicalGarageDoorLookupResult =
+  | {
+      readonly outcome: 'bound'
+      readonly binding: CanonicalGarageDoorBinding
+    }
+  | {
+      readonly outcome: 'ambiguous'
+      readonly device: TopologyDevice
+      readonly resource: HouseholdResourceRefT
+      readonly reasonCode: 'multiple_primary_entities'
+      readonly candidateEntityIds: readonly PlatformResourceIdT[]
+    }
+  | {
+      readonly outcome: 'not_found'
+    }
+
 export interface BuildGarageDoorStateResourceResponseMeta {
   readonly requestId: CorrelationIdT
   readonly correlationId: CorrelationIdT
@@ -465,14 +481,16 @@ export class GarageDoorStateService {
   /**
    * Exact canonical platform `device.id` lookup for `capability:garage_door`
    * devices ONLY — performs ZERO alias, display-name, entity-ID, or fuzzy
-   * resolution, and touches ZERO substrate readers.
+   * resolution, touches ZERO substrate readers, and keeps unambiguous binding,
+   * multiple equal-priority primary entities (`ambiguous`), and `not_found`
+   * strictly distinct.
    */
-  public findCanonicalGarageDoor(
+  public lookupCanonicalGarageDoor(
     canonicalDoorId: PlatformResourceIdT,
-  ): CanonicalGarageDoorBinding | undefined {
+  ): CanonicalGarageDoorLookupResult {
     const device = this.#resolver.index.devicesById.get(canonicalDoorId)
     if (device === undefined || device.capability_class !== GARAGE_DOOR_CAPABILITY_CLASS) {
-      return undefined
+      return Object.freeze({ outcome: 'not_found' as const })
     }
 
     const matchingEntities = (this.#resolver.index.entitiesByDeviceId.get(device.id) ?? []).filter(
@@ -480,7 +498,17 @@ export class GarageDoorStateService {
         entity.device_id === device.id && entity.capability_class === GARAGE_DOOR_CAPABILITY_CLASS,
     )
     if (matchingEntities.length === 0) {
-      return undefined
+      return Object.freeze({ outcome: 'not_found' as const })
+    }
+
+    let deviceResource = toHouseholdResourceRef(device)
+    for (const entity of matchingEntities) {
+      if (SENSITIVITY_RANK[deviceResource.sensitivity] < SENSITIVITY_RANK[entity.sensitivity]) {
+        deviceResource = HouseholdResourceRef.parse({
+          ...deviceResource,
+          sensitivity: entity.sensitivity,
+        })
+      }
     }
 
     let primaryEntity: TopologyEntity | undefined
@@ -509,11 +537,17 @@ export class GarageDoorStateService {
       )
       const first = sorted[0]
       if (first === undefined) {
-        return undefined
+        return Object.freeze({ outcome: 'not_found' as const })
       }
-      const tiedCount = sorted.filter((entity) => entity.priority === first.priority).length
-      if (tiedCount > 1) {
-        return undefined
+      const tied = sorted.filter((entity) => entity.priority === first.priority)
+      if (tied.length > 1) {
+        return Object.freeze({
+          outcome: 'ambiguous' as const,
+          device,
+          resource: deviceResource,
+          reasonCode: 'multiple_primary_entities' as const,
+          candidateEntityIds: Object.freeze(tied.map((entity) => entity.id)),
+        })
       }
       primaryEntity = first
     }
@@ -521,22 +555,26 @@ export class GarageDoorStateService {
     const secondaryEntities = matchingEntities.filter((entity) => entity.id !== primaryEntity.id)
     const boundEntities = collectGarageDoorEntities(primaryEntity, secondaryEntities)
 
-    let resource = toHouseholdResourceRef(device)
-    for (const entity of boundEntities) {
-      if (SENSITIVITY_RANK[resource.sensitivity] < SENSITIVITY_RANK[entity.sensitivity]) {
-        resource = HouseholdResourceRef.parse({
-          ...resource,
-          sensitivity: entity.sensitivity,
-        })
-      }
-    }
-
     return Object.freeze({
-      device,
-      resource,
-      primaryEntity,
-      boundEntities,
+      outcome: 'bound' as const,
+      binding: Object.freeze({
+        device,
+        resource: deviceResource,
+        primaryEntity,
+        boundEntities,
+      }),
     })
+  }
+
+  /**
+   * Exact canonical platform `device.id` lookup returning the unambiguous
+   * binding or `undefined` when missing or ambiguous.
+   */
+  public findCanonicalGarageDoor(
+    canonicalDoorId: PlatformResourceIdT,
+  ): CanonicalGarageDoorBinding | undefined {
+    const lookup = this.lookupCanonicalGarageDoor(canonicalDoorId)
+    return lookup.outcome === 'bound' ? lookup.binding : undefined
   }
 
   /**
