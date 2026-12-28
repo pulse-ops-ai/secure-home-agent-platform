@@ -1,5 +1,5 @@
 import 'reflect-metadata'
-import { generateKeyPairSync } from 'node:crypto'
+import { createPublicKey, generateKeyPairSync } from 'node:crypto'
 import { createConnection } from 'node:net'
 import { Writable } from 'node:stream'
 import {
@@ -692,7 +692,16 @@ describe('Caller authentication — token verification, canonical principal norm
     it('rejects insecure verifier configuration at construction time', () => {
       const edPair = generateKeyPairSync('ed25519')
       const ecPair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
-      const weakRsa = generateKeyPairSync('rsa', { modulusLength: 1024 })
+      // Synthetic 1024-bit RSA public key constructed from JWK (avoids generating a weak keypair)
+      const weakRsaPublicKey = createPublicKey({
+        key: {
+          kty: 'RSA',
+          n: Buffer.alloc(128, 0x81).toString('base64url'),
+          e: 'AQAB',
+        },
+        format: 'jwk',
+      })
+      expect(weakRsaPublicKey.asymmetricKeyDetails?.modulusLength).toBe(1024)
       const privateEdJwk = edPair.privateKey.export({ format: 'jwk' })
 
       expect(
@@ -750,7 +759,7 @@ describe('Caller authentication — token verification, canonical principal norm
           new LocalAsymmetricTokenVerifier({
             issuer: issuer.issuer,
             audience: issuer.audience,
-            keys: [{ kid: 'k1', alg: 'RS256', publicKey: weakRsa.publicKey }],
+            keys: [{ kid: 'k1', alg: 'RS256', publicKey: weakRsaPublicKey }],
           }),
       ).toThrow(TokenVerifierConfigError)
 
