@@ -36,8 +36,10 @@ def test_terminal_disagreement_is_carried_unreconciled(adapter: Adapter, tmp_pat
         # then the PROCESS exits 124. Both facts land, neither wins.
         assert terminal.get("exit_code") == 124, terminal
         assert terminal.get("reported_outcome") == "0", terminal
+        assert terminal.get("transcript_terminal") == "success", terminal
     else:
         # The claude stub dies silently on SIGTERM: an exit code is
         # observed, and no provider-reported outcome is invented for it.
         assert terminal.get("exit_code") == 143, terminal
         assert "reported_outcome" not in terminal, terminal
+        assert "transcript_terminal" not in terminal, terminal

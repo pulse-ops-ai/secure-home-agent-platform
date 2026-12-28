@@ -10,9 +10,10 @@ providers — the only "claude" and "copilot" any conformance test can reach
 | [`copilot.cjs`](copilot.cjs) | the L6 spike evidence ([`docs/spikes/l6-copilot-cli/`](../../../docs/spikes/l6-copilot-cli/)): stdout JSONL frames, the persisted `events.jsonl` surface, and the exit-124-beside-`exitCode: 0` termination finding |
 
 Deterministic, offline, Node-stdlib only (they run before any install).
-Scenario selection via `STUB_SCENARIO` (`golden`, `hostile`, `forged`,
-`oversize`, `hang`); each records its argv to `STUB_ARGV_FILE` so the suite
-can assert what an adapter actually asked for.
+Scenario selection via `STUB_SCENARIO` (`golden`, `denial`, `hostile`,
+`forged`, `oversize`, `transcript_error`, `exit_conflict`, `hang`); each
+records its argv to `STUB_ARGV_FILE` so the suite can assert what an adapter
+actually asked for.
 
 ## What does not belong here
 

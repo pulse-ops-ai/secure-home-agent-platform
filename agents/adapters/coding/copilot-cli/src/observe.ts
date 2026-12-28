@@ -113,9 +113,41 @@ function consumeUsage(usage: Record<string, unknown>, out: BudgetedCollector): v
   }
 }
 
+type NormalizedTranscriptTerminal = 'success' | 'error' | 'unknown'
+
 interface TerminalScratch {
   reported_outcome?: string
-  transcript_terminal?: string
+  transcript_terminal?: NormalizedTranscriptTerminal
+}
+
+/**
+ * Normalize a Copilot CLI terminal frame into the platform's closed
+ * `transcript_terminal` semantic vocabulary (`'success' | 'error' | 'unknown'`,
+ * ADR-0013 decisions 3 and 5). Provider frame names (`'session.result'`,
+ * `'session.error'`) never leak upward: only an explicit zero `exitCode` with
+ * no error markers maps to `'success'`; non-zero `exitCode` or explicit error
+ * markers map to `'error'`; incomplete or ambiguous terminal frames map to
+ * `'unknown'`, failing closed against a zero exit code.
+ */
+function normalizeTranscriptTerminal(
+  type: string,
+  frame: Record<string, unknown>,
+  result: unknown,
+  exitCode: number | undefined,
+): NormalizedTranscriptTerminal {
+  const hasError =
+    type === 'error' ||
+    type.endsWith('.error') ||
+    frame['is_error'] === true ||
+    frame['error'] !== undefined ||
+    (isRecord(result) && (result['success'] === false || result['error'] !== undefined))
+
+  if (hasError) return 'error'
+  if (exitCode !== undefined) {
+    if (!Number.isFinite(exitCode)) return 'unknown'
+    return exitCode === 0 ? 'success' : 'error'
+  }
+  return 'unknown'
 }
 
 function consumeFrame(
@@ -192,11 +224,21 @@ function consumeFrame(
     return
   }
 
+  if (type === 'session.error') {
+    terminal.transcript_terminal = 'error'
+    const data: Record<string, string> = { surface }
+    const code = asString(frame['code'])
+    if (code !== undefined) data['code'] = code
+    out.event('session.error', at, data)
+    return
+  }
+
   const result = frame['result']
-  const exitCode = isRecord(result) ? result['exitCode'] : frame['exitCode']
-  if (typeof exitCode === 'number') {
-    terminal.reported_outcome = String(exitCode)
-    terminal.transcript_terminal = type
+  const rawExitCode = isRecord(result) ? result['exitCode'] : frame['exitCode']
+  const exitCode = typeof rawExitCode === 'number' ? rawExitCode : undefined
+  if (exitCode !== undefined || type === 'session.result') {
+    if (exitCode !== undefined) terminal.reported_outcome = String(exitCode)
+    terminal.transcript_terminal = normalizeTranscriptTerminal(type, frame, result, exitCode)
     const usage = isRecord(result) ? result['usage'] : frame['usage']
     if (isRecord(usage)) consumeUsage(usage, out)
     return

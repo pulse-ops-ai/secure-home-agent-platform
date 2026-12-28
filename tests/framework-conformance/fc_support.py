@@ -133,12 +133,11 @@ def golden_invocation(adapter: Adapter, workspace: Path | None = None) -> dict[s
 def _isolated_path(tmp_path: Path, *, with_stub_dir: Path | None) -> str:
     """A PATH on which NO real provider CLI can resolve — ever.
 
-    The host may carry real `claude`/`copilot` binaries (this exact
-    hazard was observed: the nvm default bin dir ships both), so the
-    suite never inherits the ambient PATH. Only three entries exist: the
-    per-test stub dir (when the provider should resolve at all), a shim
-    dir holding a symlink to the exact node running this suite, and the
-    system dirs for /bin/sh.
+    The host may carry real `claude`/`copilot` binaries in nvm or system
+    directories such as `/usr/bin`, so the suite never inherits the ambient
+    PATH or exposes `/usr/bin` directly. Only two entries ever appear: the
+    per-test stub dir (when the provider should resolve at all) and a shim
+    dir holding symlinks strictly to `node` and `sh`.
     """
     node = shutil.which("node")
     assert node is not None, "node is required to run the adapter entries"
@@ -147,7 +146,11 @@ def _isolated_path(tmp_path: Path, *, with_stub_dir: Path | None) -> str:
     link = node_shim / "node"
     if not link.exists():
         link.symlink_to(node)
-    entries = [str(node_shim), "/usr/bin", "/bin"]
+    sh_path = shutil.which("sh") or "/bin/sh"
+    sh_link = node_shim / "sh"
+    if not sh_link.exists() and Path(sh_path).is_file():
+        sh_link.symlink_to(sh_path)
+    entries = [str(node_shim)]
     if with_stub_dir is not None:
         entries.insert(0, str(with_stub_dir))
     for entry in entries:

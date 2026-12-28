@@ -121,6 +121,27 @@ if (scenario === 'oversize') {
   process.exit(0)
 }
 
+if (scenario === 'transcript_error') {
+  // Process exits 0 while the transcript terminates with non-zero
+  // result.exitCode — carried unreconciled in the normalized platform
+  // vocabulary (`transcript_terminal: "error"`).
+  line({ type: 'assistant.message', content: 'Encountered an internal error.' })
+  line({
+    type: 'session.result',
+    result: { exitCode: 1, usage: RESULT_BASE.result.usage },
+  })
+  persistEvents([{ type: 'session.shutdown', reason: 'error' }])
+  process.exit(0)
+}
+
+if (scenario === 'exit_conflict') {
+  // Symmetric contradiction: process exits non-zero while the transcript
+  // terminates with exitCode 0 (`transcript_terminal: "success"`).
+  line(RESULT_BASE)
+  persistEvents([{ type: 'session.shutdown', reason: 'routine' }])
+  process.exit(1)
+}
+
 if (scenario === 'hang') {
   const marker = process.env.STUB_RUNNING_MARKER
   if (marker) fs.writeFileSync(marker, 'running')

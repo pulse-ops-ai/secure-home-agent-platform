@@ -109,6 +109,30 @@ class BudgetedCollector {
   }
 }
 
+type NormalizedTranscriptTerminal = 'success' | 'error' | 'unknown'
+
+/**
+ * Normalize a Claude Code `result` frame into the platform's closed
+ * `transcript_terminal` semantic vocabulary (`'success' | 'error' | 'unknown'`,
+ * ADR-0013 decisions 3 and 5). Provider frame names (`'result'`) never leak
+ * upward: only an explicit non-error completion maps to `'success'`; explicit
+ * error markers map to `'error'`; ambiguous or unrecognized terminal frames
+ * map to `'unknown'`, failing closed against a zero exit code.
+ */
+function normalizeTranscriptTerminal(frame: Record<string, unknown>): NormalizedTranscriptTerminal {
+  const subtype = asString(frame['subtype'])
+  const isError = typeof frame['is_error'] === 'boolean' ? frame['is_error'] : undefined
+
+  if (isError === true) return 'error'
+  if (subtype !== undefined) {
+    if (subtype === 'success') return 'success'
+    if (subtype === 'error' || subtype.startsWith('error_')) return 'error'
+    return 'unknown'
+  }
+  if (isError === false) return 'success'
+  return 'unknown'
+}
+
 /** One recognized frame, dispatched; anything else observed as such. */
 function consumeFrame(
   frame: Record<string, unknown>,
@@ -164,7 +188,7 @@ function consumeFrame(
       const subtype = asString(frame['subtype'])
       terminal.reported_outcome =
         subtype ?? (typeof frame['is_error'] === 'boolean' ? String(frame['is_error']) : 'result')
-      terminal.transcript_terminal = 'result'
+      terminal.transcript_terminal = normalizeTranscriptTerminal(frame)
       const denials = frame['permission_denials']
       if (Array.isArray(denials)) {
         for (const denial of denials) {
