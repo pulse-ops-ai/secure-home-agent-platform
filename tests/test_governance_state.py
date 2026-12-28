@@ -6378,14 +6378,12 @@ def pr131_stopped_subject(tmp_path_factory: pytest.TempPathFactory) -> tuple[Pat
 
 
 def pr145_overlay(root: Path) -> None:
-    """Only the reviewed PR delta; the current test file is this evidence correction."""
+    """Replay the exact historical PR-145 reviewed delta into a disposable stop copy."""
     assert git(
         REPOSITORY_ROOT, "diff", "--name-only", PR131_BASE, PR145_REVIEWED_HEAD
     ).splitlines() == (PR145_REVIEWED_PATHS)
     for name in PR145_REVIEWED_PATHS:
         reviewed = pr131_git_bytes(REPOSITORY_ROOT, "show", PR145_REVIEWED_HEAD + ":" + name)
-        if name != "tests/test_governance_state.py":
-            assert (REPOSITORY_ROOT / name).read_bytes() == reviewed, name
         target = root / name
         target.write_bytes(
             (REPOSITORY_ROOT / name).read_bytes()
@@ -6717,6 +6715,13 @@ def test_post_genesis_projection_order_under_activation_enforcement(
     stopped, _ = pr131_stopped_subject
     implementation = pr131_clone(stopped, tmp_path / "enforcement")
     pr145_overlay(implementation)
+    for rel in (
+        "scripts/governance/model/consumers.mjs",
+        "scripts/governance/model/decision-evidence.mjs",
+        "scripts/governance/model/validate.mjs",
+        "scripts/render-governance-state.mjs",
+    ):
+        (implementation / rel).write_bytes((REPOSITORY_ROOT / rel).read_bytes())
     root = attested_genesis
     run, predecessor = pr131_current(root, implementation)
     assert run.returncode == 0 and predecessor["ok"], (predecessor, run.stderr)

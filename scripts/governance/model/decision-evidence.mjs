@@ -3,9 +3,10 @@
  * Local proof does not authenticate the human whose declaration is retained.
  */
 import { canonicalSerialize, decodeUtf8 } from './canonical.mjs'
-import { contentDigest } from './digests.mjs'
+import { contentDigest, digestPreimage } from './digests.mjs'
 
 export const DECISION_INDEX = 'docs/decisions/INDEX.md'
+export const DECISION_INDEX_WITNESS_CONTRACT = 'decision-index-immutable-acceptance-witness-v1'
 export const DECISION_PLAN = 'openspec/changes/governance-state-substrate/'
 export const DECISION_RULE = 'governed-decision-date-transition-v1'
 export const ARCHIVE_STAGE = '83e6cd8fa7d2d05ab246a39de039129b4056966d'
@@ -27,6 +28,59 @@ export function decisionStatus(bytes) {
 }
 const local = (value) => ({ class: 'local-git-commit', value })
 const same = (a, b) => canonicalSerialize(a) === canonicalSerialize(b)
+
+const REVIEW_STATUS = 'Proposed'
+const REVIEW_TABLE_ROW = new RegExp(
+  '^\\|\\s*\\[ADR-\\d{4}\\]\\([^)]+\\)\\s*\\|[^|\\n]*\\|\\s*\\*{0,2}([A-Za-z]+)\\*{0,2}\\s*\\|$',
+  'gmu',
+)
+const ACCEPTANCE_RECORD_SECTION =
+  /^(#{2,3}) (?:ADR-\d{4} (?:acceptance|rejection) record|Acceptance record)\s*\n[\s\S]*?(?=^#{1,3} |$(?![\s\S]))/gmu
+
+function markdownSection(text, heading) {
+  const escaped = heading.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const match = new RegExp(`^## ${escaped}\\s*\\n[\\s\\S]*?(?=^## |$(?![\\s\\S]))`, 'mu').exec(text)
+  return match ? match[0] : null
+}
+
+/** Extract all verbatim structured acceptance/rejection record sections from INDEX.md. */
+export function extractDecisionIndexAcceptanceRecords(bytes) {
+  const text = typeof bytes === 'string' ? bytes : textOf(bytes)
+  return [...text.matchAll(ACCEPTANCE_RECORD_SECTION)].map((match) => match[0].trimEnd())
+}
+
+/** Scoped immutable witness for docs/decisions/INDEX.md.
+ *
+ * Binds both decided-entry table sections (`## The foundational set` and
+ * `## Implementation decisions`) plus every structured acceptance/rejection
+ * record verbatim, while allowing `## Under review` to add new draft rows
+ * without falsely invalidating historical evidence. Any tamper to a decided
+ * row, date, actor, digest, or a non-review status smuggled into
+ * `## Under review` fails closed.
+ */
+export function immutableDecisionIndexWitness(bytes) {
+  const text = typeof bytes === 'string' ? bytes : textOf(bytes)
+  const acceptanceRecords = extractDecisionIndexAcceptanceRecords(text)
+  if (acceptanceRecords.length === 0) {
+    throw new Error('ADV-G73: decision index lacks immutable acceptance records')
+  }
+  const underReview = markdownSection(text, 'Under review')
+  if (underReview !== null) {
+    for (const row of underReview.matchAll(REVIEW_TABLE_ROW)) {
+      if (row[1] !== REVIEW_STATUS) {
+        throw new Error(
+          'ADV-G73: non-review decision status smuggled into Under review section: ' + row[1],
+        )
+      }
+    }
+  }
+  return digestPreimage({
+    contract: DECISION_INDEX_WITNESS_CONTRACT,
+    foundationalSet: markdownSection(text, 'The foundational set'),
+    implementationDecisions: markdownSection(text, 'Implementation decisions'),
+    acceptanceRecords,
+  })
+}
 
 export function isDecisionDate(value) {
   if (typeof value !== 'string' || !/^(?!0000)\d{4}-\d{2}-\d{2}$/u.test(value)) return false
