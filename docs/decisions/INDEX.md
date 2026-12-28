@@ -204,6 +204,7 @@ action in its own change.
 | ADR | Title | Status | Would govern | Would decide |
 |---|---|---|---|---|
 | [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md) | Place runner-control by workload class — household control on the Pi, coding execution off it | **Proposed** | [`services/runner-control/`](../../services/runner-control/), [`deploy/`](../../deploy/) | [U4](../architecture/unresolved-decisions.md#u4) — runner-control placement (issue #9) |
+| [ADR-0025](ADR-0025-select-home-assistant-credential-strategy.md) | Select Home Assistant credential strategy | **Proposed** | [`services/control-plane/`](../../services/control-plane/), [`deploy/`](../../deploy/) | [U10](../architecture/unresolved-decisions.md#u10) — Home Assistant credential strategy (issue #15) |
 | [ADR-0026](ADR-0026-choose-household-openfga-topology.md) | Choose a dedicated local-first Pi OpenFGA runtime and store for household authorization | **Proposed** | [`services/control-plane/`](../../services/control-plane/), [`deploy/`](../../deploy/) | [U8](../architecture/unresolved-decisions.md#u8) — household OpenFGA runtime and store topology (issue #13) |
 
 > **ADR-0020 is `Proposed`.** [U4](../architecture/unresolved-decisions.md#u4) is
