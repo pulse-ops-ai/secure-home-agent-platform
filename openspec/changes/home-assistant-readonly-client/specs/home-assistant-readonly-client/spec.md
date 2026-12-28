@@ -77,6 +77,14 @@ provide idempotent `close()` teardown with zero leaked handles.
 - **WHEN** `connect()` executes
 - **THEN** it throws `HomeAssistantAuthenticationError`, sets health state to `"auth_failed"` (`isHealthy: false`), and initiates zero subsequent reconnect attempts
 
+#### Scenario: Monotonic ordering protects live updates, deletions, and in-flight refresh snapshots
+
+- **GIVEN** a connected `ReadOnlyHomeAssistantClient` receiving live `state_changed` events and executing `refreshStates()` or reconnect snapshots
+- **WHEN** out-of-order older `state_changed` updates, older `new_state: null` deletions, pre-deletion stale updates, or delayed `get_states` snapshots arrive
+- **THEN** strictly older updates and deletions are ignored without mutating the cache, downgrading `last_known_observed_at`, or emitting regressive notifications
+- **AND** bounded deletion tombstones prevent pre-deletion events and stale snapshots from resurrecting deleted entities until a strictly newer recreation arrives
+- **AND** delayed `refreshStates()` or reconnect snapshots never overwrite newer live updates or prune entities created or updated during the `get_states` flight
+
 ### Requirement: Canonical Garage-Door State Normalization and Orthogonal Freshness
 
 The normalizer SHALL map Home Assistant garage-door entity readings and
@@ -99,6 +107,14 @@ keeping `known` (`fresh` | `stale`), `stopped_or_partial`, `unknown`,
 - **WHEN** the injectable clock advances past `T0 + 60s`
 - **THEN** `normalizeGarageDoorState` still returns `outcome: "known"` and `value.position: "closed"` with `freshness.status: "stale"` and original `observed_at`
 - **AND** `buildWarningsForGarageDoorOutcome` emits a `freshness.stale` warning
+
+#### Scenario: Future-dated timestamps beyond allowable clock skew fail closed and recover on valid readings
+
+- **GIVEN** a sensor observation with `observedAt` ahead of `now` by more than `maxFutureSkewSeconds` (default `5` seconds)
+- **WHEN** `computeStateFreshnessStatus` and `normalizeGarageDoorState` evaluate the reading
+- **THEN** `computeStateFreshnessStatus` returns `"stale"` (never `"fresh"`)
+- **AND** `normalizeGarageDoorState` returns `outcome: "unknown"` with `reason_code: "sensor_indeterminate"` without polluting `last_known_observed_at`
+- **AND** when a valid non-future reading subsequently arrives, `ReadOnlyHomeAssistantClient` supersedes the future-skewed cached entry and recovers to `outcome: "known"` with `freshness.status: "fresh"`
 
 ### Requirement: Control-Plane Boundary Isolation and Offline Bootstrap Posture
 

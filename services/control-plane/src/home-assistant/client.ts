@@ -39,6 +39,7 @@ const WS_READY_STATE_CLOSED = 3
 const SAFE_HA_ERROR_CODE_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/
 
 export const MAX_BUFFERED_STATE_EVENTS = 10_000
+export const MAX_DELETION_TOMBSTONES = 10_000
 
 export type HomeAssistantClientErrorCode =
   | 'NOT_CONNECTED'
@@ -137,6 +138,7 @@ export interface ReadOnlyHomeAssistantClientOptions {
   readonly now?: () => Date
   readonly webSocketFactory?: HaWebSocketFactory
   readonly maxBufferedStateEvents?: number
+  readonly maxDeletionTombstones?: number
 }
 
 interface PendingCommand {
@@ -150,6 +152,26 @@ interface BufferedStateEvent {
   readonly entityId: string
   readonly newState: HaEntityState | null
   readonly timeFired: string
+  readonly lastValidMs?: number
+}
+
+interface EntityOrderingMeta {
+  /** Monotonic mutation sequence number when `#stateCache` last changed for this entity. */
+  readonly lastMutationSeq: number
+  /** Effective observation timestamp (ms) of the currently cached entry. */
+  readonly observedMs: number
+  /** `last_updated` timestamp (ms) of the currently cached entry for exact tie-breaking. */
+  readonly lastUpdatedMs: number
+  /** Optional `event.time_fired` timestamp (ms) when updated by a `state_changed` event. */
+  readonly eventFiredMs?: number
+  /**
+   * Highest valid (non-future-skewed) observation timestamp (ms) accepted for
+   * this entity while present so a future-skewed reading never pins the
+   * monotonic watermark ahead of real time.
+   */
+  readonly lastValidObservedMs?: number
+  readonly lastValidLastUpdatedMs?: number
+  readonly lastValidEventFiredMs?: number
 }
 
 interface ActiveSocketBindings {
@@ -194,6 +216,32 @@ function isKnownPhysicalHaState(rawState: string): boolean {
   return normalized !== 'unknown' && normalized !== 'unavailable' && normalized.length > 0
 }
 
+function compareStateOrder(
+  candObservedMs: number,
+  candUpdatedMs: number,
+  candFiredMs: number | undefined,
+  refObservedMs: number,
+  refUpdatedMs: number,
+  refFiredMs: number | undefined,
+): number {
+  if (candObservedMs !== refObservedMs) {
+    return candObservedMs - refObservedMs
+  }
+  if (candUpdatedMs !== refUpdatedMs) {
+    return candUpdatedMs - refUpdatedMs
+  }
+  if (
+    candFiredMs !== undefined &&
+    refFiredMs !== undefined &&
+    Number.isFinite(candFiredMs) &&
+    Number.isFinite(refFiredMs) &&
+    candFiredMs !== refFiredMs
+  ) {
+    return candFiredMs - refFiredMs
+  }
+  return 0
+}
+
 /**
  * Strictly read-only Home Assistant WebSocket client confined to the governed
  * `services/control-plane/src/home-assistant/` integration boundary (Issue #29).
@@ -217,6 +265,7 @@ export class ReadOnlyHomeAssistantClient {
   readonly #now: () => Date
   readonly #webSocketFactory: HaWebSocketFactory
   readonly #maxBufferedStateEvents: number
+  readonly #maxDeletionTombstones: number
 
   #state: HaConnectionState = 'disconnected'
   #connectionAttemptId = 0
@@ -226,8 +275,11 @@ export class ReadOnlyHomeAssistantClient {
   #closePromise: Promise<void> | undefined
 
   #nextCommandId = 1
+  #mutationSeq = 0
   readonly #pendingCommands = new Map<number, PendingCommand>()
   readonly #stateCache = new Map<string, CachedHaEntityState>()
+  readonly #entityMeta = new Map<string, EntityOrderingMeta>()
+  readonly #lastDeletedAt = new Map<string, number>()
   readonly #lastKnownObservedAt = new Map<string, string>()
 
   #stateSubscriptionId: number | undefined
@@ -263,6 +315,11 @@ export class ReadOnlyHomeAssistantClient {
       Number.isSafeInteger(configuredMaxBuffer) && configuredMaxBuffer >= 1
         ? configuredMaxBuffer
         : MAX_BUFFERED_STATE_EVENTS
+    const configuredMaxTombstones = options.maxDeletionTombstones ?? MAX_DELETION_TOMBSTONES
+    this.#maxDeletionTombstones =
+      Number.isSafeInteger(configuredMaxTombstones) && configuredMaxTombstones >= 1
+        ? configuredMaxTombstones
+        : MAX_DELETION_TOMBSTONES
   }
 
   public getHealth(): HaConnectionHealthSnapshot {
@@ -329,6 +386,8 @@ export class ReadOnlyHomeAssistantClient {
     const uniqueIds = Array.from(new Set(rawIds))
     const readings: CachedHaEntityState[] = []
     let missingSensorCount = 0
+    const now = this.#now()
+    const nowMs = now.getTime()
     let latestKnownObservedAt: string | undefined
     let latestKnownMs = Number.NEGATIVE_INFINITY
 
@@ -342,7 +401,7 @@ export class ReadOnlyHomeAssistantClient {
       const priorObservedAt = this.#lastKnownObservedAt.get(entityId)
       if (priorObservedAt !== undefined) {
         const ms = Date.parse(priorObservedAt)
-        if (Number.isFinite(ms) && ms > latestKnownMs) {
+        if (Number.isFinite(ms) && !this.#isFutureSkewedMs(ms, nowMs) && ms > latestKnownMs) {
           latestKnownMs = ms
           latestKnownObservedAt = priorObservedAt
         }
@@ -354,7 +413,8 @@ export class ReadOnlyHomeAssistantClient {
       readings,
       connectionState: this.#state,
       maxAgeSeconds: this.#config.maxAgeSeconds,
-      now: this.#now(),
+      maxFutureSkewSeconds: this.#config.maxFutureSkewSeconds,
+      now,
       missingSensorCount,
       ...(latestKnownObservedAt !== undefined
         ? { lastKnownObservedAt: latestKnownObservedAt }
@@ -418,6 +478,7 @@ export class ReadOnlyHomeAssistantClient {
     this.#assertConnectedForPublicCall()
     const binding = this.#activeBinding
     const attemptId = this.#connectionAttemptId
+    const refreshStartSeq = this.#mutationSeq
     const rawResult = await this.#sendCommand({ type: 'get_states' }, this.#config.requestTimeoutMs)
     if (!this.#isCurrentAttempt(attemptId, binding)) {
       throw new HomeAssistantClientError('CLIENT_CLOSED', 'connection closed during state refresh')
@@ -426,7 +487,7 @@ export class ReadOnlyHomeAssistantClient {
     if (!this.#isCurrentAttempt(attemptId, binding)) {
       throw new HomeAssistantClientError('CLIENT_CLOSED', 'connection closed during state refresh')
     }
-    this.#applyStateSnapshot(parsedStates)
+    this.#applyStateSnapshot(parsedStates, refreshStartSeq)
     this.#lastStateSyncAt = this.#now().toISOString()
     return this.getAllCachedStates()
   }
@@ -596,6 +657,7 @@ export class ReadOnlyHomeAssistantClient {
 
       // Subscribe to `state_changed` BEFORE snapshotting `get_states` and
       // buffer incoming events in a bounded per-entity map until snapshot completes.
+      const syncStartSeq = this.#mutationSeq
       this.#syncingInitialStates = true
       this.#syncBufferOverflow = false
       this.#bufferedStateEvents.clear()
@@ -642,7 +704,7 @@ export class ReadOnlyHomeAssistantClient {
       this.#bufferedStateEvents.clear()
       this.#syncingInitialStates = false
 
-      this.#applyStateSnapshot(parsedStates)
+      this.#applyStateSnapshot(parsedStates, syncStartSeq)
 
       for (const item of buffered) {
         if (!this.#isCurrentAttempt(attemptId, binding)) {
@@ -650,21 +712,6 @@ export class ReadOnlyHomeAssistantClient {
             'CLIENT_CLOSED',
             'connection closed during initial sync',
           )
-        }
-        const existing = this.#stateCache.get(item.entityId)
-        if (existing !== undefined) {
-          const existingMs = Date.parse(existing.observedAt)
-          const candidateMs =
-            item.newState !== null
-              ? Date.parse(resolveHaObservedAt(item.newState))
-              : Date.parse(item.timeFired)
-          if (
-            Number.isFinite(existingMs) &&
-            Number.isFinite(candidateMs) &&
-            candidateMs < existingMs
-          ) {
-            continue
-          }
         }
         this.#applyStateChange(item.entityId, item.newState, item.timeFired)
       }
@@ -1023,29 +1070,11 @@ export class ReadOnlyHomeAssistantClient {
           if (this.#syncBufferOverflow) {
             break
           }
-          const entityId = frame.event.data.entity_id
-          if (
-            !this.#bufferedStateEvents.has(entityId) &&
-            this.#bufferedStateEvents.size >= this.#maxBufferedStateEvents
-          ) {
-            this.#syncBufferOverflow = true
-            this.#bufferedStateEvents.clear()
-            this.#logger.error('home_assistant.sync.buffer_overflow', {
-              maxEntries: this.#maxBufferedStateEvents,
-            })
-            this.#rejectAllPendingCommands(
-              new HomeAssistantClientError(
-                'PROTOCOL_ERROR',
-                'initial state sync event buffer exceeded maximum capacity',
-              ),
-            )
-            break
-          }
-          this.#bufferedStateEvents.set(entityId, {
-            entityId,
-            newState: frame.event.data.new_state,
-            timeFired: frame.event.time_fired,
-          })
+          this.#bufferStateEvent(
+            frame.event.data.entity_id,
+            frame.event.data.new_state,
+            frame.event.time_fired,
+          )
           break
         }
         this.#applyStateChange(
@@ -1337,40 +1366,376 @@ export class ReadOnlyHomeAssistantClient {
     this.#pendingCommands.clear()
   }
 
-  #applyStateSnapshot(states: readonly HaEntityState[]): void {
-    const receivedAt = this.#now().toISOString()
-    this.#stateCache.clear()
-    for (const state of states) {
-      const observedAt = resolveHaObservedAt(state)
-      const entry: CachedHaEntityState = Object.freeze({
-        state,
-        observedAt,
-        receivedAt,
+  #isFutureSkewedMs(ms: number, nowMs: number): boolean {
+    return !Number.isFinite(ms) || ms - nowMs > this.#config.maxFutureSkewSeconds * 1000
+  }
+
+  #recordDeletionTombstone(entityId: string, deletedAtMs: number): void {
+    if (this.#lastDeletedAt.has(entityId)) {
+      this.#lastDeletedAt.delete(entityId)
+    } else if (this.#lastDeletedAt.size >= this.#maxDeletionTombstones) {
+      const oldestKey = this.#lastDeletedAt.keys().next().value
+      if (oldestKey !== undefined) {
+        this.#lastDeletedAt.delete(oldestKey)
+      }
+    }
+    this.#lastDeletedAt.set(entityId, deletedAtMs)
+  }
+
+  #bufferStateEvent(entityId: string, newState: HaEntityState | null, timeFired: string): void {
+    const nowMs = this.#now().getTime()
+    const candidateMs =
+      newState !== null ? Date.parse(resolveHaObservedAt(newState)) : Date.parse(timeFired)
+    const candidateFiredMs = Date.parse(timeFired)
+    if (!Number.isFinite(candidateMs) || !Number.isFinite(candidateFiredMs)) {
+      return
+    }
+    const candidateFutureSkewed = this.#isFutureSkewedMs(candidateMs, nowMs)
+
+    const existing = this.#bufferedStateEvents.get(entityId)
+    if (existing === undefined) {
+      if (this.#bufferedStateEvents.size >= this.#maxBufferedStateEvents) {
+        this.#syncBufferOverflow = true
+        this.#bufferedStateEvents.clear()
+        this.#logger.error('home_assistant.sync.buffer_overflow', {
+          maxEntries: this.#maxBufferedStateEvents,
+        })
+        this.#rejectAllPendingCommands(
+          new HomeAssistantClientError(
+            'PROTOCOL_ERROR',
+            'initial state sync event buffer exceeded maximum capacity',
+          ),
+        )
+        return
+      }
+      this.#bufferedStateEvents.set(entityId, {
+        entityId,
+        newState,
+        timeFired,
+        ...(!candidateFutureSkewed ? { lastValidMs: candidateMs } : {}),
       })
-      this.#stateCache.set(state.entity_id, entry)
-      if (isKnownPhysicalHaState(state.state)) {
-        this.#lastKnownObservedAt.set(state.entity_id, observedAt)
+      return
+    }
+
+    const existingMs =
+      existing.newState !== null
+        ? Date.parse(resolveHaObservedAt(existing.newState))
+        : Date.parse(existing.timeFired)
+    const existingFiredMs = Date.parse(existing.timeFired)
+    const existingFutureSkewed = this.#isFutureSkewedMs(existingMs, nowMs)
+    const carriedLastValidMs = !candidateFutureSkewed
+      ? Math.max(existing.lastValidMs ?? Number.NEGATIVE_INFINITY, candidateMs)
+      : existing.lastValidMs
+
+    if (existingFutureSkewed && !candidateFutureSkewed) {
+      if (existing.lastValidMs !== undefined && candidateMs < existing.lastValidMs) {
+        return
+      }
+      this.#bufferedStateEvents.set(entityId, {
+        entityId,
+        newState,
+        timeFired,
+        ...(carriedLastValidMs !== undefined && Number.isFinite(carriedLastValidMs)
+          ? { lastValidMs: carriedLastValidMs }
+          : {}),
+      })
+      return
+    }
+
+    const nextBuffered: BufferedStateEvent = {
+      entityId,
+      newState,
+      timeFired,
+      ...(carriedLastValidMs !== undefined && Number.isFinite(carriedLastValidMs)
+        ? { lastValidMs: carriedLastValidMs }
+        : {}),
+    }
+
+    if (existing.newState === null) {
+      if (newState === null) {
+        if (candidateMs >= existingMs) {
+          this.#bufferedStateEvents.set(entityId, nextBuffered)
+        }
+        return
+      }
+      if (!candidateFutureSkewed && candidateMs <= existingMs) {
+        return
+      }
+      if (candidateFutureSkewed && candidateFiredMs <= existingFiredMs) {
+        return
+      }
+      this.#bufferedStateEvents.set(entityId, nextBuffered)
+      return
+    }
+
+    if (newState === null) {
+      if (candidateMs < existingMs) {
+        return
+      }
+      if (candidateMs === existingMs && candidateFiredMs < existingFiredMs) {
+        return
+      }
+      this.#bufferedStateEvents.set(entityId, nextBuffered)
+      return
+    }
+
+    const cmp = compareStateOrder(
+      candidateMs,
+      Date.parse(newState.last_updated),
+      candidateFiredMs,
+      existingMs,
+      Date.parse(existing.newState.last_updated),
+      existingFiredMs,
+    )
+    if (cmp < 0) {
+      return
+    }
+    this.#bufferedStateEvents.set(entityId, nextBuffered)
+  }
+
+  #tryAcceptStateEntry(
+    entityId: string,
+    candidateState: HaEntityState,
+    candidateFiredMs: number | undefined,
+    nowMs: number,
+    options: { readonly isSnapshot: boolean; readonly refreshStartSeq?: number },
+  ): CachedHaEntityState | undefined {
+    const candObservedAt = resolveHaObservedAt(candidateState)
+    const candObservedMs = Date.parse(candObservedAt)
+    const candUpdatedMs = Date.parse(candidateState.last_updated)
+    if (!Number.isFinite(candObservedMs) || !Number.isFinite(candUpdatedMs)) {
+      return undefined
+    }
+
+    const candFutureSkewed = this.#isFutureSkewedMs(candObservedMs, nowMs)
+
+    // 1. Check deletion tombstone so older/equal pre-deletion states or stale
+    //    snapshots cannot resurrect an entity deleted at a newer timestamp.
+    const deletedMs = this.#lastDeletedAt.get(entityId)
+    if (deletedMs !== undefined && !this.#isFutureSkewedMs(deletedMs, nowMs)) {
+      if (!candFutureSkewed) {
+        if (candObservedMs <= deletedMs) {
+          return undefined
+        }
+      } else {
+        if (options.isSnapshot) {
+          return undefined
+        }
+        if (
+          candidateFiredMs !== undefined &&
+          Number.isFinite(candidateFiredMs) &&
+          candidateFiredMs <= deletedMs
+        ) {
+          return undefined
+        }
+      }
+    }
+
+    // 2. Check existing cached entry with monotonic timestamp ordering and
+    //    clock-skew recovery.
+    const existing = this.#stateCache.get(entityId)
+    const meta = this.#entityMeta.get(entityId)
+    if (existing !== undefined && meta !== undefined) {
+      const existingFutureSkewed = this.#isFutureSkewedMs(meta.observedMs, nowMs)
+      const mutatedDuringRefresh =
+        options.isSnapshot &&
+        options.refreshStartSeq !== undefined &&
+        meta.lastMutationSeq > options.refreshStartSeq
+
+      if (existingFutureSkewed && !candFutureSkewed) {
+        // Clock-skew recovery: a valid non-future reading supersedes a
+        // future-skewed cached entry unless it predates the last valid watermark.
+        if (meta.lastValidObservedMs !== undefined) {
+          const cmp = compareStateOrder(
+            candObservedMs,
+            candUpdatedMs,
+            candidateFiredMs,
+            meta.lastValidObservedMs,
+            meta.lastValidLastUpdatedMs ?? meta.lastValidObservedMs,
+            meta.lastValidEventFiredMs,
+          )
+          if (cmp < 0 || (mutatedDuringRefresh && cmp <= 0)) {
+            return undefined
+          }
+        }
+      } else if (!existingFutureSkewed && candFutureSkewed) {
+        // Do not let a delayed snapshot or older event overwrite a valid
+        // reading with a future-skewed entry.
+        if (mutatedDuringRefresh) {
+          return undefined
+        }
+        if (
+          candidateFiredMs !== undefined &&
+          meta.eventFiredMs !== undefined &&
+          Number.isFinite(candidateFiredMs) &&
+          candidateFiredMs < meta.eventFiredMs
+        ) {
+          return undefined
+        }
+      } else {
+        // Both valid or both future-skewed: enforce strict monotonic ordering.
+        if (existingFutureSkewed && candFutureSkewed && mutatedDuringRefresh) {
+          return undefined
+        }
+        const cmp = compareStateOrder(
+          candObservedMs,
+          candUpdatedMs,
+          candidateFiredMs,
+          meta.observedMs,
+          meta.lastUpdatedMs,
+          meta.eventFiredMs,
+        )
+        if (cmp < 0 || (mutatedDuringRefresh && cmp <= 0)) {
+          return undefined
+        }
+      }
+    }
+
+    this.#mutationSeq += 1
+    const entry: CachedHaEntityState = Object.freeze({
+      state: candidateState,
+      observedAt: candObservedAt,
+      receivedAt: new Date(nowMs).toISOString(),
+    })
+    this.#stateCache.set(entityId, entry)
+
+    const prevValidObservedMs = meta?.lastValidObservedMs
+    const prevValidLastUpdatedMs = meta?.lastValidLastUpdatedMs
+    const prevValidEventFiredMs = meta?.lastValidEventFiredMs
+    const nextMeta: EntityOrderingMeta = {
+      lastMutationSeq: this.#mutationSeq,
+      observedMs: candObservedMs,
+      lastUpdatedMs: candUpdatedMs,
+      ...(candidateFiredMs !== undefined && Number.isFinite(candidateFiredMs)
+        ? { eventFiredMs: candidateFiredMs }
+        : {}),
+      ...(!candFutureSkewed
+        ? {
+            lastValidObservedMs: candObservedMs,
+            lastValidLastUpdatedMs: candUpdatedMs,
+            ...(candidateFiredMs !== undefined && Number.isFinite(candidateFiredMs)
+              ? { lastValidEventFiredMs: candidateFiredMs }
+              : {}),
+          }
+        : prevValidObservedMs !== undefined
+          ? {
+              lastValidObservedMs: prevValidObservedMs,
+              ...(prevValidLastUpdatedMs !== undefined
+                ? { lastValidLastUpdatedMs: prevValidLastUpdatedMs }
+                : {}),
+              ...(prevValidEventFiredMs !== undefined
+                ? { lastValidEventFiredMs: prevValidEventFiredMs }
+                : {}),
+            }
+          : {}),
+    }
+    this.#entityMeta.set(entityId, nextMeta)
+
+    if (!candFutureSkewed) {
+      this.#lastDeletedAt.delete(entityId)
+      if (isKnownPhysicalHaState(candidateState.state)) {
+        const prevLastKnown = this.#lastKnownObservedAt.get(entityId)
+        const prevLastKnownMs =
+          prevLastKnown !== undefined ? Date.parse(prevLastKnown) : Number.NEGATIVE_INFINITY
+        if (!Number.isFinite(prevLastKnownMs) || candObservedMs >= prevLastKnownMs) {
+          this.#lastKnownObservedAt.set(entityId, candObservedAt)
+        }
+      }
+    }
+
+    return entry
+  }
+
+  #applyStateSnapshot(states: readonly HaEntityState[], refreshStartSeq: number): void {
+    const nowMs = this.#now().getTime()
+    const snapshotIds = new Set<string>()
+
+    for (const state of states) {
+      snapshotIds.add(state.entity_id)
+      this.#tryAcceptStateEntry(state.entity_id, state, undefined, nowMs, {
+        isSnapshot: true,
+        refreshStartSeq,
+      })
+    }
+
+    // Remove entities genuinely absent from the authoritative snapshot only if
+    // they were NOT created or updated by a live event while `get_states` was
+    // in flight.
+    for (const entityId of Array.from(this.#stateCache.keys())) {
+      if (snapshotIds.has(entityId)) {
+        continue
+      }
+      const meta = this.#entityMeta.get(entityId)
+      if (meta === undefined || meta.lastMutationSeq <= refreshStartSeq) {
+        this.#stateCache.delete(entityId)
+        this.#entityMeta.delete(entityId)
       }
     }
   }
 
   #applyStateChange(entityId: string, newState: HaEntityState | null, timeFired: string): void {
+    const nowMs = this.#now().getTime()
     const previous = this.#stateCache.get(entityId)
     let current: CachedHaEntityState | undefined
 
     if (newState === null) {
+      const deletionMs = Date.parse(timeFired)
+      if (!Number.isFinite(deletionMs)) {
+        return
+      }
+      const deletionFutureSkewed = this.#isFutureSkewedMs(deletionMs, nowMs)
+      const meta = this.#entityMeta.get(entityId)
+
+      if (previous !== undefined && meta !== undefined) {
+        const existingFutureSkewed = this.#isFutureSkewedMs(meta.observedMs, nowMs)
+        if (!existingFutureSkewed) {
+          if (deletionMs < meta.observedMs) {
+            return
+          }
+          if (
+            deletionMs === meta.observedMs &&
+            meta.eventFiredMs !== undefined &&
+            deletionMs < meta.eventFiredMs
+          ) {
+            return
+          }
+        } else if (!deletionFutureSkewed) {
+          if (meta.lastValidObservedMs !== undefined && deletionMs < meta.lastValidObservedMs) {
+            return
+          }
+        } else if (deletionMs < meta.observedMs) {
+          return
+        }
+      }
+
+      const prevDeletedMs = this.#lastDeletedAt.get(entityId)
+      if (previous === undefined && prevDeletedMs !== undefined && deletionMs <= prevDeletedMs) {
+        return
+      }
+
+      this.#mutationSeq += 1
       this.#stateCache.delete(entityId)
+      this.#entityMeta.delete(entityId)
+
+      const clampedTombstoneMs = deletionFutureSkewed
+        ? Math.max(
+            meta?.lastValidObservedMs ?? Number.NEGATIVE_INFINITY,
+            prevDeletedMs ?? Number.NEGATIVE_INFINITY,
+            nowMs,
+          )
+        : Math.max(prevDeletedMs ?? Number.NEGATIVE_INFINITY, deletionMs)
+      this.#recordDeletionTombstone(entityId, clampedTombstoneMs)
     } else {
-      const observedAt = resolveHaObservedAt(newState)
-      const receivedAt = this.#now().toISOString()
-      current = Object.freeze({
-        state: newState,
-        observedAt,
-        receivedAt,
-      })
-      this.#stateCache.set(entityId, current)
-      if (isKnownPhysicalHaState(newState.state)) {
-        this.#lastKnownObservedAt.set(entityId, observedAt)
+      const candidateFiredMs = Date.parse(timeFired)
+      current = this.#tryAcceptStateEntry(
+        entityId,
+        newState,
+        Number.isFinite(candidateFiredMs) ? candidateFiredMs : undefined,
+        nowMs,
+        { isSnapshot: false },
+      )
+      if (current === undefined) {
+        return
       }
     }
 

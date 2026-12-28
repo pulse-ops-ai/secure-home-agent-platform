@@ -4,6 +4,9 @@ import { z } from 'zod'
 const NODE_INSPECT_CUSTOM = Symbol.for('nodejs.util.inspect.custom')
 const CONTROL_CHAR_PATTERN = /[\r\n\0]/
 
+export const DEFAULT_MAX_FUTURE_SKEW_SECONDS = 5
+export const MAX_ALLOWED_FUTURE_SKEW_SECONDS = 60
+
 export interface HomeAssistantConfigIssue {
   readonly path: string
   readonly message: string
@@ -232,6 +235,11 @@ const NumericConfigSchema = z
     reconnectMaxDelayMs: z.int().min(10).max(300_000).default(30_000),
     reconnectMaxAttempts: z.int().min(0).max(1_000_000).optional(),
     maxAgeSeconds: z.int().min(1).max(86_400).default(60),
+    maxFutureSkewSeconds: z
+      .int()
+      .min(0)
+      .max(MAX_ALLOWED_FUTURE_SKEW_SECONDS)
+      .default(DEFAULT_MAX_FUTURE_SKEW_SECONDS),
     autoReconnect: z.boolean().default(true),
   })
   .superRefine((value, ctx) => {
@@ -256,6 +264,7 @@ export interface ReadOnlyHomeAssistantConfigInput {
   readonly reconnectMaxDelayMs?: number
   readonly reconnectMaxAttempts?: number
   readonly maxAgeSeconds?: number
+  readonly maxFutureSkewSeconds?: number
   readonly autoReconnect?: boolean
 }
 
@@ -271,6 +280,7 @@ export interface ReadOnlyHomeAssistantConfig {
   readonly reconnectMaxDelayMs: number
   readonly reconnectMaxAttempts?: number
   readonly maxAgeSeconds: number
+  readonly maxFutureSkewSeconds: number
   readonly autoReconnect: boolean
 }
 
@@ -286,6 +296,7 @@ const KNOWN_CONFIG_KEYS = new Set([
   'reconnectMaxDelayMs',
   'reconnectMaxAttempts',
   'maxAgeSeconds',
+  'maxFutureSkewSeconds',
   'autoReconnect',
 ])
 
@@ -359,6 +370,7 @@ export function parseReadOnlyHomeAssistantConfig(
     'reconnectMaxDelayMs',
     'reconnectMaxAttempts',
     'maxAgeSeconds',
+    'maxFutureSkewSeconds',
     'autoReconnect',
   ]) {
     if (rawRecord[key] !== undefined) {
@@ -399,6 +411,7 @@ export function parseReadOnlyHomeAssistantConfig(
       ? { reconnectMaxAttempts: parsedNumeric.data.reconnectMaxAttempts }
       : {}),
     maxAgeSeconds: parsedNumeric.data.maxAgeSeconds,
+    maxFutureSkewSeconds: parsedNumeric.data.maxFutureSkewSeconds,
     autoReconnect: parsedNumeric.data.autoReconnect,
   }
 

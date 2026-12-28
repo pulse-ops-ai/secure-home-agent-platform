@@ -350,6 +350,16 @@ describe('credential isolation and zero-leak regression guards (Issue #29 / U10)
       {
         url: 'ws://127.0.0.1:8123/api/websocket',
         credential: box,
+        maxFutureSkewSeconds: -1,
+      },
+      {
+        url: 'ws://127.0.0.1:8123/api/websocket',
+        credential: box,
+        maxFutureSkewSeconds: 61,
+      },
+      {
+        url: 'ws://127.0.0.1:8123/api/websocket',
+        credential: box,
         unknownSecretField: sentinel,
       },
     ]
@@ -1271,6 +1281,579 @@ describe('ReadOnlyHomeAssistantClient end-to-end synthetic RFC 6455 WebSocket li
     if (outcome.outcome === 'ambiguous') {
       expect(outcome.reason_code).toBe('conflicting_sensors')
       expect(outcome.candidate_states).toEqual(['closed', 'unknown'])
+    }
+  })
+})
+
+describe('monotonic state ordering, deletion tombstones, refresh races, reconnect, and clock-skew recovery (Issue #29)', () => {
+  it('drops out-of-order live state_changed events after initial sync without overwriting cache, downgrading lastKnownObservedAt, or notifying listeners', async () => {
+    const sentinel = buildSyntheticSentinel('ooo-live')
+    const nowMs = Date.parse('2026-08-06T12:00:30.000Z')
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [
+        makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:10.000+00:00', {
+          device_class: 'garage',
+        }),
+      ],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+      now: () => new Date(nowMs),
+    })
+    activeClients.push(client)
+
+    await client.connect()
+
+    const notifications: HaStateChangeNotification[] = []
+    client.onStateChanged((event) => {
+      notifications.push(event)
+    })
+
+    // 1. Newer live update (12:00:20) advances cache and fires notification.
+    const newerPromise = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_main' && ev.current?.state.state === 'open',
+    )
+    server.pushStateChange(
+      'cover.garage_main',
+      {
+        entity_id: 'cover.garage_main',
+        state: 'open',
+        attributes: { device_class: 'garage', current_position: 100 },
+        last_changed: '2026-08-06T12:00:20.000+00:00',
+        last_updated: '2026-08-06T12:00:20.000+00:00',
+      },
+      '2026-08-06T12:00:20.500+00:00',
+    )
+    await newerPromise
+    expect(notifications).toHaveLength(1)
+
+    // 2. Strictly older live update (12:00:15) MUST be ignored (no overwrite, no listener event).
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:15.000+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-08-06T12:00:15.000+00:00',
+    )
+
+    // 3. Equal observedAt (12:00:20) with strictly older time_fired (12:00:20.100 < 12:00:20.500)
+    //    MUST also be ignored.
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:20.000+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-08-06T12:00:20.100+00:00',
+    )
+
+    // 4. Same last_changed (12:00:20) with newer last_updated (12:00:22) MUST apply,
+    //    then older last_updated (12:00:21) MUST be ignored.
+    const attrUpdatePromise = waitForStateEvent(
+      client,
+      (ev) =>
+        ev.entityId === 'cover.garage_main' &&
+        ev.current?.state.last_updated === '2026-08-06T12:00:22.000Z',
+    )
+    server.pushStateChange(
+      'cover.garage_main',
+      {
+        entity_id: 'cover.garage_main',
+        state: 'open',
+        attributes: { device_class: 'garage', current_position: 50 },
+        last_changed: '2026-08-06T12:00:20.000+00:00',
+        last_updated: '2026-08-06T12:00:22.000+00:00',
+      },
+      '2026-08-06T12:00:22.100+00:00',
+    )
+    await attrUpdatePromise
+
+    server.pushStateChange(
+      'cover.garage_main',
+      {
+        entity_id: 'cover.garage_main',
+        state: 'closed',
+        attributes: { device_class: 'garage', current_position: 0 },
+        last_changed: '2026-08-06T12:00:20.000+00:00',
+        last_updated: '2026-08-06T12:00:21.000+00:00',
+      },
+      '2026-08-06T12:00:21.500+00:00',
+    )
+
+    // Ping round-trip guarantees all preceding frames were processed in order.
+    await client.ping()
+
+    expect(notifications).toHaveLength(2)
+    expect(client.getCachedState('cover.garage_main')?.state.state).toBe('open')
+    expect(client.getCachedState('cover.garage_main')?.state.attributes['current_position']).toBe(
+      50,
+    )
+    expect(client.getLastKnownObservedAt('cover.garage_main')).toBe('2026-08-06T12:00:22.000Z')
+
+    const outcome = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(outcome.outcome).toBe('known')
+    if (outcome.outcome === 'known') {
+      expect(outcome.value.position).toBe('stopped_or_partial')
+    }
+  })
+
+  it('ignores older live deletions, prevents pre-deletion events from resurrecting deleted entities, and allows strictly newer recreations', async () => {
+    const sentinel = buildSyntheticSentinel('deletion-ordering')
+    const nowMs = Date.parse('2026-08-06T12:00:40.000Z')
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [
+        makeHaState('cover.garage_main', 'open', '2026-08-06T12:00:20.000+00:00'),
+        makeHaState('cover.garage_aux_1', 'closed', '2026-08-06T12:00:10.000+00:00'),
+        makeHaState('cover.garage_aux_2', 'closed', '2026-08-06T12:00:10.000+00:00'),
+      ],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+      now: () => new Date(nowMs),
+      maxDeletionTombstones: 2,
+    })
+    activeClients.push(client)
+
+    await client.connect()
+
+    const notifications: HaStateChangeNotification[] = []
+    client.onStateChanged((event) => {
+      notifications.push(event)
+    })
+
+    // 1. Older live deletion (12:00:15 < 12:00:20) MUST NOT delete newer cached reading.
+    server.pushStateChange('cover.garage_main', null, '2026-08-06T12:00:15.000+00:00')
+    await client.ping()
+
+    expect(client.getCachedState('cover.garage_main')?.state.state).toBe('open')
+    expect(notifications).toHaveLength(0)
+
+    // 2. Newer live deletion (12:00:25 >= 12:00:20) deletes the entity and records tombstone.
+    const deletePromise = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_main' && ev.current === undefined,
+    )
+    server.pushStateChange('cover.garage_main', null, '2026-08-06T12:00:25.000+00:00')
+    await deletePromise
+    expect(client.getCachedState('cover.garage_main')).toBeUndefined()
+    expect(notifications).toHaveLength(1)
+
+    // 3. Older pre-deletion (12:00:22) and equal-timestamp (12:00:25) state_changed events
+    //    MUST NOT resurrect the deleted entity.
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:22.000+00:00'),
+      '2026-08-06T12:00:22.000+00:00',
+    )
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:25.000+00:00'),
+      '2026-08-06T12:00:25.000+00:00',
+    )
+    // Duplicate older deletion MUST also not emit another notification.
+    server.pushStateChange('cover.garage_main', null, '2026-08-06T12:00:24.000+00:00')
+    await client.ping()
+
+    expect(client.getCachedState('cover.garage_main')).toBeUndefined()
+    expect(notifications).toHaveLength(1)
+
+    // 4. Strictly newer recreation (12:00:30 > 12:00:25) cleanly restores the entity.
+    const recreatePromise = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_main' && ev.current?.state.state === 'closed',
+    )
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:30.000+00:00'),
+      '2026-08-06T12:00:30.000+00:00',
+    )
+    await recreatePromise
+
+    expect(client.getCachedState('cover.garage_main')?.state.state).toBe('closed')
+    expect(notifications).toHaveLength(2)
+
+    // 5. Verify bounded tombstone eviction works cleanly under maxDeletionTombstones: 2.
+    server.pushStateChange('cover.garage_aux_1', null, '2026-08-06T12:00:31.000+00:00')
+    server.pushStateChange('cover.garage_aux_2', null, '2026-08-06T12:00:32.000+00:00')
+    server.pushStateChange('cover.garage_aux_3', null, '2026-08-06T12:00:33.000+00:00')
+    await client.ping()
+
+    // Newest tombstone (aux_3 at 12:00:33) still blocks older pre-deletion event (12:00:30).
+    server.pushStateChange(
+      'cover.garage_aux_3',
+      makeHaState('cover.garage_aux_3', 'closed', '2026-08-06T12:00:30.000+00:00'),
+      '2026-08-06T12:00:30.000+00:00',
+    )
+    await client.ping()
+    expect(client.getCachedState('cover.garage_aux_3')).toBeUndefined()
+  })
+
+  it('prevents a delayed refreshStates() snapshot from overwriting newer live updates, resurrecting deleted entities, or dropping live-created entities', async () => {
+    const sentinel = buildSyntheticSentinel('refresh-race')
+    const nowMs = Date.parse('2026-08-06T12:00:20.000Z')
+    let pendingReply: ((overrideStates?: readonly HaEntityState[]) => void) | undefined
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [
+        makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:00.000+00:00'),
+        makeHaState('cover.garage_same_ms', 'closed', '2026-08-06T12:00:05.000+00:00'),
+        makeHaState('cover.garage_side', 'closed', '2026-08-06T12:00:00.000+00:00'),
+        makeHaState('cover.garage_unchanged', 'closed', '2026-08-06T12:00:00.000+00:00'),
+        makeHaState('cover.garage_removed_before', 'closed', '2026-08-06T12:00:00.000+00:00'),
+      ],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+      },
+      now: () => new Date(nowMs),
+    })
+    activeClients.push(client)
+
+    await client.connect()
+
+    // Gate the next get_states call triggered by refreshStates().
+    server.setOnGetStates(({ reply }) => {
+      pendingReply = reply
+    })
+
+    const refreshPromise = client.refreshStates()
+    for (let i = 0; i < 60 && pendingReply === undefined; i += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10))
+    }
+    expect(pendingReply).toBeDefined()
+
+    // While get_states is in flight, inject live updates, a same-ms live update,
+    // a live deletion, and a live creation.
+    const liveMainPromise = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_main' && ev.current?.state.state === 'open',
+    )
+    const liveSameMsPromise = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_same_ms' && ev.current?.state.state === 'opening',
+    )
+    const liveDeletePromise = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_side' && ev.current === undefined,
+    )
+    const liveCreatePromise = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_new' && ev.current?.state.state === 'open',
+    )
+
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'open', '2026-08-06T12:00:15.000+00:00'),
+      '2026-08-06T12:00:15.000+00:00',
+    )
+    server.pushStateChange(
+      'cover.garage_same_ms',
+      makeHaState('cover.garage_same_ms', 'opening', '2026-08-06T12:00:05.000+00:00'),
+      '2026-08-06T12:00:15.000+00:00',
+    )
+    server.pushStateChange('cover.garage_side', null, '2026-08-06T12:00:15.000+00:00')
+    server.pushStateChange(
+      'cover.garage_new',
+      makeHaState('cover.garage_new', 'open', '2026-08-06T12:00:15.000+00:00'),
+      '2026-08-06T12:00:15.000+00:00',
+    )
+
+    await Promise.all([liveMainPromise, liveSameMsPromise, liveDeletePromise, liveCreatePromise])
+
+    // Release a delayed stale snapshot from 12:00:05 that predates the live events
+    // and omits both cover.garage_new (created live) and cover.garage_removed_before (deleted earlier).
+    pendingReply?.([
+      makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:05.000+00:00'),
+      makeHaState('cover.garage_same_ms', 'closed', '2026-08-06T12:00:05.000+00:00'),
+      makeHaState('cover.garage_side', 'closed', '2026-08-06T12:00:05.000+00:00'),
+      makeHaState('cover.garage_unchanged', 'open', '2026-08-06T12:00:05.000+00:00'),
+    ])
+
+    await refreshPromise
+
+    // Live newer update survives stale snapshot.
+    expect(client.getCachedState('cover.garage_main')?.state.state).toBe('open')
+    expect(client.getCachedState('cover.garage_main')?.observedAt).toBe('2026-08-06T12:00:15.000Z')
+    // Same-timestamp live update during flight is not overwritten by stale snapshot.
+    expect(client.getCachedState('cover.garage_same_ms')?.state.state).toBe('opening')
+    // Live deletion is NOT resurrected by stale snapshot.
+    expect(client.getCachedState('cover.garage_side')).toBeUndefined()
+    // Live-created entity survives snapshot that predated its creation.
+    expect(client.getCachedState('cover.garage_new')?.state.state).toBe('open')
+    // Unchanged entity refreshes cleanly from snapshot.
+    expect(client.getCachedState('cover.garage_unchanged')?.state.state).toBe('open')
+    // Genuinely absent entity (not touched during refresh) is pruned cleanly.
+    expect(client.getCachedState('cover.garage_removed_before')).toBeUndefined()
+  })
+
+  it('recovers cleanly across reconnect when buffered events arrive out of order and reconnect snapshot is stale', async () => {
+    const sentinel = buildSyntheticSentinel('reconnect-ooo')
+    let nowMs = Date.parse('2026-08-06T12:00:25.000Z')
+    let reconnectReply: ((overrideStates?: readonly HaEntityState[]) => void) | undefined
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [
+        makeHaState('cover.garage_main', 'open', '2026-08-06T12:00:20.000+00:00'),
+        makeHaState('cover.garage_side', 'closed', '2026-08-06T12:00:20.000+00:00'),
+        makeHaState('cover.garage_deleted', 'closed', '2026-08-06T12:00:10.000+00:00'),
+        makeHaState('cover.garage_removed_offline', 'closed', '2026-08-06T12:00:10.000+00:00'),
+      ],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+        autoReconnect: true,
+        reconnectBaseDelayMs: 30,
+        reconnectMaxDelayMs: 60,
+      },
+      now: () => new Date(nowMs),
+    })
+    activeClients.push(client)
+
+    await client.connect()
+
+    // Delete cover.garage_deleted at 12:00:22 before disconnect.
+    const deletedP = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_deleted' && ev.current === undefined,
+    )
+    server.pushStateChange('cover.garage_deleted', null, '2026-08-06T12:00:22.000+00:00')
+    await deletedP
+
+    // Gate reconnect get_states so we can inject out-of-order buffered events and a stale snapshot.
+    server.setOnGetStates(({ reply }) => {
+      reconnectReply = reply
+    })
+
+    nowMs = Date.parse('2026-08-06T12:00:40.000Z')
+    const reconnectingP = waitForConnectionState(client, 'reconnecting')
+    server.dropAllConnections(1012, 'reconnect_ooo_test')
+    await reconnectingP
+    const reconnectedP = waitForConnectionState(client, 'connected')
+
+    for (let i = 0; i < 100 && reconnectReply === undefined; i += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 15))
+    }
+    expect(reconnectReply).toBeDefined()
+
+    // Inject out-of-order buffered events for cover.garage_side while reconnect get_states is in flight:
+    // newer open (12:00:35) arrives BEFORE older closed (12:00:25) and older deletion (12:00:30).
+    server.pushStateChange(
+      'cover.garage_side',
+      makeHaState('cover.garage_side', 'open', '2026-08-06T12:00:35.000+00:00'),
+      '2026-08-06T12:00:35.000+00:00',
+    )
+    server.pushStateChange(
+      'cover.garage_side',
+      makeHaState('cover.garage_side', 'closed', '2026-08-06T12:00:25.000+00:00'),
+      '2026-08-06T12:00:25.000+00:00',
+    )
+    server.pushStateChange('cover.garage_side', null, '2026-08-06T12:00:30.000+00:00')
+
+    // Give buffered frames a brief tick to arrive over loopback before releasing stale snapshot.
+    await new Promise<void>((resolve) => setTimeout(resolve, 25))
+
+    reconnectReply?.([
+      // Stale snapshot for cover.garage_main (12:00:10 < pre-disconnect 12:00:20).
+      makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:10.000+00:00'),
+      // Older snapshot for cover.garage_side (12:00:15 < buffered 12:00:35).
+      makeHaState('cover.garage_side', 'closed', '2026-08-06T12:00:15.000+00:00'),
+      // Stale snapshot for pre-disconnect deleted entity (12:00:10 <= tombstone 12:00:22).
+      makeHaState('cover.garage_deleted', 'closed', '2026-08-06T12:00:10.000+00:00'),
+      // Valid newly updated entity on server.
+      makeHaState('cover.garage_updated', 'open', '2026-08-06T12:00:28.000+00:00'),
+    ])
+
+    await reconnectedP
+
+    expect(client.getCachedState('cover.garage_main')?.state.state).toBe('open')
+    expect(client.getCachedState('cover.garage_main')?.observedAt).toBe('2026-08-06T12:00:20.000Z')
+    expect(client.getCachedState('cover.garage_side')?.state.state).toBe('open')
+    expect(client.getCachedState('cover.garage_side')?.observedAt).toBe('2026-08-06T12:00:35.000Z')
+    expect(client.getCachedState('cover.garage_deleted')).toBeUndefined()
+    expect(client.getCachedState('cover.garage_updated')?.state.state).toBe('open')
+    expect(client.getCachedState('cover.garage_removed_offline')).toBeUndefined()
+  })
+
+  it('fails closed on future-dated clock skew without polluting lastKnownObservedAt and cleanly recovers when valid current-time events or refreshes arrive', async () => {
+    const sentinel = buildSyntheticSentinel('clock-skew-recovery')
+    let nowMs = Date.parse('2026-08-06T12:00:10.000Z')
+
+    const server = new FakeHomeAssistantServer({
+      acceptedTokens: [sentinel],
+      initialStates: [
+        makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:00.000+00:00', {
+          device_class: 'garage',
+        }),
+      ],
+    })
+    activeServers.push(server)
+    const { url } = await server.start()
+
+    const client = new ReadOnlyHomeAssistantClient({
+      config: {
+        url,
+        credential: new HomeAssistantCredentialBox(sentinel),
+        maxAgeSeconds: 60,
+        maxFutureSkewSeconds: 5,
+      },
+      now: () => new Date(nowMs),
+    })
+    activeClients.push(client)
+
+    await client.connect()
+
+    // Baseline reading is known + fresh.
+    const initial = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(initial.outcome).toBe('known')
+    if (initial.outcome === 'known') {
+      expect(initial.value.position).toBe('closed')
+      expect(initial.freshness.status).toBe('fresh')
+    }
+
+    // 1. Benign NTP jitter (+2s within 5s tolerance) remains known + fresh.
+    const jitterPromise = waitForStateEvent(
+      client,
+      (ev) =>
+        ev.entityId === 'cover.garage_main' &&
+        ev.current?.observedAt === '2026-08-06T12:00:12.000Z',
+    )
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:12.000+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-08-06T12:00:12.000+00:00',
+    )
+    await jitterPromise
+
+    const jitterOutcome = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(jitterOutcome.outcome).toBe('known')
+    if (jitterOutcome.outcome === 'known') {
+      expect(jitterOutcome.value.position).toBe('closed')
+      expect(jitterOutcome.freshness.status).toBe('fresh')
+    }
+    expect(client.getLastKnownObservedAt('cover.garage_main')).toBe('2026-08-06T12:00:12.000Z')
+
+    // 2. Rogue future-dated closed reading (now + 10 min) MUST fail closed as
+    //    unknown/sensor_indeterminate and MUST NOT pollute lastKnownObservedAt.
+    const futureClosedPromise = waitForStateEvent(
+      client,
+      (ev) =>
+        ev.entityId === 'cover.garage_main' &&
+        ev.current?.observedAt === '2026-08-06T12:10:10.000Z',
+    )
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'closed', '2026-08-06T12:10:10.000+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-08-06T12:10:10.000+00:00',
+    )
+    await futureClosedPromise
+
+    const skewedClosed = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(skewedClosed.outcome).toBe('unknown')
+    if (skewedClosed.outcome === 'unknown') {
+      expect(skewedClosed.reason_code).toBe('sensor_indeterminate')
+      expect(skewedClosed.last_known_observed_at).toBe('2026-08-06T12:00:12.000Z')
+    }
+    expect(client.getLastKnownObservedAt('cover.garage_main')).toBe('2026-08-06T12:00:12.000Z')
+
+    // 3. Ancient pre-skew event (11:59:50 < last valid watermark 12:00:12) MUST be rejected.
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'open', '2026-08-06T11:59:50.000+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-08-06T11:59:50.000+00:00',
+    )
+    await client.ping()
+    expect(client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main').outcome).toBe('unknown')
+
+    // 4. Valid current-time recovery event (12:00:19 <= now 12:00:20 + skew) MUST supersede
+    //    the future-skewed cached entry immediately without waiting 10 minutes!
+    nowMs = Date.parse('2026-08-06T12:00:20.000Z')
+    const recoveryPromise = waitForStateEvent(
+      client,
+      (ev) => ev.entityId === 'cover.garage_main' && ev.current?.state.state === 'open',
+    )
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'open', '2026-08-06T12:00:19.000+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-08-06T12:00:19.000+00:00',
+    )
+    await recoveryPromise
+
+    const recovered = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(recovered.outcome).toBe('known')
+    if (recovered.outcome === 'known') {
+      expect(recovered.value.position).toBe('open')
+      expect(recovered.freshness.status).toBe('fresh')
+      expect(recovered.freshness.observed_at).toBe('2026-08-06T12:00:19.000Z')
+    }
+    expect(client.getLastKnownObservedAt('cover.garage_main')).toBe('2026-08-06T12:00:19.000Z')
+
+    // 5. Verify recovery from a future-skewed entry also succeeds via refreshStates().
+    const futureOpenPromise = waitForStateEvent(
+      client,
+      (ev) =>
+        ev.entityId === 'cover.garage_main' &&
+        ev.current?.observedAt === '2026-08-06T12:25:00.000Z',
+    )
+    server.pushStateChange(
+      'cover.garage_main',
+      makeHaState('cover.garage_main', 'open', '2026-08-06T12:25:00.000+00:00', {
+        device_class: 'garage',
+      }),
+      '2026-08-06T12:25:00.000+00:00',
+    )
+    await futureOpenPromise
+    expect(client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main').outcome).toBe('unknown')
+
+    nowMs = Date.parse('2026-08-06T12:00:25.000Z')
+    server.setStates([
+      makeHaState('cover.garage_main', 'closed', '2026-08-06T12:00:24.000+00:00', {
+        device_class: 'garage',
+      }),
+    ])
+    await client.refreshStates()
+
+    const refreshedRecovery = client.readGarageDoorState(GARAGE_RESOURCE, 'cover.garage_main')
+    expect(refreshedRecovery.outcome).toBe('known')
+    if (refreshedRecovery.outcome === 'known') {
+      expect(refreshedRecovery.value.position).toBe('closed')
+      expect(refreshedRecovery.freshness.status).toBe('fresh')
+      expect(refreshedRecovery.freshness.observed_at).toBe('2026-08-06T12:00:24.000Z')
     }
   })
 })

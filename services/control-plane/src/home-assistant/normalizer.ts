@@ -18,7 +18,10 @@ import {
   type ProblemCorrelation,
 } from '@secure-home/errors'
 
+import { DEFAULT_MAX_FUTURE_SKEW_SECONDS, MAX_ALLOWED_FUTURE_SKEW_SECONDS } from './credential.js'
 import { type HaEntityState } from './protocol.js'
+
+export { DEFAULT_MAX_FUTURE_SKEW_SECONDS, MAX_ALLOWED_FUTURE_SKEW_SECONDS }
 
 export const HA_READONLY_ADAPTER_DEPENDENCY = 'home-assistant-readonly-adapter' as const
 
@@ -49,6 +52,12 @@ export interface NormalizeGarageDoorStateInput {
   readonly maxAgeSeconds: number
   readonly now: Date
   readonly lastKnownObservedAt?: string
+  /**
+   * Maximum allowable future clock skew (in seconds) before a sensor's
+   * observation timestamp is treated as untrusted (`unknown` /
+   * `sensor_indeterminate`). Defaults to 5 seconds (bounded 0..60).
+   */
+  readonly maxFutureSkewSeconds?: number
   /**
    * Number of configured companion sensors for this garage door that have not
    * yet reported any cached state. When > 0 alongside other readings, missing
@@ -111,19 +120,56 @@ export function resolveHaObservedAt(state: HaEntityState): string {
   return best
 }
 
+function isValidFutureSkewSeconds(value: number): boolean {
+  return Number.isFinite(value) && value >= 0 && value <= MAX_ALLOWED_FUTURE_SKEW_SECONDS
+}
+
+/**
+ * Returns true when an observation timestamp is invalid or exceeds the allowed
+ * future clock-skew tolerance relative to `now`.
+ */
+export function isFutureSkewedTimestamp(
+  observedAt: string,
+  now: Date,
+  maxFutureSkewSeconds: number = DEFAULT_MAX_FUTURE_SKEW_SECONDS,
+): boolean {
+  const observedMs = Date.parse(observedAt)
+  const nowMs = now.getTime()
+  if (
+    !Number.isFinite(observedMs) ||
+    !Number.isFinite(nowMs) ||
+    !isValidFutureSkewSeconds(maxFutureSkewSeconds)
+  ) {
+    return true
+  }
+  return observedMs - nowMs > maxFutureSkewSeconds * 1000
+}
+
 /**
  * Evaluates orthogonal freshness (`fresh` vs `stale`) from an observation
- * timestamp against `now` and `maxAgeSeconds`. Never collapses `stale` into
- * `unknown` or `unavailable`.
+ * timestamp against `now`, `maxAgeSeconds`, and `maxFutureSkewSeconds`.
+ * Fails closed to `stale` for invalid or future-dated timestamps exceeding
+ * allowable clock skew, and never collapses `stale` into `unknown` or
+ * `unavailable`.
  */
 export function computeStateFreshnessStatus(
   observedAt: string,
   now: Date,
   maxAgeSeconds: number,
+  maxFutureSkewSeconds: number = DEFAULT_MAX_FUTURE_SKEW_SECONDS,
 ): StateFreshnessStatusT {
   const observedMs = Date.parse(observedAt)
   const nowMs = now.getTime()
-  if (!Number.isFinite(observedMs) || !Number.isFinite(nowMs)) {
+  if (
+    !Number.isFinite(observedMs) ||
+    !Number.isFinite(nowMs) ||
+    !Number.isFinite(maxAgeSeconds) ||
+    maxAgeSeconds <= 0 ||
+    !isValidFutureSkewSeconds(maxFutureSkewSeconds)
+  ) {
+    return 'stale'
+  }
+  if (observedMs - nowMs > maxFutureSkewSeconds * 1000) {
     return 'stale'
   }
   const ageMs = nowMs - observedMs
@@ -311,6 +357,12 @@ export function normalizeGarageDoorState(
   input: NormalizeGarageDoorStateInput,
 ): GarageDoorStateOutcomeT {
   const evaluatedAt = input.now.toISOString()
+  const maxFutureSkewSeconds = input.maxFutureSkewSeconds ?? DEFAULT_MAX_FUTURE_SKEW_SECONDS
+  const safeLastKnownObservedAt =
+    input.lastKnownObservedAt !== undefined &&
+    !isFutureSkewedTimestamp(input.lastKnownObservedAt, input.now, maxFutureSkewSeconds)
+      ? input.lastKnownObservedAt
+      : undefined
 
   if (input.connectionState !== 'connected') {
     const reasonCode =
@@ -332,8 +384,8 @@ export function normalizeGarageDoorState(
       reason_code: reasonCode,
       detail,
       evaluated_at: evaluatedAt,
-      ...(input.lastKnownObservedAt !== undefined
-        ? { last_known_observed_at: input.lastKnownObservedAt }
+      ...(safeLastKnownObservedAt !== undefined
+        ? { last_known_observed_at: safeLastKnownObservedAt }
         : {}),
     })
   }
@@ -347,13 +399,27 @@ export function normalizeGarageDoorState(
       reason_code: 'never_observed',
       detail: 'No garage door state observation has been received since startup.',
       evaluated_at: evaluatedAt,
-      ...(input.lastKnownObservedAt !== undefined
-        ? { last_known_observed_at: input.lastKnownObservedAt }
+      ...(safeLastKnownObservedAt !== undefined
+        ? { last_known_observed_at: safeLastKnownObservedAt }
         : {}),
     })
   }
 
-  const classifications: SingleReadingClassification[] = input.readings.map(classifySingleReading)
+  const classifications: SingleReadingClassification[] = input.readings.map((reading) => {
+    const classified = classifySingleReading(reading)
+    if (
+      classified.kind === 'known' &&
+      isFutureSkewedTimestamp(classified.observedAt, input.now, maxFutureSkewSeconds)
+    ) {
+      return {
+        kind: 'unknown',
+        reasonCode: 'sensor_indeterminate',
+        detail:
+          'Sensor observation timestamp exceeds allowable future clock skew; state cannot be established as current.',
+      }
+    }
+    return classified
+  })
   for (let i = 0; i < missingCount; i += 1) {
     classifications.push({
       kind: 'unknown',
@@ -381,7 +447,12 @@ export function normalizeGarageDoorState(
           resource: input.resource,
           value: { position: single.position },
           freshness: {
-            status: computeStateFreshnessStatus(single.observedAt, input.now, input.maxAgeSeconds),
+            status: computeStateFreshnessStatus(
+              single.observedAt,
+              input.now,
+              input.maxAgeSeconds,
+              maxFutureSkewSeconds,
+            ),
             observed_at: single.observedAt,
             received_at: single.receivedAt,
             max_age_seconds: input.maxAgeSeconds,
@@ -395,8 +466,8 @@ export function normalizeGarageDoorState(
           reason_code: 'device_offline',
           detail: single.detail,
           evaluated_at: evaluatedAt,
-          ...(input.lastKnownObservedAt !== undefined
-            ? { last_known_observed_at: input.lastKnownObservedAt }
+          ...(safeLastKnownObservedAt !== undefined
+            ? { last_known_observed_at: safeLastKnownObservedAt }
             : {}),
         })
       case 'unknown':
@@ -406,8 +477,8 @@ export function normalizeGarageDoorState(
           reason_code: single.reasonCode,
           detail: single.detail,
           evaluated_at: evaluatedAt,
-          ...(input.lastKnownObservedAt !== undefined
-            ? { last_known_observed_at: input.lastKnownObservedAt }
+          ...(safeLastKnownObservedAt !== undefined
+            ? { last_known_observed_at: safeLastKnownObservedAt }
             : {}),
         })
       case 'ambiguous':
@@ -467,8 +538,8 @@ export function normalizeGarageDoorState(
       reason_code: 'device_offline',
       detail: 'All configured garage door sensors reported unavailable.',
       evaluated_at: evaluatedAt,
-      ...(input.lastKnownObservedAt !== undefined
-        ? { last_known_observed_at: input.lastKnownObservedAt }
+      ...(safeLastKnownObservedAt !== undefined
+        ? { last_known_observed_at: safeLastKnownObservedAt }
         : {}),
     })
   }
@@ -484,8 +555,8 @@ export function normalizeGarageDoorState(
       reason_code: unifiedReason,
       detail: 'All configured garage door sensors reported indeterminate or unmapped states.',
       evaluated_at: evaluatedAt,
-      ...(input.lastKnownObservedAt !== undefined
-        ? { last_known_observed_at: input.lastKnownObservedAt }
+      ...(safeLastKnownObservedAt !== undefined
+        ? { last_known_observed_at: safeLastKnownObservedAt }
         : {}),
     })
   }
@@ -518,7 +589,12 @@ export function normalizeGarageDoorState(
         resource: input.resource,
         value: { position: agreed.position },
         freshness: {
-          status: computeStateFreshnessStatus(oldestObservedAt, input.now, input.maxAgeSeconds),
+          status: computeStateFreshnessStatus(
+            oldestObservedAt,
+            input.now,
+            input.maxAgeSeconds,
+            maxFutureSkewSeconds,
+          ),
           observed_at: oldestObservedAt,
           received_at: latestReceivedAt,
           max_age_seconds: input.maxAgeSeconds,

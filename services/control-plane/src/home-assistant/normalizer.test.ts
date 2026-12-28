@@ -2,10 +2,12 @@ import { GarageDoorStateOutcome, type HouseholdResourceRefT } from '@secure-home
 import { describe, expect, it } from 'vitest'
 
 import {
+  DEFAULT_MAX_FUTURE_SKEW_SECONDS,
   HA_READONLY_ADAPTER_DEPENDENCY,
   buildProblemDetailsForGarageDoorOutcome,
   buildWarningsForGarageDoorOutcome,
   computeStateFreshnessStatus,
+  isFutureSkewedTimestamp,
   normalizeGarageDoorState,
   resolveHaObservedAt,
   type CachedHaEntityState,
@@ -374,6 +376,148 @@ describe('normalizeGarageDoorState (Issue #29)', () => {
       expect(agreeing.value.position).toBe('closed')
       expect(agreeing.freshness.status).toBe('stale')
       expect(agreeing.freshness.observed_at).toBe('2026-08-06T11:58:00.000Z')
+    }
+  })
+
+  it('fails closed on future-dated sensor timestamps beyond allowable clock skew and allows benign small NTP jitter', () => {
+    expect(DEFAULT_MAX_FUTURE_SKEW_SECONDS).toBe(5)
+    const now = new Date('2026-08-06T12:00:30.000Z')
+
+    // Benign small jitter within default 5s tolerance stays fresh.
+    expect(isFutureSkewedTimestamp('2026-08-06T12:00:32.000Z', now)).toBe(false)
+    expect(isFutureSkewedTimestamp('2026-08-06T12:00:35.000Z', now)).toBe(false)
+    expect(computeStateFreshnessStatus('2026-08-06T12:00:32.000Z', now, 60)).toBe('fresh')
+    expect(computeStateFreshnessStatus('2026-08-06T12:00:35.000Z', now, 60)).toBe('fresh')
+
+    const benignJitterOutcome = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [
+        makeReading({
+          state: 'closed',
+          observedAt: '2026-08-06T12:00:32.000Z',
+          receivedAt: '2026-08-06T12:00:30.000Z',
+        }),
+      ],
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      now,
+    })
+    expect(benignJitterOutcome.outcome).toBe('known')
+    if (benignJitterOutcome.outcome === 'known') {
+      expect(benignJitterOutcome.value.position).toBe('closed')
+      expect(benignJitterOutcome.freshness.status).toBe('fresh')
+    }
+
+    // Future-dated timestamps exceeding maxFutureSkewSeconds must NEVER be fresh.
+    expect(isFutureSkewedTimestamp('2026-08-06T12:00:35.001Z', now)).toBe(true)
+    expect(isFutureSkewedTimestamp('2026-08-06T12:10:30.000Z', now)).toBe(true)
+    expect(computeStateFreshnessStatus('2026-08-06T12:00:35.001Z', now, 60)).toBe('stale')
+    expect(computeStateFreshnessStatus('2026-08-06T12:10:30.000Z', now, 60)).toBe('stale')
+    expect(computeStateFreshnessStatus('2026-08-06T14:00:30.000Z', now, 60)).toBe('stale')
+
+    // Strict zero-skew mode rejects even 1ms in the future while accepting exact `now`.
+    expect(computeStateFreshnessStatus('2026-08-06T12:00:30.000Z', now, 60, 0)).toBe('fresh')
+    expect(computeStateFreshnessStatus('2026-08-06T12:00:30.001Z', now, 60, 0)).toBe('stale')
+
+    // Invalid skew/age bounds fail closed as stale.
+    expect(computeStateFreshnessStatus('2026-08-06T12:00:25.000Z', now, 60, -1)).toBe('stale')
+    expect(computeStateFreshnessStatus('2026-08-06T12:00:25.000Z', now, 60, 61)).toBe('stale')
+    expect(computeStateFreshnessStatus('2026-08-06T12:00:25.000Z', now, 60, Number.NaN)).toBe(
+      'stale',
+    )
+    expect(computeStateFreshnessStatus('2026-08-06T12:00:25.000Z', now, 0)).toBe('stale')
+
+    // Future-dated closed OR open readings must fail closed as unknown/sensor_indeterminate,
+    // never producing an unjustified fresh closed or open result.
+    for (const rawPosition of ['closed', 'open'] as const) {
+      const futureOutcome = normalizeGarageDoorState({
+        resource: GARAGE_RESOURCE,
+        readings: [
+          makeReading({
+            state: rawPosition,
+            observedAt: '2026-08-06T12:10:30.000Z',
+            receivedAt: '2026-08-06T12:00:30.000Z',
+          }),
+        ],
+        connectionState: 'connected',
+        maxAgeSeconds: 60,
+        now,
+        lastKnownObservedAt: '2026-08-06T12:00:00.000Z',
+      })
+      expect(() => GarageDoorStateOutcome.parse(futureOutcome)).not.toThrow()
+      expect(futureOutcome.outcome).toBe('unknown')
+      if (futureOutcome.outcome === 'unknown') {
+        expect(futureOutcome.reason_code).toBe('sensor_indeterminate')
+        expect(futureOutcome.last_known_observed_at).toBe('2026-08-06T12:00:00.000Z')
+      }
+    }
+
+    // Future-dated lastKnownObservedAt must be omitted rather than surfaced as history.
+    const pollutedHistoryOutcome = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [
+        makeReading({
+          state: 'closed',
+          observedAt: '2026-08-06T12:10:30.000Z',
+          receivedAt: '2026-08-06T12:00:30.000Z',
+        }),
+      ],
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      now,
+      lastKnownObservedAt: '2026-08-06T12:10:30.000Z',
+    })
+    expect(pollutedHistoryOutcome.outcome).toBe('unknown')
+    if (pollutedHistoryOutcome.outcome === 'unknown') {
+      expect(pollutedHistoryOutcome.last_known_observed_at).toBeUndefined()
+    }
+
+    // Multi-sensor safety: one future-dated closed sensor + one fresh closed sensor yields ambiguous.
+    const mixedSkewOutcome = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [
+        makeReading({
+          entity_id: 'cover.garage_main',
+          state: 'closed',
+          observedAt: '2026-08-06T12:10:30.000Z',
+          receivedAt: '2026-08-06T12:00:30.000Z',
+        }),
+        makeReading({
+          entity_id: 'binary_sensor.garage_main_reed',
+          state: 'off',
+          attributes: { device_class: 'garage_door' },
+          observedAt: '2026-08-06T12:00:25.000Z',
+          receivedAt: '2026-08-06T12:00:26.000Z',
+        }),
+      ],
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      now,
+    })
+    expect(mixedSkewOutcome.outcome).toBe('ambiguous')
+    if (mixedSkewOutcome.outcome === 'ambiguous') {
+      expect(mixedSkewOutcome.reason_code).toBe('conflicting_sensors')
+      expect(mixedSkewOutcome.candidate_states).toEqual(['closed', 'unknown'])
+    }
+
+    // Strict maxFutureSkewSeconds: 0 downgrades even +1s reading to unknown/sensor_indeterminate.
+    const strictZeroOutcome = normalizeGarageDoorState({
+      resource: GARAGE_RESOURCE,
+      readings: [
+        makeReading({
+          state: 'closed',
+          observedAt: '2026-08-06T12:00:31.000Z',
+          receivedAt: '2026-08-06T12:00:30.000Z',
+        }),
+      ],
+      connectionState: 'connected',
+      maxAgeSeconds: 60,
+      maxFutureSkewSeconds: 0,
+      now,
+    })
+    expect(strictZeroOutcome.outcome).toBe('unknown')
+    if (strictZeroOutcome.outcome === 'unknown') {
+      expect(strictZeroOutcome.reason_code).toBe('sensor_indeterminate')
     }
   })
 })

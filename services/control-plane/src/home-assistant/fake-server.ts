@@ -74,7 +74,7 @@ export interface FakeHomeAssistantServerOptions {
   readonly onGetStates?: (context: {
     readonly connectionId: number
     readonly subscriptionId: number | undefined
-    readonly reply: () => void
+    readonly reply: (overrideStates?: readonly HaEntityState[]) => void
   }) => void
   readonly onAuth?: (context: {
     readonly connectionId: number
@@ -643,13 +643,16 @@ export class FakeHomeAssistantServer {
         }
         break
       case 'get_states': {
-        const replyGetStates = (): void => {
+        const replyGetStates = (overrideStates?: readonly HaEntityState[]): void => {
           if (conn.closed) return
           this.#sendJson(conn, {
             id: msgId,
             type: 'result',
             success: true,
-            result: Array.from(this.#states.values()),
+            result:
+              overrideStates !== undefined
+                ? [...overrideStates]
+                : Array.from(this.#states.values()),
           })
         }
         if (this.#onGetStates !== undefined) {

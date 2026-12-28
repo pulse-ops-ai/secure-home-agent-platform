@@ -123,6 +123,7 @@ services/control-plane/src/home-assistant/
 | `connected` | None (`[]`) | `unknown` | `never_observed` | — |
 | `connected` | Single `unavailable` | `unavailable` | `device_offline` | `home-assistant-readonly-adapter` |
 | `connected` | Single `unknown` | `unknown` | `sensor_indeterminate` | — |
+| `connected` | Observation timestamp exceeding `now + maxFutureSkewSeconds` | `unknown` | `sensor_indeterminate` | — |
 | `connected` | Unmapped state or domain | `unknown` | `unmapped_source_state` | — |
 | `connected` | `stopped` or `current_position` in `1..99` | `known` (`stopped_or_partial`) | — | — |
 | `connected` | State vs `current_position` contradiction (`open`+`0` or `closed`+`100`) | `ambiguous` | `partial_transition_conflict` | — |

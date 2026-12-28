@@ -55,6 +55,17 @@ command-sending API exists anywhere in this module.
 - `known` with orthogonal `fresh` / `stale` freshness (`observed_at`,
   `received_at`, `max_age_seconds`) — `stale` never collapses into `unknown` or
   `unavailable`.
+- Future-dated observation timestamps exceeding allowable clock skew
+  (`maxFutureSkewSeconds`, default `5`s, bounded `0..60`s) fail closed as
+  `stale` in `computeStateFreshnessStatus` and as `unknown`
+  (`sensor_indeterminate`) in `normalizeGarageDoorState` — never producing an
+  unjustified fresh `closed` or `open` result, and never polluting
+  `last_known_observed_at`.
+- Monotonic client cache ordering drops strictly older live `state_changed`
+  updates and deletions, tracks bounded deletion tombstones to prevent
+  pre-deletion events or delayed `refreshStates()` snapshots from resurrecting
+  deleted entities or clobbering newer live events, and allows valid
+  current-time readings to supersede future-skewed entries immediately.
 - `stopped_or_partial` for `stopped` covers and partial `current_position`
   (`1..99`) — never collapsed into `closed`.
 - `unknown` (`never_observed`, `sensor_indeterminate`, `unmapped_source_state`).

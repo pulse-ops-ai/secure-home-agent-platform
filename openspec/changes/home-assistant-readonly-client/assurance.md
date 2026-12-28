@@ -45,7 +45,7 @@ misreport an unknown/partial door as `closed`.
 | Credential input | `HomeAssistantCredentialBox` / custom `HomeAssistantTokenProvider` / throwing provider / raw string (rejected) / URL userinfo or query string (rejected) |
 | HA cover state & position | `open`, `closed`, `opening`, `closing`, `stopped`, `current_position` `0` / `1..99` / `100` / out-of-range, `unknown`, `unavailable`, unmapped |
 | Sensor cardinality | 0 readings / 1 reading / 2+ agreeing sensors / 2+ conflicting sensors |
-| Freshness clock | `age <= maxAgeSeconds` (`fresh`) / `age > maxAgeSeconds` (`stale`) |
+| Freshness clock | `age <= maxAgeSeconds` within `maxFutureSkewSeconds` (`fresh`) / `age > maxAgeSeconds` (`stale`) / `observedAt > now + maxFutureSkewSeconds` (`stale` in freshness helper; `unknown` / `sensor_indeterminate` in normalizer) |
 
 ## Decision Tables
 

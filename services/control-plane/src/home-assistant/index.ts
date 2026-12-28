@@ -11,6 +11,7 @@ export {
   HomeAssistantAuthenticationError,
   HomeAssistantClientError,
   MAX_BUFFERED_STATE_EVENTS,
+  MAX_DELETION_TOMBSTONES,
   ReadOnlyHomeAssistantClient,
   type HaConnectionHealthSnapshot,
   type HaRegistrySnapshot,
@@ -24,9 +25,11 @@ export {
 } from './client.js'
 export {
   assertValidAccessToken,
+  DEFAULT_MAX_FUTURE_SKEW_SECONDS,
   HomeAssistantConfigurationError,
   HomeAssistantCredentialBox,
   isHomeAssistantTokenProvider,
+  MAX_ALLOWED_FUTURE_SKEW_SECONDS,
   parseReadOnlyHomeAssistantConfig,
   sanitizeHomeAssistantText,
   wrapTokenProvider,
@@ -41,6 +44,7 @@ export {
   computeStateFreshnessStatus,
   HA_CONNECTION_STATES,
   HA_READONLY_ADAPTER_DEPENDENCY,
+  isFutureSkewedTimestamp,
   normalizeGarageDoorState,
   resolveHaObservedAt,
   type CachedHaEntityState,
