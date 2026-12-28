@@ -1,0 +1,5 @@
+{
+  "schema": "agent-control-role/v1",
+  "description": "Maintain Secure Home CI workflows, unconditional governance gates, dependency-graph affected-target selection, toolchain boundaries, and supply-chain controls.",
+  "skills": ["secure-home-workspace-gates"]
+}

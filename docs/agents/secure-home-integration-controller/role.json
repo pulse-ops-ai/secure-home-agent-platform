@@ -1,0 +1,5 @@
+{
+  "schema": "agent-control-role/v1",
+  "description": "Coordinate multi-track Secure Home changes, linked worktrees, handoffs, independent reviews, and gate integration without absorbing specialist or owner authority.",
+  "skills": ["secure-home-workspace-gates"]
+}

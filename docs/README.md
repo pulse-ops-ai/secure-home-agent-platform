@@ -10,13 +10,25 @@ All governed documentation for this repository.
   [`decisions/INDEX.md`](decisions/INDEX.md).
 - **[`operations/`](operations/)** — runbooks and operational procedures for the
   people who run the Pi. Entry point: [`operations/INDEX.md`](operations/INDEX.md).
+- **[`agents/`](agents/)** — canonical Appetura `agent-control` engineering
+  (coding) agent role definitions, shared working contract, and read-only
+  verification cases. Subordinate to [`../AGENTS.md`](../AGENTS.md) and accepted
+  ADRs; strictly distinct from household runtime agents under
+  [`../agents/`](../agents/). Entry point: [`agents/README.md`](agents/README.md).
+- **[`skills/`](skills/)** — canonical portable coding-agent skills projected
+  into worktrees by `agent-control`. Strictly distinct from runtime portable
+  knowledge under [`../knowledge/`](../knowledge/) and household agents. Entry
+  point: [`skills/README.md`](skills/README.md).
 
 ## What does not belong here
 
 - **Product narrative for a first-time reader** — that is the root
   [`README.md`](../README.md).
-- **Rules for agents** — those are [`AGENTS.md`](../AGENTS.md) and the nested
-  `AGENTS.md` files.
+- **Universal and subtree repository contracts for coding agents** — those are
+  [`AGENTS.md`](../AGENTS.md) and the nested `AGENTS.md` files (which sit above
+  [`agents/`](agents/) in instruction precedence).
+- **Household runtime agents, adapters, and execution profiles** — those live in
+  [`../agents/`](../agents/) and [`../profiles/`](../profiles/).
 - **Directory-scoped rules** — those live in that directory's `README.md`.
 - **Implementation notes for a single service** — those belong in the service's
   own README.

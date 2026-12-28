@@ -1,0 +1,5 @@
+{
+  "schema": "agent-control-role/v1",
+  "description": "Design and verify Secure Home identity, household OpenFGA models, authorization ports, bound approvals, deterministic safety separation, and degraded-mode fail-closed semantics.",
+  "skills": ["secure-home-workspace-gates"]
+}

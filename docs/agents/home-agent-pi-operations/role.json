@@ -1,0 +1,5 @@
+{
+  "schema": "agent-control-role/v1",
+  "description": "Author and verify Raspberry Pi 5 deployment assets, digest-locked image lineage, operational runbooks, and read-only host readiness procedures under strict no-live-mutation guardrails.",
+  "skills": ["secure-home-workspace-gates", "secure-home-pi-operations-safety"]
+}

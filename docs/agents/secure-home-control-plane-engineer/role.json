@@ -1,0 +1,5 @@
+{
+  "schema": "agent-control-role/v1",
+  "description": "Implement and review Secure Home TypeScript NestJS/Fastify control-plane services, runner-control orchestration, and Zod contract boundaries.",
+  "skills": ["secure-home-workspace-gates"]
+}

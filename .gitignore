@@ -58,3 +58,24 @@ out/
 # typed program other shards build concurrently. Still inside the package, so
 # the engine sees a path under its working directory. Never committed.
 packages/lint-config/.scratch/
+
+# --- Appetura agent-control worktree-local engineering agents ---------------
+# Generated worktree-local provider definitions, portable skill projections,
+# discovery manifests, receipts, and transactional staging/probe files produced
+# by `agent-control agents install`. Narrowly scoped so tracked provider
+# adapters (CLAUDE.md, .claude/README.md, .claude/commands/opsx/,
+# .claude/skills/openspec-*, .github/copilot-instructions.md, .github/agents/)
+# remain tracked and unaffected.
+/.gemini/*
+/.agents/agents.json
+# Native manifest staging uses a decimal PID and nonce.
+/.agents/.agents.json.tmp.[0-9]*.[0-9]*
+!/.agents/.agents.json.tmp.*[!0-9.]*
+!/.agents/.agents.json.tmp.*.*.*
+/.agents/skills/
+/.agents/.skill-stage-*
+/.codex/agents/
+/.claude/agents/
+/.claude/skills/secure-home-workspace-gates/
+/.claude/skills/secure-home-pi-operations-safety/
+/.claude/.skill-stage-*
