@@ -79,9 +79,13 @@ export const LAYERS = {
   // CONTRACT_LAYER_MAX, so this buys mechanical enforcement of that isolation.
   'packages/knowledge-toolchain': 3,
 
-  // 4 — cross-cutting infrastructure.
+  // 4 — cross-cutting infrastructure and governed agent SDK.
   'packages/logging': 4,
   'packages/observability': 4,
+  // 4 — governed read-only agent SDK (Issue #36): consumes contracts (1),
+  // errors (2), and api-contracts (3) strictly inward, and sits strictly below
+  // future agent runtimes / worker-base (5), testing (6), and deployables (99).
+  'packages/agent-sdk': 4,
 
   // 3 — coding-class provider adapters (L7 / #55): pure translation between
   // the frozen adapter SPI and one pinned provider CLI. Placed at 3 for the

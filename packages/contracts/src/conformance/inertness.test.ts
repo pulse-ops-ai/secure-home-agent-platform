@@ -19,15 +19,19 @@ describe('inertness (C-EX-004)', () => {
     // `services/runner-control` (L4/#27), and `services/control-plane` admitted
     // under Issue #29 (offline read-only Home Assistant state normalization into
     // canonical household contracts), Issue #30 (household topology consuming
-    // canonical household resource and sensitivity contracts), and Issue #34
-    // (typed household audit events consuming `@secure-home/events`). Any OTHER
-    // importer (including `apps/web`) still fails.
+    // canonical household resource and sensitivity contracts), Issue #34
+    // (typed household audit events consuming `@secure-home/events`), and
+    // `packages/agent-sdk` admitted under Issue #36 (governed read-only agent
+    // SDK consuming canonical household state, resource, correlation, and
+    // RFC 9457 ProblemDetails contracts). Any OTHER importer (including
+    // `apps/web`) still fails.
     const layer = new Set([
       'packages/contracts',
       'packages/events',
       'packages/errors',
       'packages/query-model',
       'packages/api-contracts',
+      'packages/agent-sdk',
       'packages/runner-core',
       'services/runner-control',
       'services/control-plane',
