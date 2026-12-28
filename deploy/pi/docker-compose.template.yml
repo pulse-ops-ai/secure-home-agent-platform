@@ -1,0 +1,225 @@
+# ==============================================================================
+# TEMPLATE ONLY — NOT YET AUTHORIZED FOR LIVE LAUNCH
+# ==============================================================================
+#
+# Reviewable Raspberry Pi 5 (linux/arm64) Docker Compose skeleton illustrating
+# the target isolation, resource ceilings, secret-file mounting, and loopback /
+# internal-only network posture for the household control plane and dedicated
+# Household OpenFGA runtime.
+#
+# LIVE DEPLOYMENT REMAINS STRICTLY GATED ON:
+#   1. Formal acceptance of Proposed ADR-0025 (U10 / Issue #15 — Home Assistant
+#      credential strategy).
+#   2. Formal acceptance of Proposed ADR-0026 (U8 / Issue #13 — Dedicated Pi
+#      OpenFGA topology and empirical home-agent-pi SQLite benchmarks).
+#   3. Explicit deployment authorization task contract and reviewed OCI image
+#      digests (never use the all-zero placeholder digests below).
+#
+# SECURITY INVARIANTS ENFORCED BY THIS TEMPLATE:
+#   - ZERO secret values in Compose environment variables or tracked files.
+#   - ZERO BWS_ACCESS_TOKEN or Bitwarden runtime dependency on the Pi.
+#   - ZERO 0.0.0.0 port exposure for OpenFGA (internal-only bridge network).
+#   - Loopback-only (127.0.0.1) publish for control-plane until local L2 ingress
+#     is separately authorized.
+#   - A Docker network conveys reachability only, NEVER identity or authority
+#     (ADR-0002 / docs/architecture/trust-boundaries.md).
+#   - Home Assistant Container is deliberately NOT defined or launched here.
+#   - Agent runner sandboxes (B4) are NEVER attached to these networks.
+
+name: secure-home-pi-template
+
+services:
+  household-openfga:
+    # PLACEHOLDER DIGEST: replace with reviewed linux/arm64 openfga/openfga OCI
+    # index digest before any authorized deployment (ADR-0026 obligation O3).
+    image: 'openfga/openfga@sha256:${OPENFGA_IMAGE_DIGEST:-0000000000000000000000000000000000000000000000000000000000000000}'
+    # PREREQUISITE BEFORE FIRST RUN AND ON UPGRADES (post-authorization only):
+    # Run `openfga migrate` against the SQLite datastore volume before starting
+    # `openfga run` (Proposed ADR-0026 §2).
+    command:
+      - run
+    platform: linux/arm64
+    user: '${SECURE_HOME_UID:-65532}:${SECURE_HOME_GID:-65532}'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    # ZERO published host ports (Proposed ADR-0026 invariant S2).
+    networks:
+      - authz_internal
+    environment:
+      # Non-secret configuration only. Embedded SQLite (beta) with mandatory WAL
+      # and busy-timeout tuning per Proposed ADR-0026 §2 & obligation O3.
+      OPENFGA_DATASTORE_ENGINE: sqlite
+      OPENFGA_DATASTORE_URI: 'file:/var/lib/openfga/openfga.db?_journal_mode=WAL&_busy_timeout=5000'
+      OPENFGA_DATASTORE_MAX_OPEN_CONNS: '4'
+      OPENFGA_PLAYGROUND_ENABLED: 'false'
+      OPENFGA_HTTP_ADDR: '0.0.0.0:8080'
+      OPENFGA_GRPC_ADDR: '0.0.0.0:8081'
+      OPENFGA_LOG_FORMAT: json
+      OPENFGA_LOG_LEVEL: info
+      # Authenticated B5 access (Proposed ADR-0026 S2): distroless openfga/openfga
+      # has no _FILE env var; keeping OPENFGA_AUTHN_METHOD=preshared fails closed
+      # at startup unless keys are loaded via Viper from /etc/openfga/config.yaml.
+      OPENFGA_AUTHN_METHOD: preshared
+    secrets:
+      # Native OpenFGA Viper config file (0400 host tmpfs file) declaring:
+      #   authn: { method: preshared, preshared: { keys: [...] } }
+      - source: openfga_authn_config
+        target: /etc/openfga/config.yaml
+        mode: 0400
+    volumes:
+      - type: bind
+        source: '${SECURE_HOME_DATA_DIR:-/var/lib/secure-home}/openfga'
+        target: /var/lib/openfga
+        read_only: false
+    deploy:
+      resources:
+        limits:
+          # Initial engineering estimates pending home-agent-pi benchmark (ADR-0026 O3).
+          cpus: '0.50'
+          memory: 256M
+          pids: 64
+        reservations:
+          memory: 64M
+    healthcheck:
+      # Official openfga/openfga image bundles grpc_health_probe for live gRPC health checks.
+      test:
+        - CMD
+        - /usr/local/bin/grpc_health_probe
+        - '-addr=127.0.0.1:8081'
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    # Bounded restart policy so crash loops remain observable (deploy/compose/README.md #6).
+    restart: 'on-failure:5'
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '5'
+        compress: 'true'
+
+  control-plane:
+    # PLACEHOLDER DIGEST: replace with governed linux/arm64 control-plane OCI
+    # index digest before any authorized deployment.
+    image: 'ghcr.io/pulse-ops-ai/secure-home-control-plane@sha256:${CONTROL_PLANE_IMAGE_DIGEST:-0000000000000000000000000000000000000000000000000000000000000000}'
+    platform: linux/arm64
+    user: '${SECURE_HOME_UID:-65532}:${SECURE_HOME_GID:-65532}'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    # IPv4 loopback-only host binding; never bind 0.0.0.0 directly.
+    # Note: with daemon.json userland-proxy=false, Docker routes 127.0.0.1 via
+    # kernel iptables/route_localnet=1 (IPv4 loopback only, not IPv6 [::1]).
+    ports:
+      - '127.0.0.1:3000:3000'
+    networks:
+      - control_plane_ingress
+      - authz_internal
+    # Do NOT block control-plane boot on household-openfga health (required: false):
+    # control-plane must start even during authz_unreachable so it enforces ADR-0009
+    # fail-closed /ready (HTTP 503 naming policy-decision-point) and CONTINUE/EMERGENCY
+    # semantics rather than failing to boot.
+    depends_on:
+      household-openfga:
+        condition: service_started
+        required: false
+    environment:
+      # Strict CONTROL_PLANE_* keys aligned with services/control-plane/src/config/config.schema.ts.
+      # Raw secret environment variables (HA_TOKEN, HASS_TOKEN, BWS_ACCESS_TOKEN,
+      # CONTROL_PLANE_HA_READ_TOKEN) are structurally forbidden.
+      CONTROL_PLANE_HOST: '0.0.0.0'
+      CONTROL_PLANE_PORT: '3000'
+      CONTROL_PLANE_ENV: production
+      CONTROL_PLANE_LOG_LEVEL: info
+      CONTROL_PLANE_SHUTDOWN_TIMEOUT_MS: '10000'
+      CONTROL_PLANE_SERVICE_NAME: control-plane
+      # Post-ADR-0025 (U10) acceptance only — path pointer to 0400 file, never raw secret:
+      # CONTROL_PLANE_HA_READ_TOKEN_FILE: /run/secrets/ha_read_token
+      # CONTROL_PLANE_HA_WS_URL: 'ws://<HA_STATIC_LAN_IP>:8123/api/websocket'
+      # Post-ADR-0026 (U8) acceptance only — Pi-local dedicated OpenFGA & model pins:
+      # CONTROL_PLANE_OPENFGA_API_URL: 'http://household-openfga:8080'
+      # CONTROL_PLANE_OPENFGA_KEY_FILE: /run/secrets/openfga_client_key
+    secrets:
+      - source: ha_read_token
+        target: /run/secrets/ha_read_token
+        mode: 0400
+      - source: openfga_client_key
+        target: /run/secrets/openfga_client_key
+        mode: 0400
+    volumes:
+      - type: bind
+        source: '${SECURE_HOME_OPT_DIR:-/opt/secure-home}/config'
+        target: /etc/secure-home/config
+        read_only: true
+      - type: bind
+        source: '${SECURE_HOME_DATA_DIR:-/var/lib/secure-home}/audit-buffer'
+        target: /var/lib/secure-home/audit-buffer
+        read_only: false
+    deploy:
+      resources:
+        limits:
+          # Sized against 7.9 GiB Pi 5 budget leaving >= 2 GiB OS/page-cache headroom.
+          cpus: '1.00'
+          memory: 512M
+          pids: 128
+        reservations:
+          memory: 128M
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - '-e'
+        - 'fetch("http://127.0.0.1:3000/health").then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))'
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: 'on-failure:5'
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '5'
+        compress: 'true'
+
+networks:
+  # B5 internal reachability only (no default gateway / no external egress).
+  # Agent runner sandboxes (B4) MUST NEVER attach to this network.
+  authz_internal:
+    driver: bridge
+    internal: true
+  # Local L2 ingress convergence & LAN B6 bridge for control-plane.
+  # Non-internal so loopback port publishing (127.0.0.1:3000) and future local
+  # Home Assistant LAN WebSocket egress function; host nftables docker_user_guard
+  # blocks unsolicited external ingress into br-*. Reachability only, never trust.
+  control_plane_ingress:
+    driver: bridge
+
+secrets:
+  # Materialized out-of-band into host tmpfs (/run/secure-home/secrets, mode 0700,
+  # noswap) by the human operator from Bitwarden Secrets Manager (bws) or offline
+  # LAN mint. Never commit real secret files into Git or container images.
+  #
+  # STANDALONE DOCKER COMPOSE CAVEATS:
+  #   1. In non-Swarm Docker Compose, file-based `secrets:` are bind-mounted and
+  #      `mode: 0400` in Compose is advisory — host ownership (SECURE_HOME_UID:
+  #      SECURE_HOME_GID) and host permissions (0400) enforce actual access.
+  #   2. Single-file bind mounts pin the original host inode. After an atomic
+  #      `mv -f` swap on the host, running containers retain the old inode until
+  #      recreated/restarted (unless mounting the read-only secret directory).
+  ha_read_token:
+    file: '${SECURE_HOME_SECRETS_DIR:-/run/secure-home/secrets}/ha_read_token'
+  openfga_authn_config:
+    file: '${SECURE_HOME_SECRETS_DIR:-/run/secure-home/secrets}/openfga_authn_config.yaml'
+  openfga_client_key:
+    file: '${SECURE_HOME_SECRETS_DIR:-/run/secure-home/secrets}/openfga_client_key'

@@ -3,8 +3,11 @@
 Procedures for the people who run the household platform. Written for a human at
 a terminal, not for a coding agent.
 
-> **Status: nothing is deployed.** The only runbook here describes preparing the
-> Pi and explicitly stops short of installing anything.
+> **Status: nothing is deployed.** The runbooks here define preparing,
+> hardening, and verifying the Pi host and reviewable deployment templates, and
+> explicitly stop short of installing or launching Home Assistant, OpenFGA, or
+> control-plane services (gated on Proposed ADR-0025 / U10 and Proposed
+> ADR-0026 / U8 acceptance plus explicit deployment authorization).
 
 This index is validated by [`../../scripts/validate-scaffold.sh`](../../scripts/validate-scaffold.sh):
 every document referenced here must exist, and every document in this folder must
@@ -14,25 +17,27 @@ be referenced here.
 
 | Runbook | Covers |
 |---|---|
-| [`pi-bootstrap.md`](pi-bootstrap.md) | Preparing the Raspberry Pi as the household control-plane host — prerequisites, verification, and the boundary where preparation stops |
+| [`pi-bootstrap.md`](pi-bootstrap.md) | Preparing the Raspberry Pi as the household control-plane host — prerequisites, repository checkout, toolchain verification, and the boundary where bootstrap stops |
+| [`pi-deployment-baseline.md`](pi-deployment-baseline.md) | Deterministic Debian 13 ARM64 host-hardening baseline, `secure-home` layout, `nftables`/SSH/service hardening, operator-side `bws` → `tmpfs` `0400` secret boundary, bounded Docker/journald logging, provenance, RPO/RTO targets, and power-loss/reboot recovery drills (paired with inert templates in [`../../deploy/pi/`](../../deploy/pi/README.md)) |
 
 ## Planned, not yet written
 
 Each of these is blocked on a decision or an implementation that does not exist:
 
-The governing ADRs are now accepted, so what remains is implementation and the
-unresolved decisions — **not** governance. Acceptance is **not** authorization to
-deploy; each runbook below still needs its own reviewed work.
+The foundational ADRs are accepted, so what remains is implementation,
+acceptance of open architecture proposals, and explicit deployment
+authorization. Acceptance is **not** authorization to deploy; each runbook below
+still needs its own reviewed work.
 
 | Runbook | Blocked on |
 |---|---|
-| Home Assistant installation and hardening | [U10](../architecture/unresolved-decisions.md#u10) credential strategy |
-| Deploying the local control plane | service implementations; [U3](../architecture/unresolved-decisions.md#u3), [U4](../architecture/unresolved-decisions.md#u4) |
+| Home Assistant installation and hardening | [U10](../architecture/unresolved-decisions.md#u10) credential strategy (Proposed [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md)) |
+| Deploying the local control plane and Household OpenFGA | service implementations; [U3](../architecture/unresolved-decisions.md#u3), [U4](../architecture/unresolved-decisions.md#u4), [U8](../architecture/unresolved-decisions.md#u8) (Proposed [ADR-0026](../decisions/ADR-0026-choose-household-openfga-topology.md)), [U10](../architecture/unresolved-decisions.md#u10) |
 | Runner image build and publication | base-image contract (now in scope under a task contract) |
 | Tailnet ACL configuration | deployment work under a task contract |
-| **Degraded-mode drill** | a degraded-mode implementation to drill — severs connectivity and verifies [`degraded-mode.md`](../architecture/degraded-mode.md) |
-| Credential rotation | [U2](../architecture/unresolved-decisions.md#u2), [U10](../architecture/unresolved-decisions.md#u10) |
-| Backup and restore | durable-state design |
+| **Degraded-mode drill** | a deployed degraded-mode implementation to drill — severs connectivity and verifies [`degraded-mode.md`](../architecture/degraded-mode.md) (baseline host drill is in [`pi-deployment-baseline.md`](pi-deployment-baseline.md)) |
+| Credential rotation | [U2](../architecture/unresolved-decisions.md#u2), [U10](../architecture/unresolved-decisions.md#u10) (Proposed [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md)) |
+| Live backup and restore execution | [U8](../architecture/unresolved-decisions.md#u8) (Proposed [ADR-0026](../decisions/ADR-0026-choose-household-openfga-topology.md)), [U11](../architecture/unresolved-decisions.md#u11) durable-state design (baseline RPO/RTO & rebuild flow are in [`pi-deployment-baseline.md`](pi-deployment-baseline.md)) |
 | Incident response for a suspected agent compromise | runner substrate implementation |
 
 ## Rules for this folder

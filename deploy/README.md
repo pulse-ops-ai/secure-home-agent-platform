@@ -3,11 +3,19 @@
 Deployment **assets** — the declarative definitions of how the platform would
 run on the Pi.
 
-> **Status: image definitions are landed (L5, issue #53) and inert; nothing
-> is deployed.** [`images/`](images/) carries the four validated image
-> definitions and their lineage lock — built and verified only through the
-> governed CI path, referenced by no profile, launched by nothing. Every
-> other directory is a documented placeholder: no Compose file, no proxy
+> **Status: image definitions (L5, issue #53) and Pi host-baseline templates
+> (issue #40) are landed and inert; nothing is deployed.**
+> [`images/`](images/) carries the four validated image definitions and their
+> lineage lock — built and verified only through the governed CI path,
+> referenced by no profile, launched by nothing. [`pi/`](pi/) carries reviewable
+> Raspberry Pi 5 host-hardening configs, bounded logging templates, a read-only
+> host-readiness verification script, and an inert Compose template — **NOT YET
+> AUTHORIZED FOR LIVE LAUNCH** pending Proposed
+> [ADR-0025](../docs/decisions/ADR-0025-select-home-assistant-credential-strategy.md)
+> (`U10`) and Proposed
+> [ADR-0026](../docs/decisions/ADR-0026-choose-household-openfga-topology.md)
+> (`U8`) acceptance plus explicit deployment authorization. Every other
+> directory is a documented placeholder: no live Compose deployment, no proxy
 > configuration, no tailnet policy, and no execution runtime is selected.
 
 > **Writing a deployment asset is not deploying it.** Authoring a file here is in
@@ -19,8 +27,9 @@ run on the Pi.
 | Path | Contains |
 |---|---|
 | [`images/`](images/) | Runner image definitions, the gates-toolchain image, and `image-lock.yaml` — the validated lineage/pinning record |
+| [`pi/`](pi/) | Reviewable Pi 5 (`linux/arm64`) host-hardening templates (`docker-daemon.json`, `journald`, `nftables`), inert control-plane/OpenFGA Compose template, and read-only host-readiness verifier (issue #40; not authorized for live launch) |
 | [`runtime/`](runtime/) | The boundary for **future** execution-runtime integration — taxonomy only; no runtime is selected (U4 open, L9 not landed) |
-| [`compose/`](compose/) | Docker Compose definitions for the Pi control plane |
+| [`compose/`](compose/) | Future authorized Docker Compose definitions for the Pi control plane |
 | [`traefik/`](traefik/) | Local ingress and internal routing configuration |
 | [`tailscale/`](tailscale/) | Tailnet connectivity and ACL documentation |
 
