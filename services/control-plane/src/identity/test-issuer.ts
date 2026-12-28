@@ -96,6 +96,12 @@ export interface SyntheticTokenIssuer {
   tamperSignature(validCompactJws: string): string
 }
 
+const FORBIDDEN_EXTRA_CLAIM_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+])
+
 function generateEphemeralKeyPair(algorithm: SupportedJwsAlgorithm): {
   readonly publicKey: KeyObject
   readonly privateKey: KeyObject
@@ -191,8 +197,11 @@ export function createSyntheticTokenIssuer(
     principalType: 'user' | 'service' | 'agent',
   ): Record<string, unknown> => {
     const nowSec = Math.floor(now().getTime() / 1000)
-    const iat = nowSec + (input.iatOffsetSeconds ?? 0)
     const exp = nowSec + (input.ttlSeconds ?? defaultTtlSeconds)
+    const iat =
+      input.iatOffsetSeconds !== undefined
+        ? nowSec + input.iatOffsetSeconds
+        : Math.min(nowSec, exp - 60)
     const base: Record<string, unknown> = {
       iss: input.iss ?? issuer,
       sub: input.sub,
@@ -211,7 +220,17 @@ export function createSyntheticTokenIssuer(
     }
     if (input.extraClaims !== undefined) {
       for (const [k, v] of Object.entries(input.extraClaims)) {
-        base[k] = v
+        if (FORBIDDEN_EXTRA_CLAIM_KEYS.has(k)) {
+          throw new Error(
+            'extraClaims must not contain forbidden prototype keys; use rawPayloadJson for prototype-pollution tests',
+          )
+        }
+        Object.defineProperty(base, k, {
+          value: v,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
       }
     }
     return base

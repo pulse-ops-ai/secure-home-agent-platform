@@ -131,7 +131,7 @@ export class ProblemDetailsFilter implements ExceptionFilter {
     // stable URN type, code, or deciding_control fields.
     if (isHttp && status >= 400 && status < 500) {
       const rawResponse = exception.getResponse()
-      if (isProblemDetails(rawResponse)) {
+      if (isProblemDetails(rawResponse) && rawResponse.status === status) {
         const canonical = rawResponse
         const storeRequestId = this.contextStore.get()?.requestId
         const resolvedRequestId =

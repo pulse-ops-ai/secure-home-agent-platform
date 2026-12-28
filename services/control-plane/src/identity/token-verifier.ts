@@ -343,7 +343,12 @@ function copyToNullProto(node: unknown, depth: number): unknown {
     if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
       throw new Error('Forbidden prototype key')
     }
-    safeObj[key] = copyToNullProto((node as Record<string, unknown>)[key], depth + 1)
+    Object.defineProperty(safeObj, key, {
+      value: copyToNullProto((node as Record<string, unknown>)[key], depth + 1),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    })
   }
   return safeObj
 }
@@ -408,6 +413,16 @@ function resolveTrustedKey(entry: TrustedVerificationKeyInput): ResolvedTrustedK
     if (rawJwk['kty'] === 'oct') {
       throw new TokenVerifierConfigError(
         `key "${entry.kid}" must be an asymmetric public key, not symmetric kty "oct"`,
+      )
+    }
+    if (rawJwk['use'] !== undefined && rawJwk['use'] !== 'sig') {
+      throw new TokenVerifierConfigError(
+        `key "${entry.kid}" JWK use parameter must be "sig" when present`,
+      )
+    }
+    if (rawJwk['alg'] !== undefined && rawJwk['alg'] !== entry.alg) {
+      throw new TokenVerifierConfigError(
+        `key "${entry.kid}" JWK alg parameter must match configured alg "${entry.alg}"`,
       )
     }
     try {
@@ -811,6 +826,12 @@ export class LocalAsymmetricTokenVerifier {
       if (typeof rawNbf !== 'number' || !Number.isFinite(rawNbf) || rawNbf <= 0) {
         return makeFailure('INVALID_CLAIMS', 'Authentication credential has an invalid nbf claim.')
       }
+      if (rawNbf >= exp) {
+        return makeFailure(
+          'INVALID_CLAIMS',
+          'Authentication credential has a contradictory nbf/exp validity window.',
+        )
+      }
       if (nowSeconds + this.clockSkewSeconds < rawNbf) {
         return makeFailure('TOKEN_NOT_YET_VALID', 'Authentication credential is not yet valid.')
       }
@@ -822,6 +843,12 @@ export class LocalAsymmetricTokenVerifier {
     if (rawIat !== undefined) {
       if (typeof rawIat !== 'number' || !Number.isFinite(rawIat) || rawIat <= 0) {
         return makeFailure('INVALID_CLAIMS', 'Authentication credential has an invalid iat claim.')
+      }
+      if (rawIat > exp) {
+        return makeFailure(
+          'INVALID_CLAIMS',
+          'Authentication credential has a contradictory iat/exp validity window.',
+        )
       }
       if (rawIat > nowSeconds + this.clockSkewSeconds) {
         return makeFailure(

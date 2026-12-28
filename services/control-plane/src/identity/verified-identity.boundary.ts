@@ -58,6 +58,7 @@ import {
 } from './identity.port.js'
 import { PrincipalNormalizer, type PrincipalNormalizationPolicy } from './principal-normalizer.js'
 import {
+  buildHeaderMapFromRawHeaders,
   detectSpoofedIdentityHeaders,
   extractBearerCredential,
   type AuthenticationProblemCode,
@@ -105,6 +106,21 @@ export interface VerifiedUnauthenticatedOutcome extends UnauthenticatedIdentityO
 }
 
 export type VerifiedIdentityOutcome = VerifiedAuthenticatedOutcome | VerifiedUnauthenticatedOutcome
+
+const MAX_LOGGED_SPOOFED_HEADER_NAMES = 8
+const MAX_LOGGED_HEADER_NAME_LENGTH = 64
+
+function boundLoggedHeaderNames(names: readonly string[]): readonly string[] {
+  return Object.freeze(
+    names
+      .slice(0, MAX_LOGGED_SPOOFED_HEADER_NAMES)
+      .map((name) =>
+        name.length > MAX_LOGGED_HEADER_NAME_LENGTH
+          ? `${name.slice(0, MAX_LOGGED_HEADER_NAME_LENGTH)}...`
+          : name,
+      ),
+  )
+}
 
 function readHeaderFirstValue(headers: HeaderMap, lowerName: string): string | undefined {
   for (const [name, value] of Object.entries(headers)) {
@@ -295,7 +311,12 @@ export class VerifiedIdentityBoundary implements IdentityBoundaryPort {
           ? { causationId: correlation.causation_id }
           : {}),
         ...(sanitizedInstance !== undefined ? { instance: sanitizedInstance } : {}),
-        ...(spoofedHeaders !== undefined ? { spoofedHeaderNames: spoofedHeaders } : {}),
+        ...(spoofedHeaders !== undefined
+          ? {
+              spoofedHeaderCount: spoofedHeaders.length,
+              spoofedHeaderNames: boundLoggedHeaderNames(spoofedHeaders),
+            }
+          : {}),
       })
 
       return Object.freeze({
@@ -319,7 +340,7 @@ export class VerifiedIdentityBoundary implements IdentityBoundaryPort {
         buildFailure(
           'authentication.invalid',
           'SPOOFED_IDENTITY_HEADER',
-          `Client-supplied trusted identity header(s) are forbidden (${spoofedHeaders.join(', ')}).`,
+          'Client-supplied trusted identity headers are forbidden.',
           spoofedHeaders,
         ),
       )
@@ -415,6 +436,7 @@ export class VerifiedIdentityBoundary implements IdentityBoundaryPort {
 
 interface HttpRequestWithIdentity {
   readonly headers?: HeaderMap
+  readonly raw?: { readonly rawHeaders?: readonly string[] }
   readonly url?: string
   readonly ip?: string
 }
@@ -455,8 +477,14 @@ export class CallerAuthGuard implements CanActivate {
     const activeContext = this.contextStore.get()
     const instance = stripQueryString(request.url ?? '/')
 
+    const rawHeaders = request.raw?.rawHeaders
+    const effectiveHeaders: HeaderMap =
+      Array.isArray(rawHeaders) && rawHeaders.length > 0
+        ? buildHeaderMapFromRawHeaders(rawHeaders)
+        : (request.headers ?? {})
+
     const outcome = await this.identityBoundary.verifyCallerIdentity({
-      headers: request.headers ?? {},
+      headers: effectiveHeaders,
       ...(request.ip !== undefined ? { remoteAddress: request.ip } : {}),
       correlationId: activeContext?.correlationId ?? randomUUID(),
       ...(activeContext?.requestId !== undefined ? { requestId: activeContext.requestId } : {}),

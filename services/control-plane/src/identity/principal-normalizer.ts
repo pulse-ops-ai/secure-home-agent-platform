@@ -233,6 +233,16 @@ export class PrincipalNormalizer {
   public normalize(claims: VerifiedTokenClaims): PrincipalNormalizationResult {
     const raw = claims.raw
 
+    // 0. Validate caller subject independently so standalone normalizer callers
+    //    cannot bypass subject invariants.
+    const verifiedSub = parseNonEmptyClaimString(claims.sub)
+    if (verifiedSub === undefined || !PrincipalSub.safeParse(verifiedSub).success) {
+      return makeFailure(
+        'INVALID_CANONICAL_PRINCIPAL',
+        'Verified credential subject claim is missing or invalid.',
+      )
+    }
+
     // 1. Resolve verified client identifier strictly from `azp` / `client_id`.
     const rawAzp = raw['azp']
     const rawClientId = raw['client_id']
@@ -363,11 +373,14 @@ export class PrincipalNormalizer {
         )
       }
 
-      if (rawAct['iss'] !== undefined && parseNonEmptyClaimString(rawAct['iss']) === undefined) {
-        return makeFailure(
-          'MALFORMED_DELEGATION_CLAIM',
-          'RFC 8693 act.iss claim must be a valid non-empty string.',
-        )
+      if (rawAct['iss'] !== undefined) {
+        const actIss = parseNonEmptyClaimString(rawAct['iss'])
+        if (actIss === undefined || actIss !== claims.iss) {
+          return makeFailure(
+            'MALFORMED_DELEGATION_CLAIM',
+            'RFC 8693 act.iss claim must match the verified credential issuer.',
+          )
+        }
       }
 
       if (

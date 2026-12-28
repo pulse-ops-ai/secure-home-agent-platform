@@ -23,6 +23,9 @@ export type AuthenticationProblemCode =
  * self-declared identity assertions that untrusted callers must never supply.
  */
 export const SPOOFED_IDENTITY_HEADERS: readonly string[] = Object.freeze([
+  'remote-email',
+  'remote-groups',
+  'remote-name',
   'remote-user',
   'x-acting-as',
   'x-actor-id',
@@ -42,6 +45,7 @@ export const SPOOFED_IDENTITY_HEADERS: readonly string[] = Object.freeze([
   'x-forwarded-access-token',
   'x-forwarded-email',
   'x-forwarded-groups',
+  'x-forwarded-id-token',
   'x-forwarded-preferred-username',
   'x-forwarded-role',
   'x-forwarded-roles',
@@ -66,6 +70,7 @@ export const SPOOFED_IDENTITY_HEADERS: readonly string[] = Object.freeze([
   'x-secure-home-envelope',
   'x-secure-home-identity',
   'x-secure-home-principal',
+  'x-user',
   'x-user-id',
   'x-user-role',
 ])
@@ -87,8 +92,67 @@ export const SPOOFED_IDENTITY_HEADER_PREFIXES: readonly string[] = Object.freeze
 const SPOOFED_HEADER_SET: ReadonlySet<string> = new Set(SPOOFED_IDENTITY_HEADERS)
 
 // Linear-time O(n) single-character-class checks (no nested quantifiers).
-const ASCII_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
-const INVALID_BEARER_VALUE_CHAR_RE = /[\s,]/
+// Blocks ASCII control chars (including CR/LF/TAB), DEL, obs-text (0x80..0xFF,
+// such as NBSP 0xA0), and all non-ASCII Unicode characters in Authorization.
+const NON_PRINTABLE_ASCII_RE = /[^\x20-\x7e]/
+const INVALID_BEARER_VALUE_CHAR_RE = /[ ,]/
+
+function trimAsciiSpaces(value: string): string {
+  let start = 0
+  let end = value.length
+  while (start < end && value.charCodeAt(start) === 0x20) {
+    start += 1
+  }
+  while (end > start && value.charCodeAt(end - 1) === 0x20) {
+    end -= 1
+  }
+  return value.slice(start, end)
+}
+
+function trimLeadingAsciiSpaces(value: string): string {
+  let start = 0
+  while (start < value.length && value.charCodeAt(start) === 0x20) {
+    start += 1
+  }
+  return value.slice(start)
+}
+
+/**
+ * Reconstructs a prototype-safe `HeaderMap` directly from Node's
+ * `IncomingMessage.rawHeaders` pair array, preserving repeated headers (such as
+ * duplicate `Authorization` wire headers that Node otherwise discards in
+ * `req.headers`) as `readonly string[]`.
+ */
+export function buildHeaderMapFromRawHeaders(rawHeaders: readonly string[]): HeaderMap {
+  const grouped = new Map<string, string[]>()
+  for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+    const rawName = rawHeaders[i]
+    const rawValue = rawHeaders[i + 1]
+    if (rawName === undefined || rawValue === undefined) {
+      continue
+    }
+    const normalized = rawName.trim().toLowerCase()
+    const existing = grouped.get(normalized)
+    if (existing === undefined) {
+      grouped.set(normalized, [rawValue])
+    } else {
+      existing.push(rawValue)
+    }
+  }
+
+  const result = Object.create(null) as Record<string, string | readonly string[]>
+  for (const [name, list] of grouped.entries()) {
+    const value: string | readonly string[] =
+      list.length === 1 && list[0] !== undefined ? list[0] : Object.freeze([...list])
+    Object.defineProperty(result, name, {
+      value,
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    })
+  }
+  return Object.freeze(result)
+}
 
 export function isSpoofedIdentityHeaderName(rawHeaderName: string): boolean {
   const normalized = rawHeaderName.trim().toLowerCase()
@@ -204,7 +268,7 @@ export function extractBearerCredential(headers: HeaderMap): BearerExtractionRes
   }
 
   const singleHeader = values[0]
-  if (singleHeader === undefined || ASCII_CONTROL_CHAR_RE.test(singleHeader)) {
+  if (singleHeader === undefined || NON_PRINTABLE_ASCII_RE.test(singleHeader)) {
     return Object.freeze({
       ok: false,
       problemCode: 'authentication.invalid',
@@ -213,7 +277,7 @@ export function extractBearerCredential(headers: HeaderMap): BearerExtractionRes
     })
   }
 
-  const trimmed = singleHeader.trim()
+  const trimmed = trimAsciiSpaces(singleHeader)
   if (trimmed.length === 0) {
     return Object.freeze({
       ok: false,
@@ -243,7 +307,7 @@ export function extractBearerCredential(headers: HeaderMap): BearerExtractionRes
     })
   }
 
-  const credential = trimmed.slice(firstSpace + 1).trimStart()
+  const credential = trimLeadingAsciiSpaces(trimmed.slice(firstSpace + 1))
   if (credential.length === 0 || INVALID_BEARER_VALUE_CHAR_RE.test(credential)) {
     return Object.freeze({
       ok: false,

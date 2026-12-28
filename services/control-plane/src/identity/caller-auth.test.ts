@@ -1,7 +1,17 @@
 import 'reflect-metadata'
 import { generateKeyPairSync } from 'node:crypto'
+import { createConnection } from 'node:net'
 import { Writable } from 'node:stream'
-import { Controller, Get, Module, Req, UseGuards } from '@nestjs/common'
+import {
+  type ArgumentsHost,
+  Controller,
+  Get,
+  HttpException,
+  HttpStatus,
+  Module,
+  Req,
+  UseGuards,
+} from '@nestjs/common'
 import { NestFactory } from '@nestjs/core'
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify'
 import {
@@ -9,6 +19,7 @@ import {
   HouseholdPrincipalContract,
   ProblemDetails,
 } from '@secure-home/contracts'
+import { createProblemDetails } from '@secure-home/errors'
 import { createLogger, createRequestContextStore } from '@secure-home/logging'
 import { describe, expect, it } from 'vitest'
 
@@ -21,6 +32,7 @@ import { LoggingModule } from '../logging/index.js'
 import {
   authenticationFailureToProblemDetails,
   buildAuthenticatedRequestContext,
+  buildHeaderMapFromRawHeaders,
   CallerAuthGuard,
   createSyntheticTokenIssuer,
   createTokenVerifier,
@@ -258,15 +270,23 @@ describe('Caller authentication — token verification, canonical principal norm
       })
       expect(verifier.trustedKeyIds).toEqual(['key-ec-2026', 'key-ed-2026'])
 
-      // Within 5s skew (expired 4s ago -> still valid; nbf 4s ahead -> still valid; iat 4s ahead -> still valid)
-      const skewedJws = ecIssuer.issueUserToken({
-        sub: 'user:skew-ok',
+      // Within 5s skew on exp (expired 4s ago, issued earlier -> still valid)
+      const skewedExpJws = ecIssuer.issueUserToken({
+        sub: 'user:skew-exp-ok',
         ttlSeconds: -4,
+        nbfOffsetSeconds: -64,
+        iatOffsetSeconds: -64,
+      })
+      expect(verifier.verify(skewedExpJws).ok).toBe(true)
+
+      // Within 5s skew on nbf and iat (4s ahead with future exp -> still valid)
+      const skewedNbfIatJws = ecIssuer.issueUserToken({
+        sub: 'user:skew-nbf-ok',
+        ttlSeconds: 300,
         nbfOffsetSeconds: 4,
         iatOffsetSeconds: 4,
       })
-      const okRes = verifier.verify(skewedJws)
-      expect(okRes.ok).toBe(true)
+      expect(verifier.verify(skewedNbfIatJws).ok).toBe(true)
 
       // Exactly at skew boundary (expired 5s ago with 5s skew -> expired)
       const boundaryExpired = edIssuer.issueUserToken({
@@ -374,7 +394,7 @@ describe('Caller authentication — token verification, canonical principal norm
         expect(dupMixed.reasonCode).toBe('MULTIPLE_AUTHORIZATION_HEADERS')
       }
 
-      // Non-Bearer schemes & malformed values
+      // Non-Bearer schemes, obs-text (NBSP 0xA0), tabs, and malformed values (B2)
       for (const badHeader of [
         'Basic dXNlcjpwYXNz',
         'Digest username="owner"',
@@ -384,6 +404,10 @@ describe('Caller authentication — token verification, canonical principal norm
         `Bearer ${validJws} extra`,
         `Bearer ${validJws}, Bearer ${validJws}`,
         `Bearer ${validJws}\r\nX-Injected: 1`,
+        `Bearer \u00a0${validJws}`,
+        `\u00a0Bearer ${validJws}`,
+        `Bearer ${validJws}\u00a0`,
+        `Bearer\t${validJws}`,
         '',
       ]) {
         const res = extractBearerCredential({ authorization: badHeader })
@@ -394,7 +418,91 @@ describe('Caller authentication — token verification, canonical principal norm
         }
       }
 
+      // Explicitly verify NBSP / tab obs-text fail with MALFORMED_AUTHORIZATION_HEADER
+      for (const obsTextHeader of [
+        `Bearer \u00a0${validJws}`,
+        `\u00a0Bearer ${validJws}`,
+        `Bearer ${validJws}\u00a0`,
+        `Bearer\t${validJws}`,
+      ]) {
+        const res = extractBearerCredential({ authorization: obsTextHeader })
+        expect(res.ok).toBe(false)
+        if (!res.ok) {
+          expect(res.reasonCode).toBe('MALFORMED_AUTHORIZATION_HEADER')
+        }
+      }
+
+      // M6: ensure additional common proxy identity headers are included
+      for (const headerName of [
+        'remote-email',
+        'remote-groups',
+        'remote-name',
+        'x-forwarded-id-token',
+        'x-user',
+      ]) {
+        expect(SPOOFED_IDENTITY_HEADERS).toContain(headerName)
+      }
+
+      // B1 helper: rawHeaders reconstruction preserves duplicate Authorization headers
+      const reconstructed = buildHeaderMapFromRawHeaders([
+        'Authorization',
+        `Bearer ${validJws}`,
+        'authorization',
+        `Bearer ${validJws}`,
+        'X-Correlation-Id',
+        'corr-raw-1',
+      ])
+      const dupRaw = extractBearerCredential(reconstructed)
+      expect(dupRaw.ok).toBe(false)
+      if (!dupRaw.ok) {
+        expect(dupRaw.reasonCode).toBe('MULTIPLE_AUTHORIZATION_HEADERS')
+      }
+
       expect(detectSpoofedIdentityHeaders({ 'x-forwarded-for': '127.0.0.1' })).toEqual([])
+    })
+
+    it('uses a static ProblemDetails detail and bounds logged spoofed header names (M2)', async () => {
+      const logCapture = createLogCapture()
+      const logger = createLogger({
+        service: 'control-plane-spoof-bound',
+        level: 'warn',
+        destination: logCapture.stream,
+      })
+      const loggingBoundary = new VerifiedIdentityBoundary({
+        verifier: issuer.verifierConfig,
+        normalization: issuer.defaultNormalizationPolicy,
+        logger,
+      })
+
+      const longHeader = `x-platform-edge-${'a'.repeat(180)}`
+      const manyHeaders: Record<string, string> = { [longHeader]: 'val' }
+      for (let idx = 0; idx < 12; idx += 1) {
+        manyHeaders[`x-secure-home-extra-${String(idx)}`] = 'val'
+      }
+
+      const res = await loggingBoundary.authenticate({
+        headers: manyHeaders,
+        correlationId: 'corr-m2-bound',
+      })
+      await logger.close()
+
+      expect(res.outcome).toBe('unauthenticated')
+      if (res.outcome === 'unauthenticated') {
+        expect(res.detail).toBe('Client-supplied trusted identity headers are forbidden.')
+        expect(res.problem.detail).toBe('Client-supplied trusted identity headers are forbidden.')
+        expect(JSON.stringify(res.problem)).not.toContain('a'.repeat(40))
+      }
+
+      const records = logCapture.records()
+      expect(records).toHaveLength(1)
+      const loggedNames = records[0]?.['spoofedHeaderNames'] as string[]
+      expect(Array.isArray(loggedNames)).toBe(true)
+      expect(loggedNames.length).toBeLessThanOrEqual(8)
+      expect(records[0]?.['spoofedHeaderCount']).toBe(13)
+      for (const entry of loggedNames) {
+        expect(entry.length).toBeLessThanOrEqual(67)
+      }
+      expect(logCapture.raw()).not.toContain('a'.repeat(80))
     })
   })
 
@@ -1286,6 +1394,294 @@ describe('Caller authentication — token verification, canonical principal norm
       } finally {
         await server.close()
       }
+    })
+
+    it('rejects duplicate Authorization wire headers and raw 0xA0 NBSP obs-text over live HTTP/1.1 TCP (B1, B2)', async () => {
+      const issuer = createSyntheticTokenIssuer({ algorithm: 'EdDSA', now: fixedClock })
+      const server = await startAuthTestApp(
+        IdentityModule.forVerifier({
+          verifier: issuer.verifierConfig,
+          normalization: issuer.defaultNormalizationPolicy,
+        }),
+      )
+
+      const sendRawHttp = (
+        port: number,
+        rawRequest: Buffer,
+      ): Promise<{ status: number; body: string }> =>
+        new Promise((resolveResponse, rejectResponse) => {
+          const socket = createConnection({ host: '127.0.0.1', port }, () => {
+            socket.write(rawRequest)
+          })
+          const chunks: Buffer[] = []
+          socket.on('data', (chunk: Buffer) => {
+            chunks.push(chunk)
+          })
+          socket.on('error', rejectResponse)
+          socket.on('end', () => {
+            const full = Buffer.concat(chunks).toString('utf8')
+            const splitIndex = full.indexOf('\r\n\r\n')
+            const headerBlock = splitIndex === -1 ? full : full.slice(0, splitIndex)
+            const body = splitIndex === -1 ? '' : full.slice(splitIndex + 4)
+            const statusLine = headerBlock.split('\r\n')[0] ?? ''
+            const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})/.exec(statusLine)
+            const status = statusMatch?.[1] !== undefined ? Number(statusMatch[1]) : 0
+            resolveResponse({ status, body })
+          })
+        })
+
+      try {
+        const addr = server.app.getHttpServer().address()
+        const port = typeof addr === 'object' && addr !== null ? addr.port : 0
+        const validJws = issuer.issueUserToken({ sub: 'user:wire-test' })
+
+        // B1: Two wire Authorization headers on one HTTP/1.1 request MUST fail closed with 401
+        const dupWireReq = Buffer.from(
+          [
+            'GET /v1/whoami HTTP/1.1',
+            `Host: 127.0.0.1:${String(port)}`,
+            `Authorization: Bearer ${validJws}`,
+            `Authorization: Bearer ${validJws}`,
+            'X-Correlation-Id: corr-wire-dup',
+            'Connection: close',
+            '',
+            '',
+          ].join('\r\n'),
+          'latin1',
+        )
+        const dupWireRes = await sendRawHttp(port, dupWireReq)
+        expect(dupWireRes.status).toBe(401)
+        expect(dupWireRes.body).not.toContain(validJws)
+        const dupProblem = ProblemDetails.parse(JSON.parse(dupWireRes.body))
+        expect(dupProblem.code).toBe('authentication.invalid')
+        expect(dupProblem.deciding_control).toBe('authentication')
+
+        // B2: Raw 0xA0 (NBSP obs-text) between Bearer and JWS MUST fail closed with 401
+        const nbspWireReq = Buffer.concat([
+          Buffer.from(
+            `GET /v1/whoami HTTP/1.1\r\nHost: 127.0.0.1:${String(port)}\r\nAuthorization: Bearer `,
+            'latin1',
+          ),
+          Buffer.from([0xa0]),
+          Buffer.from(
+            `${validJws}\r\nX-Correlation-Id: corr-wire-nbsp\r\nConnection: close\r\n\r\n`,
+            'latin1',
+          ),
+        ])
+        const nbspWireRes = await sendRawHttp(port, nbspWireReq)
+        expect(nbspWireRes.status).toBe(401)
+        expect(nbspWireRes.body).not.toContain(validJws)
+        const nbspProblem = ProblemDetails.parse(JSON.parse(nbspWireRes.body))
+        expect(nbspProblem.code).toBe('authentication.invalid')
+        expect(nbspProblem.deciding_control).toBe('authentication')
+      } finally {
+        await server.close()
+      }
+    })
+
+    it('ProblemDetailsFilter blocks 4xx HttpException wrapping a 5xx ProblemDetails from bypassing 5xx safety (B4)', async () => {
+      const logCapture = createLogCapture()
+      const contextStore = createRequestContextStore()
+      const logger = createLogger({
+        service: 'control-plane-filter-b4',
+        level: 'error',
+        contextStore,
+        destination: logCapture.stream,
+      })
+      const filter = new ProblemDetailsFilter(logger, contextStore)
+
+      const invoke = (exception: unknown): { status: number; payload: Record<string, unknown> } => {
+        let sentStatus = 0
+        let sentPayload: Record<string, unknown> = {}
+        const reply = {
+          code(statusCode: number) {
+            sentStatus = statusCode
+            return reply
+          },
+          header() {
+            return reply
+          },
+          send(payload: unknown) {
+            sentPayload = payload as Record<string, unknown>
+            return reply
+          },
+        }
+        const host = {
+          switchToHttp: () => ({
+            getRequest: () => ({
+              method: 'GET',
+              url: '/v1/test',
+              headers: { 'x-correlation-id': 'corr-b4' },
+            }),
+            getResponse: () => reply,
+          }),
+        } as unknown as ArgumentsHost
+        filter.catch(exception, host)
+        return { status: sentStatus, payload: sentPayload }
+      }
+
+      const secretSentinel = 'INTERNAL-DB-HOST-SECRET-9911'
+      const internal500Problem = createProblemDetails({
+        code: 'internal.unexpected',
+        detail: `Database failure at ${secretSentinel}`,
+      })
+
+      // 400 HttpException wrapping a 500 ProblemDetails must NOT pass through as status 500
+      const mismatched = invoke(new HttpException(internal500Problem, HttpStatus.BAD_REQUEST))
+      expect(mismatched.status).toBe(400)
+      expect(mismatched.payload['code']).toBe('BAD_REQUEST')
+      expect(mismatched.payload['status']).toBe(400)
+
+      // 500 HttpException wrapping a 500 ProblemDetails MUST still use SAFE_SERVER_DETAILS & log error
+      const real500 = invoke(
+        new HttpException(internal500Problem, HttpStatus.INTERNAL_SERVER_ERROR),
+      )
+      expect(real500.status).toBe(500)
+      expect(real500.payload['detail']).toBe('An unexpected internal error occurred.')
+      expect(JSON.stringify(real500.payload)).not.toContain(secretSentinel)
+
+      await logger.close()
+      expect(logCapture.records().some((r) => r['message'] === 'http.request.server_error')).toBe(
+        true,
+      )
+    })
+  })
+
+  describe('adversarial hardening regressions (B3, M1, M3, M4, M5)', () => {
+    const issuer = createSyntheticTokenIssuer({ algorithm: 'EdDSA', now: fixedClock })
+    const verifier = new LocalAsymmetricTokenVerifier(issuer.verifierConfig)
+    const normalizer = new PrincipalNormalizer(issuer.defaultNormalizationPolicy)
+
+    it('rejects contradictory temporal validity windows nbf >= exp and iat > exp (M1)', () => {
+      const nowSec = Math.floor(fixedNow.getTime() / 1000)
+
+      // nbf === exp
+      const equalWindow = issuer.issueCustomToken({
+        claims: { sub: 'user:m1-eq', nbf: nowSec + 100, exp: nowSec + 100 },
+      })
+      const eqRes = verifier.verify(equalWindow)
+      expect(eqRes.ok).toBe(false)
+      if (!eqRes.ok) expect(eqRes.reasonCode).toBe('INVALID_CLAIMS')
+
+      // nbf > exp
+      const invertedNbf = issuer.issueCustomToken({
+        claims: { sub: 'user:m1-inv', nbf: nowSec + 200, exp: nowSec + 100 },
+      })
+      const invRes = verifier.verify(invertedNbf)
+      expect(invRes.ok).toBe(false)
+      if (!invRes.ok) expect(invRes.reasonCode).toBe('INVALID_CLAIMS')
+
+      // iat > exp (with exp still valid within clock skew)
+      const invertedIat = issuer.issueCustomToken({
+        claims: { sub: 'user:m1-iat', iat: nowSec + 2, exp: nowSec + 1 },
+      })
+      const iatRes = verifier.verify(invertedIat)
+      expect(iatRes.ok).toBe(false)
+      if (!iatRes.ok) expect(iatRes.reasonCode).toBe('INVALID_CLAIMS')
+    })
+
+    it('rejects JWK keys with non-sig use or mismatched alg parameter (M4)', () => {
+      expect(
+        () =>
+          new LocalAsymmetricTokenVerifier({
+            issuer: issuer.issuer,
+            audience: issuer.audience,
+            keys: [
+              {
+                kid: 'k-enc',
+                alg: 'EdDSA',
+                publicKey: { ...issuer.publicJwk, use: 'enc' },
+              },
+            ],
+          }),
+      ).toThrow(TokenVerifierConfigError)
+
+      expect(
+        () =>
+          new LocalAsymmetricTokenVerifier({
+            issuer: issuer.issuer,
+            audience: issuer.audience,
+            keys: [
+              {
+                kid: 'k-wrong-alg',
+                alg: 'EdDSA',
+                publicKey: { ...issuer.publicJwk, alg: 'RS256' },
+              },
+            ],
+          }),
+      ).toThrow(TokenVerifierConfigError)
+
+      // Valid use: 'sig' and matching alg: 'EdDSA' succeeds
+      expect(
+        () =>
+          new LocalAsymmetricTokenVerifier({
+            issuer: issuer.issuer,
+            audience: issuer.audience,
+            keys: [
+              {
+                kid: 'k-sig-ok',
+                alg: 'EdDSA',
+                publicKey: { ...issuer.publicJwk, use: 'sig', alg: 'EdDSA' },
+              },
+            ],
+          }),
+      ).not.toThrow()
+    })
+
+    it('validates claims.sub in standalone PrincipalNormalizer and rejects cross-issuer act.iss (M3, M5)', () => {
+      const exp = Math.floor(fixedNow.getTime() / 1000) + 300
+
+      // M3: standalone normalizer rejects malformed sub
+      for (const badSub of ['', '   ', ' user:pad', 'user:bad\nchar']) {
+        const res = normalizer.normalize({
+          iss: issuer.issuer,
+          sub: badSub,
+          aud: [issuer.audience],
+          exp,
+          raw: { azp: issuer.userClientId },
+        })
+        expect(res.ok).toBe(false)
+        if (!res.ok) expect(res.reasonCode).toBe('INVALID_CANONICAL_PRINCIPAL')
+      }
+
+      // M5: cross-issuer act.iss rejected; matching act.iss accepted
+      const crossIssuerRes = normalizer.normalize({
+        iss: issuer.issuer,
+        sub: 'agent:cross-iss-1',
+        aud: [issuer.audience],
+        exp,
+        raw: {
+          azp: issuer.agentClientId,
+          actor_attribution: 'delegated',
+          act: { sub: 'user:owner-1', iss: 'https://other-idp.example/realms/x' },
+        },
+      })
+      expect(crossIssuerRes.ok).toBe(false)
+      if (!crossIssuerRes.ok) expect(crossIssuerRes.reasonCode).toBe('MALFORMED_DELEGATION_CLAIM')
+
+      const sameIssuerRes = normalizer.normalize({
+        iss: issuer.issuer,
+        sub: 'agent:same-iss-1',
+        aud: [issuer.audience],
+        exp,
+        raw: {
+          azp: issuer.agentClientId,
+          actor_attribution: 'delegated',
+          act: { sub: 'user:owner-1', iss: issuer.issuer },
+        },
+      })
+      expect(sameIssuerRes.ok).toBe(true)
+    })
+
+    it('rejects prototype keys passed into test-issuer extraClaims (B3)', () => {
+      const badExtra = JSON.parse('{"__proto__":{"polluted":true}}') as Record<string, unknown>
+      expect(() =>
+        issuer.issueUserToken({
+          sub: 'user:proto-extra',
+          extraClaims: badExtra,
+        }),
+      ).toThrow('forbidden prototype keys')
+      expect(({} as Record<string, unknown>)['polluted']).toBeUndefined()
     })
   })
 })

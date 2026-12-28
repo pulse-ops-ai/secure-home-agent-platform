@@ -120,6 +120,7 @@ export {
 export {
   authenticationFailureToProblemDetails,
   buildAuthenticatedRequestContext,
+  buildHeaderMapFromRawHeaders,
   CallerAuthenticationException,
   CallerAuthGuard,
   createTokenVerifier,

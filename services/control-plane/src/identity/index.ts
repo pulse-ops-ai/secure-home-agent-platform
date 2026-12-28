@@ -26,6 +26,7 @@ export {
   type PrincipalNormalizationSuccess,
 } from './principal-normalizer.js'
 export {
+  buildHeaderMapFromRawHeaders,
   detectSpoofedIdentityHeaders,
   extractBearerCredential,
   isSpoofedIdentityHeaderName,
