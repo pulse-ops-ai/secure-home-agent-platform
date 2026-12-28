@@ -6604,11 +6604,21 @@ def test_pr131_stopped_old_failure_and_exact_inventory_transition(
     (tmp_path / "pr131-transition-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 
-def test_pr131_stopped_post_enforcement_controls(
-    pr131_stopped_subject: tuple[Path, dict[str, Any]], tmp_path: Path
-) -> None:
+_PR131_POST_ENFORCEMENT_BATCHES = (
+    "standalone-controls",
+    "attested-controls-1",
+    "attested-controls-2",
+)
+
+
+@pytest.fixture(scope="module")
+def pr131_post_enforcement_subject(
+    pr131_stopped_subject: tuple[Path, dict[str, Any]],
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, dict[str, list[str]]]:
+    """Verify PR-131 stop refusal, PR-145 overlay parity, and the exact 29-control partition."""
     old, evidence = pr131_stopped_subject
-    root = pr131_clone(old, tmp_path / "controls")
+    root = pr131_clone(old, tmp_path_factory.mktemp("pr131-controls") / "controls")
     _, before = pr131_current(root, old)
     assert not before["ok"]
     assert Counter(p["code"] for p in before["problems"]) == {
@@ -6637,6 +6647,35 @@ def test_pr131_stopped_post_enforcement_controls(
     assert nodes == evidence["collectedPostEnforcementControls"]
     assert nodes[:23] == evidence["previouslyPassingControls"]
     assert evidence["previouslyPassingControlCount"] == 23 and len(nodes) == 28
+    all_controls = [evidence["stopProof"]["failure"]["test"], *nodes]
+    assert len(all_controls) == 29
+    # Partition the exact 29 verified controls into 3 disjoint balanced batches so
+    # CI shards execute them in parallel instead of hitting a ~12-15m single-test
+    # Amdahl floor while preserving every assertion and negative control:
+    #   - standalone-controls: 4 tmp_path-only controls (no attested_genesis_template)
+    #   - attested-controls-1 / attested-controls-2: balanced halves of the remaining 25
+    batches: dict[str, list[str]] = {
+        "standalone-controls": all_controls[1:5],
+        "attested-controls-1": [all_controls[0], *all_controls[5:21], all_controls[28]],
+        "attested-controls-2": all_controls[21:28],
+    }
+    assert tuple(batches) == _PR131_POST_ENFORCEMENT_BATCHES
+    flattened = [node for batch in batches.values() for node in batch]
+    assert len(flattened) == len(all_controls) == 29
+    assert len(set(flattened)) == 29
+    assert set(flattened) == set(all_controls)
+    return root, batches
+
+
+@pytest.mark.parametrize("batch", _PR131_POST_ENFORCEMENT_BATCHES)
+def test_pr131_stopped_post_enforcement_controls(
+    pr131_post_enforcement_subject: tuple[Path, dict[str, list[str]]],
+    tmp_path: Path,
+    batch: str,
+) -> None:
+    root, batches = pr131_post_enforcement_subject
+    selected = batches[batch]
+    assert selected
     result = subprocess.run(
         [
             sys.executable,
@@ -6645,15 +6684,19 @@ def test_pr131_stopped_post_enforcement_controls(
             "-q",
             "-x",
             "--tb=short",
-            evidence["stopProof"]["failure"]["test"],
-            *evidence["postEnforcementSelection"],
+            "--basetemp",
+            str(tmp_path / "nested"),
+            "-p",
+            "no:cacheprovider",
+            *selected,
         ],
         cwd=root,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "29 passed" in result.stdout, result.stdout
+    assert f"{len(selected)} passed" in result.stdout, result.stdout
 
 
 def test_pr131_portable_evidence_does_not_change_discovery_or_frozen_scope() -> None:

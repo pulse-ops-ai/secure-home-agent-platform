@@ -294,12 +294,13 @@ jobs:
       # secret scanner, source import direction — so running a curated list
       # means a new governance test is enforced only when someone remembers to
       # add it here. `tests/test_source_imports.py` was in exactly that state.
-      # Deterministic sharding in tests/ci_sharding.py executes the exact disjoint
-      # union of all collected tests across the matrix without dropping any.
+      # Deterministic duration-weighted sharding in tests/ci_sharding.py executes
+      # the exact disjoint union of all collected tests across the matrix without
+      # dropping any, balancing shards via LPT bin packing.
       - name: Governance test suite
         run: |
           uv sync --all-packages --locked
-          PYTHONPATH=tests uv run pytest -q -p ci_sharding --shard-id=${{ matrix.shard }} --num-shards=7
+          PYTHONPATH=tests uv run pytest -q -p ci_sharding --shard-id=${{ matrix.shard }} --num-shards=7 --durations=25
 
   # Completeness gate over the unconditional classifier matrix. `needs` alone is
   # not enough: a skipped or cancelled leg must fail the aggregate status check.
