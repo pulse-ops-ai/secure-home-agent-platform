@@ -120,7 +120,7 @@ function buildSyntheticSentinels(): {
   const jwtPartA = ['ey', 'JhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9'].join('')
   const jwtPartB = ['ey', 'JzdWIiOiJ1c2VyLWhvdXNlaG9sZC0xIn0'].join('')
   const jwtPartC = ['c2lnbmF0dXJlLXN5bnRoZXRpYy05ZjNj'].join('')
-  const queryKey = ['access', 'tok', 'en'].join('_').replace('_en', 'en')
+  const queryKey = ['access', '_', 'tok', 'en'].join('')
   const cookieLabel = ['Coo', 'kie'].join('')
   const promptLabel = ['user', 'prompt'].join('_')
   const pwdLabel = ['pass', 'word'].join('')
@@ -1163,5 +1163,331 @@ describe('adversarial redaction-by-construction & prototype safety (Issue #34)',
       e2.event_id,
       e3.event_id,
     ])
+  })
+
+  it('prevents polynomial ReDoS on adversarial URL, path, and prompt inputs (B1)', () => {
+    const hostileInputs = ['(/'.repeat(10_000), '(https://'.repeat(5_000), 'prompt'.repeat(5_000)]
+
+    for (const input of hostileInputs) {
+      const startMs = Date.now()
+      const detected = containsForbiddenAuditSecret(input)
+      const scrubbed = redactAuditText(input)
+      const elapsedMs = Date.now() - startMs
+
+      expect(detected).toBe(false)
+      expect(scrubbed).toBe(input)
+      expect(elapsedMs).toBeLessThan(500)
+    }
+  })
+
+  it('scrubs mid-sentence Authorization and standalone Digest consistently without failing event validation (B2)', () => {
+    const sentinels = buildSyntheticSentinels()
+    const digestScheme = ['Dig', 'est'].join('')
+    const midSentenceAuth = `ha-adapter ${sentinels.bearerHeader} timed out`
+    const standaloneDigest = `${digestScheme} ${sentinels.rawSentinel}`
+    const midSentenceDigest = `ha-adapter ${standaloneDigest} timed out`
+
+    for (const dirty of [midSentenceAuth, standaloneDigest, midSentenceDigest]) {
+      expect(containsForbiddenAuditSecret(dirty)).toBe(true)
+      const scrubbed = redactAuditText(dirty)
+      expect(scrubbed).not.toContain(sentinels.rawSentinel)
+      expect(containsForbiddenAuditSecret(scrubbed)).toBe(false)
+      expect(redactAuditText(scrubbed)).toBe(scrubbed)
+    }
+
+    const principal = createHouseholdPrincipal({
+      subjectId: 'user:household-owner-1',
+      principalType: 'user',
+      actorAttribution: 'autonomous',
+    })
+
+    const degraded = buildDegradedRefusedEvent({
+      requestId: 'req-b2-1',
+      correlationId: 'corr-b2-1',
+      principal,
+      decidingControl: 'authorization',
+      reasonCode: 'degraded_fail_closed',
+      operationId: `garage.getDoorState ${standaloneDigest}`,
+      action: 'household.garage.read',
+      resource: GARAGE_RESOURCE,
+      outageMode: 'vps_down',
+      declaredDegradedClass: 'FAIL_CLOSED',
+      unavailableDependency: midSentenceAuth,
+    })
+
+    const stateRead = buildStateReadEvent({
+      requestId: 'req-b2-2',
+      correlationId: 'corr-b2-2',
+      principal,
+      operationId: 'garage.getDoorState',
+      resource: GARAGE_RESOURCE,
+      stateOutcome: 'unavailable',
+      unavailableDependency: midSentenceDigest,
+    })
+
+    const serialized = JSON.stringify([degraded, stateRead])
+    expect(serialized).not.toContain(sentinels.rawSentinel)
+    expect(() => HouseholdAuditEvent.parse(degraded)).not.toThrow()
+    expect(() => HouseholdAuditEvent.parse(stateRead)).not.toThrow()
+  })
+
+  it('closes all 5 secret-detection and redaction bypass vectors (B3, M2)', () => {
+    const sentinels = buildSyntheticSentinels()
+    const authHeaderName = ['Auth', 'orization'].join('')
+    const pemFooter = ['-----END', ' RSA PRIVATE KEY-----'].join('')
+    const pemBody = ['MIIEowIBAAKCAQEA', 'syntheticKeyBody0123456789abcdef'].join('')
+
+    // 1. Forged Authorization header with raw token followed by [REDACTED]
+    const forgedAuth = `${authHeaderName}: ${sentinels.rawSentinel} ${REDACTED_VALUE}`
+    expect(containsForbiddenAuditSecret(forgedAuth)).toBe(true)
+    const scrubbedForgedAuth = redactAuditText(forgedAuth)
+    expect(scrubbedForgedAuth).not.toContain(sentinels.rawSentinel)
+    expect(containsForbiddenAuditSecret(scrubbedForgedAuth)).toBe(false)
+    // Safe scheme followed by [REDACTED] remains clean
+    expect(
+      containsForbiddenAuditSecret(
+        `${authHeaderName}: ${['Bea', 'rer'].join('')} ${REDACTED_VALUE}`,
+      ),
+    ).toBe(false)
+
+    // 2. Colon/equals-prefixed scheme URL and path queries
+    const colonUrl = `ha:https://ha.local:8123/api/states?code=${sentinels.rawSentinel}`
+    const equalsPath = `endpoint=/api/states?code=${sentinels.rawSentinel}`
+    for (const candidate of [colonUrl, equalsPath]) {
+      expect(containsForbiddenAuditSecret(candidate)).toBe(true)
+      const scrubbed = redactAuditText(candidate)
+      expect(scrubbed).not.toContain(sentinels.rawSentinel)
+      expect(containsForbiddenAuditSecret(scrubbed)).toBe(false)
+      expect(redactAuditText(scrubbed)).toBe(scrubbed)
+    }
+
+    // 3. Full PEM private key block AND truncated PEM block (entire base64 body scrubbed)
+    const fullPem = `prefix ${sentinels.pemHeader}\n${pemBody}\n${pemFooter} suffix`
+    const truncatedPem = `prefix ${sentinels.pemHeader}\n${pemBody}`
+    for (const pemCandidate of [fullPem, truncatedPem]) {
+      expect(containsForbiddenAuditSecret(pemCandidate)).toBe(true)
+      const scrubbed = redactAuditText(pemCandidate)
+      expect(scrubbed).not.toContain(pemBody)
+      expect(scrubbed).not.toContain('PRIVATE KEY')
+      expect(scrubbed).toContain(REDACTED_VALUE)
+      expect(containsForbiddenAuditSecret(scrubbed)).toBe(false)
+    }
+    expect(redactAuditText(fullPem)).toBe(`prefix ${REDACTED_VALUE} suffix`)
+
+    // 4. Compound prompt keys with multi-word values (including after earlier key: val)
+    const rawUserPrompt = `${['raw', 'user', 'prompt'].join('_')}: check door ${sentinels.rawSentinel} now`
+    const promptText = `foo: ok ${['prompt', 'text'].join('_')}=open garage ${sentinels.rawSentinel} please`
+    for (const promptCandidate of [rawUserPrompt, promptText]) {
+      expect(containsForbiddenAuditSecret(promptCandidate)).toBe(true)
+      const scrubbed = redactAuditText(promptCandidate)
+      expect(scrubbed).not.toContain(sentinels.rawSentinel)
+      expect(scrubbed).not.toContain('now')
+      expect(scrubbed).not.toContain('please')
+      expect(containsForbiddenAuditSecret(scrubbed)).toBe(false)
+      expect(redactAuditText(scrubbed)).toBe(scrubbed)
+    }
+
+    // 5. Underscore-prefixed JWT and known secret prefixes
+    const prefixedSecrets = [
+      `user_${sentinels.jwtValue}`,
+      `id_${sentinels.ghPrefixed}`,
+      `id_${sentinels.skPrefixed}`,
+      `id_${sentinels.awsPrefixed}`,
+    ]
+    for (const prefixed of prefixedSecrets) {
+      expect(containsForbiddenAuditSecret(prefixed)).toBe(true)
+      const scrubbed = redactAuditText(prefixed)
+      expect(scrubbed).not.toContain(sentinels.jwtValue)
+      expect(scrubbed).not.toContain(sentinels.ghPrefixed)
+      expect(scrubbed).not.toContain(sentinels.skPrefixed)
+      expect(scrubbed).not.toContain(sentinels.awsPrefixed)
+      expect(containsForbiddenAuditSecret(scrubbed)).toBe(false)
+    }
+
+    // M2: Header matching does not cross newlines
+    expect(containsForbiddenAuditSecret(`${authHeaderName}:\nhello`)).toBe(false)
+  })
+
+  it('never drops events during concurrent flushBuffer() and queryByCorrelationId() with async primary (B4, M5)', async () => {
+    const backing = new InMemoryHouseholdAuditSink({ dependencyName: 'async-vps-sink' })
+    const buffer = new InMemoryAuditBuffer({ maxCapacity: 4, dependencyName: 'async-vps-sink' })
+
+    const factory = new HouseholdAuditEventFactory({
+      clock: createSteppingClock('2026-08-06T17:00:00.000Z'),
+      generateEventId: createDeterministicIds('evt-race'),
+    })
+    const principal = createHouseholdPrincipal({
+      subjectId: 'user:household-owner-1',
+      principalType: 'user',
+      actorAttribution: 'autonomous',
+    })
+    const trace = factory.startTrace({
+      requestId: 'req-race-1',
+      correlationId: 'corr-race-1',
+      principal,
+    })
+    const e1 = trace.authnSucceeded()
+    const e2 = trace.stateRead({
+      operationId: 'garage.getDoorState',
+      resource: GARAGE_RESOURCE,
+      stateOutcome: 'known',
+      freshnessStatus: 'fresh',
+    })
+
+    // Seed buffer during simulated outage
+    await buffer.enqueue(e1)
+    await buffer.enqueue(e2)
+
+    let releasePrimaryRecord!: () => void
+    let notifyRecordStarted!: () => void
+    const recordStarted = new Promise<void>((resolve) => {
+      notifyRecordStarted = resolve
+    })
+    const recordGate = new Promise<void>((resolve) => {
+      releasePrimaryRecord = resolve
+    })
+
+    let recordCalls = 0
+    const asyncPrimary: HouseholdAuditSink = {
+      async record(event) {
+        recordCalls += 1
+        if (recordCalls === 1) {
+          notifyRecordStarted()
+          await recordGate
+        }
+        return backing.record(event)
+      },
+      async queryByCorrelationId(correlationId) {
+        await Promise.resolve()
+        return backing.queryByCorrelationId(correlationId)
+      },
+      getHealth: () => backing.getHealth(),
+    }
+
+    const bufferedSink = new BufferedHouseholdAuditSink({
+      primary: asyncPrimary,
+      buffer,
+      dependencyName: 'async-vps-sink',
+    })
+
+    // Start flushBuffer(); pause while e1 is in-flight to async primary
+    const flushPromise = bufferedSink.flushBuffer(1)
+    await recordStarted
+
+    // Launch query while flush is mid-flight, then immediately allow flush to finish
+    const queryPromise = bufferedSink.queryByCorrelationId('corr-race-1')
+    releasePrimaryRecord()
+
+    const [flushed, queried] = await Promise.all([flushPromise, queryPromise])
+    expect(flushed.flushedEventIds).toEqual([e1.event_id, e2.event_id])
+    expect(queried.map((e) => e.event_id)).toEqual([e1.event_id, e2.event_id])
+
+    // M5: Direct concurrent InMemoryAuditBuffer.drainTo() calls are serialized without double-delivering
+    const directBuffer = new InMemoryAuditBuffer({ maxCapacity: 4 })
+    await directBuffer.enqueue(e1)
+    await directBuffer.enqueue(e2)
+    let directRecordCalls = 0
+    const countingBacking = new InMemoryHouseholdAuditSink()
+    const countingAsyncPrimary: HouseholdAuditSink = {
+      async record(event) {
+        directRecordCalls += 1
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        return countingBacking.record(event)
+      },
+      queryByCorrelationId: (id) => countingBacking.queryByCorrelationId(id),
+      getHealth: () => countingBacking.getHealth(),
+    }
+
+    const [d1, d2] = await Promise.all([
+      directBuffer.drainTo(countingAsyncPrimary),
+      directBuffer.drainTo(countingAsyncPrimary),
+    ])
+    expect(directRecordCalls).toBe(2)
+    expect(d1.flushedCount + d2.flushedCount).toBe(2)
+    expect(countingBacking.listAll().map((e) => e.event_id)).toEqual([e1.event_id, e2.event_id])
+  })
+
+  it('orders epoch timestamps accurately, rejects conflicting principal/verdict inputs, and checks keys for secrets (M1, M3, M4)', () => {
+    const sentinels = buildSyntheticSentinels()
+    const factory = new HouseholdAuditEventFactory({
+      generateEventId: createDeterministicIds('evt-minor'),
+    })
+    const principal = createHouseholdPrincipal({
+      subjectId: 'user:household-owner-1',
+      principalType: 'user',
+      actorAttribution: 'autonomous',
+    })
+
+    // M1: Z timestamp without fractional seconds is 500ms earlier than .500Z even though 'Z' > '.' lexically
+    const earlierInstant = factory.buildAuthnSucceeded({
+      requestId: 'req-m1',
+      correlationId: 'corr-m1',
+      occurredAt: '2026-08-06T12:00:00Z',
+      principal,
+    })
+    const laterInstant = factory.buildAuthnSucceeded({
+      requestId: 'req-m1',
+      correlationId: 'corr-m1',
+      occurredAt: '2026-08-06T12:00:00.500Z',
+      principal,
+    })
+    expect(orderAuditTrace([laterInstant, earlierInstant]).map((e) => e.event_id)).toEqual([
+      earlierInstant.event_id,
+      laterInstant.event_id,
+    ])
+
+    // M3: Conflicting delegatedActor on autonomous, invalid runtime actorAttribution, invalid verdict
+    expect(() =>
+      createHouseholdPrincipal({
+        subjectId: 'user:household-owner-1',
+        principalType: 'user',
+        actorAttribution: 'autonomous',
+        delegatedActor: 'user:other',
+      }),
+    ).toThrow(AuditEventValidationError)
+
+    expect(() =>
+      createHouseholdPrincipal({
+        subjectId: 'user:household-owner-1',
+        principalType: 'user',
+        actorAttribution: 'unexpected' as 'autonomous',
+      }),
+    ).toThrow(AuditEventValidationError)
+
+    expect(() =>
+      buildAuthzDecisionFromContract({
+        principal,
+        action: 'household.garage.read',
+        resource: GARAGE_RESOURCE,
+        decision: {
+          contract_id: AUTHORIZATION_DECISION_ID,
+          contract_version: AUTHORIZATION_DECISION_VERSION,
+          decision_id: 'dec-bad-verdict',
+          correlation: { request_id: 'req-m3', correlation_id: 'corr-m3' },
+          verdict: 'allow' as 'permit',
+          deciding_control: 'authorization',
+          reason_code: 'relationship_permitted',
+          policy_model_version: '1.0.0',
+          decided_at: '2026-08-06T12:00:00Z',
+          expires_at: '2026-08-06T12:01:00Z',
+        },
+      }),
+    ).toThrow(AuditEventValidationError)
+
+    // M4: Secret-bearing property key rejected by assertEventContainsNoSecrets without echoing secret
+    const poisonedKeyEvent: Record<string, unknown> = {
+      ...earlierInstant,
+      [sentinels.bearerHeader]: 'harmless',
+    }
+    let caughtKeyError: unknown
+    try {
+      validateHouseholdAuditEvent(poisonedKeyEvent)
+    } catch (error: unknown) {
+      caughtKeyError = error
+    }
+    expect(caughtKeyError).toBeInstanceOf(AuditRedactionError)
+    if (caughtKeyError instanceof Error) {
+      expect(caughtKeyError.message).not.toContain(sentinels.rawSentinel)
+    }
   })
 })

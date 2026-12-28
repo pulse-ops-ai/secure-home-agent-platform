@@ -49,6 +49,7 @@ import {
   assertEventContainsNoSecrets,
   assertNoPrototypePollutionKeys,
   assertSafeAuditIdentifier,
+  redactAuditText,
   sanitizeAuditLabel,
 } from './audit-redaction.js'
 
@@ -215,8 +216,8 @@ function parseWithAuditError<T extends z.ZodType>(
   const parsed = schema.safeParse(candidate)
   if (!parsed.success) {
     const issues: AuditValidationIssue[] = parsed.error.issues.map((issue) => ({
-      path: issue.path.length > 0 ? issue.path.join('.') : '$',
-      message: issue.message,
+      path: redactAuditText(issue.path.length > 0 ? issue.path.join('.') : '$'),
+      message: redactAuditText(issue.message),
     }))
     throw new AuditEventValidationError(issues, { cause: parsed.error })
   }
@@ -321,11 +322,27 @@ export function createHouseholdPrincipal(input: AuditPrincipalInput): HouseholdP
       },
     })
   }
-  return parseWithAuditError(HouseholdPrincipal, {
-    sub,
-    principal_type: input.principalType,
-    acting: { kind: 'autonomous' },
-  })
+  if (input.actorAttribution === 'autonomous') {
+    if (input.delegatedActor !== undefined) {
+      throw new AuditEventValidationError([
+        {
+          path: 'principalInput.delegatedActor',
+          message: 'delegatedActor must not be provided when actorAttribution is "autonomous"',
+        },
+      ])
+    }
+    return parseWithAuditError(HouseholdPrincipal, {
+      sub,
+      principal_type: input.principalType,
+      acting: { kind: 'autonomous' },
+    })
+  }
+  throw new AuditEventValidationError([
+    {
+      path: 'principalInput.actorAttribution',
+      message: 'actorAttribution must be "delegated" or "autonomous"',
+    },
+  ])
 }
 
 /**
@@ -515,12 +532,21 @@ export function buildAuthzDecisionFromContract(
 ): HouseholdAuthzDecidedEventT {
   assertNoPrototypePollutionKeys(input, 'authzContractInput', { allowDateInstances: true })
   const decision = input.decision
-  const outcome =
-    decision.verdict === 'permit'
-      ? 'permitted'
-      : decision.verdict === 'deny'
-        ? 'denied'
-        : 'indeterminate'
+  let outcome: 'permitted' | 'denied' | 'indeterminate'
+  if (decision.verdict === 'permit') {
+    outcome = 'permitted'
+  } else if (decision.verdict === 'deny') {
+    outcome = 'denied'
+  } else if (decision.verdict === 'indeterminate') {
+    outcome = 'indeterminate'
+  } else {
+    throw new AuditEventValidationError([
+      {
+        path: 'decision.verdict',
+        message: 'decision.verdict must be "permit", "deny", or "indeterminate"',
+      },
+    ])
+  }
   const unavailableDependency =
     decision.verdict === 'permit' ? undefined : decision.unavailable_dependency
   const causationId = input.causationIdOverride ?? decision.correlation.causation_id

@@ -170,18 +170,27 @@ export interface LocalAuditBuffer {
   queryByCorrelationId(correlationId: string): Promise<readonly HouseholdAuditEventT[]>
 }
 
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
 function compareEventOrder(
   a: { readonly event: HouseholdAuditEventT; readonly index: number },
   b: { readonly event: HouseholdAuditEventT; readonly index: number },
 ): number {
-  const timeCmp = a.event.occurred_at.localeCompare(b.event.occurred_at)
+  const aMs = Date.parse(a.event.occurred_at)
+  const bMs = Date.parse(b.event.occurred_at)
+  if (!Number.isNaN(aMs) && !Number.isNaN(bMs) && aMs !== bMs) {
+    return aMs - bMs
+  }
+  const timeCmp = compareCodeUnits(a.event.occurred_at, b.event.occurred_at)
   if (timeCmp !== 0) {
     return timeCmp
   }
   if (a.index !== b.index) {
     return a.index - b.index
   }
-  return a.event.event_id.localeCompare(b.event.event_id)
+  return compareCodeUnits(a.event.event_id, b.event.event_id)
 }
 
 /**
@@ -430,6 +439,7 @@ export class InMemoryAuditBuffer implements LocalAuditBuffer {
   private readonly dependencyName: string
   private readonly queue: HouseholdAuditEventT[] = []
   private readonly bufferedById = new Map<string, HouseholdAuditEventT>()
+  private drainChain: Promise<unknown> = Promise.resolve()
 
   public constructor(options: InMemoryAuditBufferOptions = {}) {
     const capacity = options.maxCapacity ?? DEFAULT_LOCAL_AUDIT_BUFFER_CAPACITY
@@ -551,13 +561,29 @@ export class InMemoryAuditBuffer implements LocalAuditBuffer {
     return Promise.resolve(orderAuditTrace(matched))
   }
 
-  public async drainTo(
+  private serializeDrain<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.drainChain.then(operation, operation)
+    this.drainChain = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
+  public drainTo(
     targetSink: HouseholdAuditSink,
     batchSize?: number,
   ): Promise<AuditBufferDrainResult> {
     if (batchSize !== undefined && (!Number.isSafeInteger(batchSize) || batchSize <= 0)) {
-      throw new RangeError('drainTo batchSize must be a positive safe integer.')
+      return Promise.reject(new RangeError('drainTo batchSize must be a positive safe integer.'))
     }
+    return this.serializeDrain(() => this.drainToUnlocked(targetSink, batchSize))
+  }
+
+  private async drainToUnlocked(
+    targetSink: HouseholdAuditSink,
+    batchSize?: number,
+  ): Promise<AuditBufferDrainResult> {
     const effectiveBatchSize = batchSize ?? this.maxCapacity
     const flushedEventIds: string[] = []
     let stoppedByOutage = false
@@ -726,6 +752,11 @@ export class BufferedHouseholdAuditSink implements HouseholdAuditSink {
   public async queryByCorrelationId(
     correlationId: string,
   ): Promise<readonly HouseholdAuditEventT[]> {
+    // Query local buffer FIRST and primary sink SECOND so events moving from
+    // buffer -> primary during a concurrent `flushBuffer()` cannot be missed:
+    // any event acknowledged out of the buffer has already been recorded in
+    // primary, and any overlap is deduplicated by `orderAuditTrace`.
+    const bufferedEvents = await this.buffer.queryByCorrelationId(correlationId)
     let primaryEvents: readonly HouseholdAuditEventT[] = []
     try {
       primaryEvents = await this.primary.queryByCorrelationId(correlationId)
@@ -734,7 +765,6 @@ export class BufferedHouseholdAuditSink implements HouseholdAuditSink {
         throw error
       }
     }
-    const bufferedEvents = await this.buffer.queryByCorrelationId(correlationId)
     if (bufferedEvents.length === 0) {
       return orderAuditTrace(primaryEvents)
     }

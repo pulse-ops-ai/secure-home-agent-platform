@@ -45,6 +45,8 @@ export const FORBIDDEN_PROTOTYPE_KEYS: ReadonlySet<string> = new Set([
   'prototype',
 ])
 
+const SAFE_AUTH_SCHEMES: ReadonlySet<string> = new Set(['bearer', 'basic', 'digest'])
+
 const EXTRA_FORBIDDEN_AUDIT_KEY_FRAGMENTS: readonly string[] = [
   'prompt',
   'rawstate',
@@ -84,39 +86,125 @@ export function isForbiddenAuditKey(key: string): boolean {
   return EXTRA_FORBIDDEN_AUDIT_KEY_FRAGMENTS.some((fragment) => normalized.includes(fragment))
 }
 
-// All regexes below are strictly linear-time O(n) (no nested quantifiers,
-// bounded character classes, anchored lookbehinds) and assemble known-secret
-// prefixes from fragments so static scanners never match detector definitions.
+// PEM private key markers assembled from fragments so static secret scanners
+// never match detector constants. Scanned via O(n) indexOf (zero backtracking).
+const PEM_BEGIN_PREFIX = ['-----BEGIN', ' '].join('')
+const PEM_END_PREFIX = ['-----END', ' '].join('')
+const PEM_PRIVATE_KEY_SUFFIX = ['PRIVATE', ' KEY-----'].join('')
+const MAX_PEM_LABEL_LENGTH = 32
+
+function isPemLabelSegment(segment: string): boolean {
+  if (segment.length > MAX_PEM_LABEL_LENGTH) {
+    return false
+  }
+  for (let i = 0; i < segment.length; i += 1) {
+    const code = segment.charCodeAt(i)
+    const isUpper = code >= 65 && code <= 90
+    const isSpace = code === 32
+    if (!isUpper && !isSpace) {
+      return false
+    }
+  }
+  return true
+}
+
+function findPemMarker(text: string, prefix: string, fromIndex: number): [number, number] | null {
+  let cursor = fromIndex
+  while (cursor < text.length) {
+    const start = text.indexOf(prefix, cursor)
+    if (start === -1) {
+      return null
+    }
+    const labelStart = start + prefix.length
+    const suffixIdx = text.indexOf(PEM_PRIVATE_KEY_SUFFIX, labelStart)
+    if (suffixIdx === -1) {
+      return null
+    }
+    const label = text.slice(labelStart, suffixIdx)
+    if (isPemLabelSegment(label)) {
+      return [start, suffixIdx + PEM_PRIVATE_KEY_SUFFIX.length]
+    }
+    cursor = labelStart
+  }
+  return null
+}
+
+function containsPemPrivateKey(text: string): boolean {
+  return findPemMarker(text, PEM_BEGIN_PREFIX, 0) !== null
+}
+
+/**
+ * Redacts entire PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----`
+ * through matching `-----END ... PRIVATE KEY-----`, or through end-of-string
+ * if truncated) in strictly linear O(n) time using `indexOf`.
+ */
+function redactPemPrivateKeyBlocks(text: string): string {
+  let pos = 0
+  let out = ''
+  let changed = false
+
+  while (pos < text.length) {
+    const begin = findPemMarker(text, PEM_BEGIN_PREFIX, pos)
+    if (begin === null) {
+      if (!changed) {
+        return text
+      }
+      out += text.slice(pos)
+      return out
+    }
+
+    changed = true
+    out += text.slice(pos, begin[0])
+    out += REDACTED_VALUE
+
+    const end = findPemMarker(text, PEM_END_PREFIX, begin[1])
+    if (end === null) {
+      return out
+    }
+    pos = end[1]
+  }
+
+  return changed ? out : text
+}
+
+// All regexes below are strictly linear-time O(n): lookbehind delimiters are
+// excluded from repeated body character classes, horizontal whitespace `[ \t]`
+// prevents cross-newline matches, and known secret prefixes are assembled from
+// non-matching fragments.
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]+/g
 const REDACTED_DOUBLE_BRACKET_RE = /\[REDACTED\]\]+/g
+const TRAILING_DELIMITERS_RE = /[)"'`\]}.,;]+$/
+const AUTH_DOUBLE_REDACTED_RE = /\b(authorization[ \t]*[:=][ \t]*)\[REDACTED\][ \t]+\[REDACTED\]/gi
 
 const JWT_TOKEN_RE = new RegExp(
-  '\\b' + 'ey' + 'J[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}(?:\\.[A-Za-z0-9_-]{4,})?',
+  '(?<![A-Za-z0-9])' + 'ey' + 'J[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}(?:\\.[A-Za-z0-9_-]{4,})?',
   'g',
 )
 
 const KNOWN_SECRET_PREFIX_RE = new RegExp(
   [
-    '\\b' + 'gh' + '[pousr]_[A-Za-z0-9]{16,}',
-    '\\b' + 'sk' + '-[A-Za-z0-9]{16,}',
-    '\\b' + 'AK' + 'IA[0-9A-Z]{16}',
-    '-----BEGIN' + ' [A-Z ]{0,32}PRIVATE KEY-----',
+    '(?<![A-Za-z0-9])' + 'gh' + '[pousr]_[A-Za-z0-9]{16,}',
+    '(?<![A-Za-z0-9])' + 'sk' + '-[A-Za-z0-9]{16,}',
+    '(?<![A-Za-z0-9])' + 'AK' + 'IA[0-9A-Z]{16}',
   ].join('|'),
   'g',
 )
 
-const COOKIE_HEADER_RE = /\b(set-cookie|cookie)(\s*[:=]\s*)([^\r\n]+)/gi
-const PROMPT_HEADER_RE =
-  /(?<![A-Za-z0-9_.-])((?:system|user|assistant|raw|agent|llm|model)?[_-]?prompts?)(\s*[:=]\s*)([^\r\n]+)/gi
+// Disjoint O(n) URL and path query patterns: lookbehind delimiters are excluded
+// from the repeated body class so adversarial inputs like `"(/".repeat(10_000)`
+// and `"(https://".repeat(5_000)` execute in linear time.
+const SCHEME_URL_QUERY_RE = /(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/[^\s([{"'`?#]+)\?([^\s#]+)/gi
+const PATH_QUERY_RE = /(?<=^|[\s([{"'`=:,])(\/[^\s([{"'`=:,?#]*)\?([^\s#]+)/g
 
 const URL_USERINFO_CHECK_RE = /(?<![A-Za-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/([^/\s?#]+)@/gi
-const URL_OR_PATH_QUERY_CHECK_RE =
-  /(?<=^|[\s([{"'`])(?:[a-z][a-z0-9+.-]*:\/\/[^\s?#]+|\/[^\s?#]*)\?([^\s#]+)/i
 const BARE_QUERY_CHECK_RE = /(?<=^|[\s([{"'`])\?([A-Za-z0-9_.-]+=[^\s#]+)/g
-const AUTH_HEADER_CHECK_RE = /\bauthorization\s*[:=]\s*([^\r\n,;]+)/gi
-const BEARER_BASIC_DIGEST_CHECK_RE = /\b(Bearer|Basic|Digest)\s+(\[REDACTED\]|[^\s,;'"`)\]}]+)/gi
+const AUTH_HEADER_CHECK_RE =
+  /\bauthorization[ \t]*[:=][ \t]*(\[REDACTED\]|[^\s,;'"`)\]}]+)(?:[ \t]+(\[REDACTED\]|[^\s,;'"`)\]}]+))?/gi
+const BEARER_BASIC_DIGEST_RE = /\b(Bearer|Basic|Digest)([ \t]+)(\[REDACTED\]|[^\s,;'"`)\]}]+)/gi
+const LINE_HEADER_KEY_RE = /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+)([ \t]*[:=][ \t]*)/g
 const KV_CANDIDATE_RE =
-  /(?<![A-Za-z0-9_.-])(["']?)([A-Za-z0-9_.-]+)\1(\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[REDACTED\]|[^\s&,;'"`)\]}]+)/g
+  /(?<![A-Za-z0-9_.-])(["']?)([A-Za-z0-9_.-]+)\1([ \t]*[:=][ \t]*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[REDACTED\]|[^\s&,;'"`)\]}]+)/g
+const SAFE_AUTH_FOLLOWED_BY_REDACTED_RE = /^[ \t]+\[REDACTED\](?=$|[\s,;'"`)\]}])/
 
 function stripWrappingQuotes(raw: string): string {
   if (
@@ -133,17 +221,81 @@ function isAlreadyRedactedValue(raw: string): boolean {
   return unquoted === REDACTED_VALUE
 }
 
-function isAlreadyRedactedAuthHeader(raw: string): boolean {
-  const trimmed = raw.trim()
-  if (trimmed === REDACTED_VALUE) {
-    return true
+function isLineScrubbedHeaderKey(key: string): boolean {
+  const normalized = normalizeKey(key)
+  return normalized === 'cookie' || normalized === 'setcookie' || normalized.includes('prompt')
+}
+
+function preserveTrailingDelimiters(fragment: string): string {
+  const match = TRAILING_DELIMITERS_RE.exec(fragment)
+  return match !== null ? match[0] : ''
+}
+
+function findLineEnd(text: string, fromIndex: number): number {
+  for (let i = fromIndex; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code === 10 || code === 13) {
+      return i
+    }
   }
-  const spaceIdx = trimmed.indexOf(' ')
-  if (spaceIdx <= 0) {
-    return false
+  return text.length
+}
+
+/**
+ * Single-pass O(n) scanner for line-scoped cookie and prompt header assignments
+ * (e.g. `Cookie: ...`, `Set-Cookie: ...`, `raw_user_prompt: ...`,
+ * `prompt_text=...`), scrubbing the entire value through end-of-line without
+ * overlapping regex quantifiers.
+ */
+function scrubLineScopedHeaders(text: string): string {
+  LINE_HEADER_KEY_RE.lastIndex = 0
+  let cursor = 0
+  let out = ''
+  let changed = false
+
+  for (let match = LINE_HEADER_KEY_RE.exec(text); match !== null;) {
+    const key = match[1] ?? ''
+    if (!isLineScrubbedHeaderKey(key)) {
+      match = LINE_HEADER_KEY_RE.exec(text)
+      continue
+    }
+
+    const valueStart = match.index + match[0].length
+    const lineEnd = findLineEnd(text, valueStart)
+    const rawValue = text.slice(valueStart, lineEnd)
+    if (rawValue.length > 0 && !isAlreadyRedactedValue(rawValue)) {
+      changed = true
+      out += text.slice(cursor, valueStart)
+      out += REDACTED_VALUE
+      cursor = lineEnd
+    }
+    LINE_HEADER_KEY_RE.lastIndex = lineEnd
+    match = LINE_HEADER_KEY_RE.exec(text)
   }
-  const remainder = trimmed.slice(spaceIdx + 1).trim()
-  return remainder === REDACTED_VALUE
+
+  if (!changed) {
+    return text
+  }
+  out += text.slice(cursor)
+  return out
+}
+
+function containsUnredactedLineScopedHeader(text: string): boolean {
+  LINE_HEADER_KEY_RE.lastIndex = 0
+  for (let match = LINE_HEADER_KEY_RE.exec(text); match !== null;) {
+    const key = match[1] ?? ''
+    if (isLineScrubbedHeaderKey(key)) {
+      const valueStart = match.index + match[0].length
+      const lineEnd = findLineEnd(text, valueStart)
+      const rawValue = text.slice(valueStart, lineEnd)
+      if (rawValue.length > 0 && !isAlreadyRedactedValue(rawValue)) {
+        return true
+      }
+      LINE_HEADER_KEY_RE.lastIndex = lineEnd
+    }
+    match = LINE_HEADER_KEY_RE.exec(text)
+  }
+  return false
 }
 
 function defineSafeProperty(target: Record<string, unknown>, key: string, value: unknown): void {
@@ -161,30 +313,39 @@ export function stripControlCharacters(text: string): string {
 
 /**
  * Scrubs raw tokens, Bearer/Basic/Digest credentials, JWTs, known secret
- * prefixes, cookies, URL userinfo/query strings, prompt assignments, and
- * control characters from free-form text in strictly linear O(n) time.
+ * prefixes, full PEM private key blocks, cookies, URL userinfo/query strings,
+ * prompt assignments, and control characters from free-form text in strictly
+ * linear O(n) time.
  *
  * Idempotent: running `redactAuditText(redactAuditText(x))` yields the same
  * string without duplicating `[REDACTED]` markers.
  */
 export function redactAuditText(text: string): string {
-  const normalized = text.replace(CONTROL_CHAR_RE, ' ')
+  const withoutPem = redactPemPrivateKeyBlocks(text)
+  const normalized = withoutPem.replace(CONTROL_CHAR_RE, ' ')
   const scrubbed = redactSensitiveText(normalized)
     .replace(REDACTED_DOUBLE_BRACKET_RE, REDACTED_VALUE)
+    .replace(AUTH_DOUBLE_REDACTED_RE, `$1${REDACTED_VALUE}`)
+    .replace(
+      SCHEME_URL_QUERY_RE,
+      (_match, base: string, query: string) => `${base}${preserveTrailingDelimiters(query)}`,
+    )
+    .replace(
+      PATH_QUERY_RE,
+      (_match, base: string, query: string) => `${base}${preserveTrailingDelimiters(query)}`,
+    )
     .replace(JWT_TOKEN_RE, REDACTED_VALUE)
     .replace(KNOWN_SECRET_PREFIX_RE, REDACTED_VALUE)
-    .replace(COOKIE_HEADER_RE, (match, header: string, sep: string, value: string) => {
-      if (isAlreadyRedactedValue(value)) {
+    .replace(BEARER_BASIC_DIGEST_RE, (match, scheme: string, sep: string, token: string) => {
+      if (token === REDACTED_VALUE) {
         return match
       }
-      return `${header}${sep}${REDACTED_VALUE}`
+      return `${scheme}${sep}${REDACTED_VALUE}`
     })
-    .replace(PROMPT_HEADER_RE, (match, key: string, sep: string, value: string) => {
-      if (isAlreadyRedactedValue(value)) {
-        return match
-      }
-      return `${key}${sep}${REDACTED_VALUE}`
-    })
+
+  const headersScrubbed = scrubLineScopedHeaders(scrubbed)
+
+  return headersScrubbed
     .replace(
       KV_CANDIDATE_RE,
       (match, quote: string, key: string, sep: string, rawValue: string) => {
@@ -201,17 +362,22 @@ export function redactAuditText(text: string): string {
       },
     )
     .replace(REDACTED_DOUBLE_BRACKET_RE, REDACTED_VALUE)
-  return scrubbed
+    .replace(AUTH_DOUBLE_REDACTED_RE, `$1${REDACTED_VALUE}`)
 }
 
 /**
  * Returns `true` when `text` contains any unredacted secret, credential,
- * Bearer/Basic/Digest token, JWT, known secret prefix, URL userinfo/query
- * string, Cookie header, or forbidden prompt/credential assignment.
+ * Bearer/Basic/Digest token, JWT, known secret prefix, PEM private key, URL
+ * userinfo/query string, Cookie header, or forbidden prompt/credential
+ * assignment.
  *
  * Already-redacted `[REDACTED]` placeholders return `false`.
  */
 export function containsForbiddenAuditSecret(text: string): boolean {
+  if (containsPemPrivateKey(text)) {
+    return true
+  }
+
   JWT_TOKEN_RE.lastIndex = 0
   if (JWT_TOKEN_RE.test(text)) {
     return true
@@ -222,7 +388,13 @@ export function containsForbiddenAuditSecret(text: string): boolean {
     return true
   }
 
-  if (URL_OR_PATH_QUERY_CHECK_RE.test(text)) {
+  SCHEME_URL_QUERY_RE.lastIndex = 0
+  if (SCHEME_URL_QUERY_RE.test(text)) {
+    return true
+  }
+
+  PATH_QUERY_RE.lastIndex = 0
+  if (PATH_QUERY_RE.test(text)) {
     return true
   }
 
@@ -244,34 +416,29 @@ export function containsForbiddenAuditSecret(text: string): boolean {
 
   AUTH_HEADER_CHECK_RE.lastIndex = 0
   for (let match = AUTH_HEADER_CHECK_RE.exec(text); match !== null;) {
-    if (!isAlreadyRedactedAuthHeader(match[1] ?? '')) {
-      return true
+    const first = match[1] ?? ''
+    const second = match[2]
+    if (first === REDACTED_VALUE) {
+      match = AUTH_HEADER_CHECK_RE.exec(text)
+      continue
     }
-    match = AUTH_HEADER_CHECK_RE.exec(text)
+    if (SAFE_AUTH_SCHEMES.has(first.toLowerCase()) && second === REDACTED_VALUE) {
+      match = AUTH_HEADER_CHECK_RE.exec(text)
+      continue
+    }
+    return true
   }
 
-  BEARER_BASIC_DIGEST_CHECK_RE.lastIndex = 0
-  for (let match = BEARER_BASIC_DIGEST_CHECK_RE.exec(text); match !== null;) {
-    if (match[2] !== REDACTED_VALUE) {
+  BEARER_BASIC_DIGEST_RE.lastIndex = 0
+  for (let match = BEARER_BASIC_DIGEST_RE.exec(text); match !== null;) {
+    if (match[3] !== REDACTED_VALUE) {
       return true
     }
-    match = BEARER_BASIC_DIGEST_CHECK_RE.exec(text)
+    match = BEARER_BASIC_DIGEST_RE.exec(text)
   }
 
-  COOKIE_HEADER_RE.lastIndex = 0
-  for (let match = COOKIE_HEADER_RE.exec(text); match !== null;) {
-    if (!isAlreadyRedactedValue(match[3] ?? '')) {
-      return true
-    }
-    match = COOKIE_HEADER_RE.exec(text)
-  }
-
-  PROMPT_HEADER_RE.lastIndex = 0
-  for (let match = PROMPT_HEADER_RE.exec(text); match !== null;) {
-    if (!isAlreadyRedactedValue(match[3] ?? '')) {
-      return true
-    }
-    match = PROMPT_HEADER_RE.exec(text)
+  if (containsUnredactedLineScopedHeader(text)) {
+    return true
   }
 
   KV_CANDIDATE_RE.lastIndex = 0
@@ -280,10 +447,12 @@ export function containsForbiddenAuditSecret(text: string): boolean {
     const rawValue = match[4] ?? ''
     if (isForbiddenAuditKey(key) && !isAlreadyRedactedValue(rawValue)) {
       const normalized = normalizeKey(key)
-      const afterIndex = match.index + match[0].length
-      if (normalized === 'authorization' && text.startsWith(` ${REDACTED_VALUE}`, afterIndex)) {
-        match = KV_CANDIDATE_RE.exec(text)
-        continue
+      if (normalized === 'authorization' && SAFE_AUTH_SCHEMES.has(rawValue.toLowerCase())) {
+        const afterIndex = match.index + match[0].length
+        if (SAFE_AUTH_FOLLOWED_BY_REDACTED_RE.test(text.slice(afterIndex))) {
+          match = KV_CANDIDATE_RE.exec(text)
+          continue
+        }
       }
       return true
     }
@@ -421,9 +590,10 @@ export function assertNoPrototypePollutionKeys(
 }
 
 /**
- * Verifies every string leaf inside a candidate audit event contains zero
- * unredacted secrets, credentials, JWTs, Bearer headers, cookies, URL
- * userinfo/query strings, prompt assignments, or control characters.
+ * Verifies every object key and string leaf inside a candidate audit event
+ * contains zero unredacted secrets, credentials, JWTs, Bearer/Basic/Digest
+ * headers, PEM private keys, cookies, URL userinfo/query strings, prompt
+ * assignments, or control characters.
  */
 export function assertEventContainsNoSecrets(event: unknown, rootPath = '$'): void {
   const ancestors = new WeakSet<object>()
@@ -472,14 +642,29 @@ export function assertEventContainsNoSecrets(event: unknown, rootPath = '$'): vo
         return
       }
       for (const key of Object.getOwnPropertyNames(node)) {
-        const keyPath = `${path}.${key}`
         if (isForbiddenPrototypeKey(key)) {
           throw new AuditRedactionError(
             'forbidden_prototype_key',
-            keyPath,
+            `${path}.${key}`,
             `property name "${key}" is forbidden in audit events`,
           )
         }
+        CONTROL_CHAR_RE.lastIndex = 0
+        if (CONTROL_CHAR_RE.test(key)) {
+          throw new AuditRedactionError(
+            'forbidden_control_characters',
+            path,
+            'audit event property name must not contain ASCII control characters',
+          )
+        }
+        if (containsForbiddenAuditSecret(key)) {
+          throw new AuditRedactionError(
+            'forbidden_secret_in_event',
+            path,
+            'audit event property name must not contain raw tokens, credentials, cookies, URL queries, or prompts',
+          )
+        }
+        const keyPath = `${path}.${key}`
         const record = node as Record<string, unknown>
         walk(record[key], keyPath)
       }
