@@ -80,10 +80,10 @@ services/control-plane/src/authorization/
 
 ### D3: Injective percent-encoded OpenFGA subject/object identifiers
 
-- **Decision:** Encode `%`, `:`, `#`, and `@` in `encodeFgaId()` so every
+- **Decision:** Encode `%`, `:`, `#`, `@`, and `*` in `encodeFgaId()` so every
   OpenFGA ref uses a single `:` (`<type>:<encoded_id>`) and principal types come
   strictly from `principal.principal_type`, never from parsing prefixes out of
-  `principal.sub`.
+  `principal.sub`, and literal `*` never collides with wildcard `user:*`.
 - **Rationale:** Conforms to OpenFGA 1.1 single-colon tuple syntax and makes
   prefix-stripping identity aliasing (`user:alice` vs `alice`, or an `agent`
   spoofing `sub: "user:homeowner"`) impossible by construction.
@@ -119,7 +119,7 @@ services/control-plane/src/authorization/
 | `agent` | `autonomous` | non-sensitive read, capability + `autonomous_reader` | `permit` | `relationship_permitted` |
 | `agent` | `delegated` | no `delegated_to` tuple | `deny` | `delegation_missing` |
 | `agent` | `delegated` | expired `delegated_to` or non-user actor | `deny` | `delegation_denied` |
-| `agent` | `delegated` | missing `can_invoke_capability` | `deny` | `capability_missing` |
+| `agent` | `delegated` | missing operation-scoped `can_invoke_*` | `deny` | `capability_missing` |
 | `agent` | `delegated` | delegating actor fails target relation | `deny` | `actor_unauthorized` |
 | `agent` | `delegated` | all three pass | `permit` | `relationship_permitted` |
 | `user` | `autonomous` | passes target relation (including `not_expired`) | `permit` | `relationship_permitted` |

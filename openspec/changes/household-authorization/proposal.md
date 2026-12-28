@@ -45,11 +45,12 @@ Extend `services/control-plane/src/authorization/` with:
 1. **Canonical versioned OpenFGA `schema 1.1` model (`household-model.fga`, `model.ts`):**
    Model version `1.0.0` covering distinct `user`, `service`, and `agent`
    principals, explicit `agent#delegated_to` / `agent#can_act_for` delegation,
-   `capability_class#can_invoke_capability`, `home` -> `area` -> `device` ->
-   `entity` hierarchy inheritance, `not_expired(requested_at, expires_at)`
-   condition, and explicit `can_read_nonsensitive`, `can_read_sensitive`,
-   `can_read_high_risk`, `can_actuate_safe`, and `can_actuate_dangerous`
-   relations.
+   operation-scoped `capability_class#can_invoke_read` /
+   `can_invoke_actuate_safe` / `can_invoke_actuate_dangerous` (unioned as
+   `can_invoke_capability`), `home` -> `area` -> `device` -> `entity` hierarchy
+   inheritance, `not_expired(requested_at, expires_at)` condition, and explicit
+   `can_read_nonsensitive`, `can_read_sensitive`, `can_read_high_risk`,
+   `can_actuate_safe`, and `can_actuate_dangerous` relations.
 2. **Self-contained offline OpenFGA `schema 1.1` DSL parser & validator (`fga-model-validator.ts`):**
    Zero-dependency linear-time parser, structural OpenFGA validator, and static
    AST invariant verifier enforcing distinct principals, zero coarse edge route

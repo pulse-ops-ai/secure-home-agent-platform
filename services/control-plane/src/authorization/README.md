@@ -36,15 +36,19 @@ ADR-0008, ADR-0009).
    unknown property, or prototype key (`__proto__`, `constructor`, `prototype`)
    BEFORE any evaluator or tuple lookup runs.
 2. **Distinct principals and explicit agent delegation (ADR-0004):** `user`,
-   `service`, and `agent` are separate OpenFGA types encoded injectively.
-   Delegated agent execution requires (a) valid `agent#can_act_for` delegation
-   from a human `user`, (b) `capability_class#can_invoke_capability` scope on
-   the agent, and (c) actor permission on the target resource. Autonomous agents
-   are unconditionally denied `household-sensitive`, `high-risk`, and actuation
-   operations.
-3. **Strict guest expiry boundary:** `not_expired(requested_at, expires_at)`
-   evaluates `requested_at < expires_at`, failing closed when
-   `requested_at >= expires_at` or timestamps are invalid.
+   `service`, and `agent` are separate OpenFGA types encoded injectively
+   (including `%2A` escaping of `*` so literal `*` never collides with
+   wildcards). Delegated agent execution requires (a) valid `agent#can_act_for`
+   delegation from a human `user`, (b) operation-scoped capability authorization
+   (`capability_class#can_invoke_read`, `can_invoke_actuate_safe`, or
+   `can_invoke_actuate_dangerous`), and (c) actor permission on the target
+   resource. Autonomous agents are unconditionally denied `household-sensitive`,
+   `high-risk`, and actuation operations.
+3. **Strict guest expiry boundary & permit clamping:** `not_expired(requested_at,
+   expires_at)` evaluates `requested_at < expires_at` using
+   `max(clock(), req.requested_at)` with calendar-accurate RFC 3339 parsing,
+   preventing backdated requests from reviving expired windows and clamping
+   permit `expires_at` so a permit never outlives its granting condition window.
 4. **Fail-closed `indeterminate` and zero caching (ADR-0008 §7, ADR-0009, U9):**
    `indeterminate` outcomes name `unavailable_dependency: "policy-decision-point"`,
    `isHouseholdAuthorizationPermit` returns `false`, and zero decisions are

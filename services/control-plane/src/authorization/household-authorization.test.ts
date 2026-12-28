@@ -38,15 +38,20 @@ import {
   POLICY_DECISION_POINT_DEPENDENCY,
 } from './household-authorization.port.js'
 import {
+  decodeFgaId,
   encodeFgaId,
   fgaAgentRef,
   fgaAreaRef,
+  fgaCapabilityClassRef,
   fgaDeviceRef,
   fgaHomeRef,
+  fgaServiceRef,
   fgaUserRef,
   getParsedHouseholdModel,
   HOUSEHOLD_AUTHORIZATION_MODEL_VERSION,
   HOUSEHOLD_MODEL_DSL,
+  parseFgaRef,
+  parseStrictIsoTimestampMs,
   readHouseholdModelFgaFile,
 } from './model.js'
 import { OpenFgaReferenceAuthorizationAdapter } from './reference-adapter.js'
@@ -56,6 +61,8 @@ const FIXED_CLOCK = (): Date => new Date('2026-08-06T12:00:00Z')
 function createReferenceSetup(options?: {
   onEvaluate?: (req: unknown) => void
   auditRecorder?: AuthorizationAuditRecorder
+  clock?: () => Date
+  permitValidityMs?: number
 }) {
   const auditPort = new InMemoryAuditPort()
   const typedRecorder = new InMemoryAuthorizationAuditRecorder()
@@ -68,7 +75,10 @@ function createReferenceSetup(options?: {
   const adapter = new OpenFgaReferenceAuthorizationAdapter({
     tuples: HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
     auditRecorder,
-    clock: FIXED_CLOCK,
+    clock: options?.clock ?? FIXED_CLOCK,
+    ...(options?.permitValidityMs !== undefined
+      ? { permitValidityMs: options.permitValidityMs }
+      : {}),
     ...(options?.onEvaluate !== undefined ? { onEvaluate: options.onEvaluate } : {}),
   })
   return { adapter, auditPort, typedRecorder }
@@ -183,12 +193,140 @@ type area
     expect(() => validateHouseholdModelInvariants(parseFgaModelDsl(withGuestLeak))).toThrow(/guest/)
   })
 
-  it('encodes OpenFGA principal/resource identifiers injectively without prefix-stripping collisions', () => {
+  it('encodes OpenFGA principal/resource identifiers injectively including wildcard escaping and rejects wildcard tuples (B4)', () => {
     expect(fgaUserRef('user:homeowner')).not.toBe(fgaUserRef('homeowner'))
     expect(fgaAgentRef('user:homeowner')).toMatch(/^agent:/)
     expect(fgaAgentRef('user:homeowner')).not.toBe(fgaUserRef('user:homeowner'))
     expect(encodeFgaId('door:garage-main')).toBe('door%3Agarage-main')
     expect(encodeFgaId('a%3Ab')).not.toBe(encodeFgaId('a:b'))
+
+    // Wildcard `*` is percent-encoded so literal `*` never collides with `user:*`
+    expect(encodeFgaId('*')).toBe('%2A')
+    expect(decodeFgaId(encodeFgaId('a*b:c%2A#d@e'))).toBe('a*b:c%2A#d@e')
+    expect(fgaUserRef('*')).toBe('user:%2A')
+    expect(fgaUserRef('*')).not.toBe('user:*')
+    expect(parseFgaRef('user:*')).toEqual({ type: 'user', id: '*', isWildcard: true })
+    expect(parseFgaRef('user:%2A')).toEqual({ type: 'user', id: '%2A', isWildcard: false })
+    expect(() => parseFgaRef('user:foo*bar')).toThrow(/unescaped "\*"/)
+
+    const { adapter } = createReferenceSetup()
+    expect(() =>
+      adapter.addTuple({
+        user: 'user:*',
+        relation: 'owner',
+        object: fgaHomeRef('home:primary'),
+      }),
+    ).toThrow(/violates direct type restrictions/)
+  })
+
+  it('supports OpenFGA 1.1 [group#member] usersets and enforces leading-only direct restriction placement, parameterized container types, and cycle/agent invariants (B5, N4)', () => {
+    // Positive [group#member] userset restriction parsing & validation
+    const usersetModel = parseFgaModelDsl(`# whole-line comment preserved
+model
+  schema 1.1
+
+type user
+
+type group
+  relations
+    define member: [user]
+
+type doc
+  relations
+    define viewer: [user, group#member]
+`)
+    const viewerRel = usersetModel.types.get('doc')?.relations.get('viewer')
+    expect(viewerRel?.rewrite.kind).toBe('direct')
+    if (viewerRel?.rewrite.kind === 'direct') {
+      expect(viewerRel.rewrite.restrictions).toEqual([
+        { targetType: 'user', isWildcard: false },
+        { targetType: 'group', targetRelation: 'member', isWildcard: false },
+      ])
+    }
+
+    // Negative direct placement grammar tests (B5)
+    const invalidDirectCases = [
+      'define viewer: owner or [user]',
+      'define viewer: [user] or [service]',
+      'define viewer: [user] and [service]',
+      'define viewer: owner but not [user]',
+      'define viewer: ([user] or owner)',
+    ]
+    for (const defLine of invalidDirectCases) {
+      expect(
+        () =>
+          parseFgaModelDsl(`model
+  schema 1.1
+type user
+type service
+type home
+  relations
+    define owner: [user]
+    ${defLine}
+`),
+        `expected rejection for: ${defLine}`,
+      ).toThrow(FgaModelValidationError)
+    }
+
+    // Parameterized container condition types required (N4)
+    expect(() =>
+      parseFgaModelDsl(`model
+  schema 1.1
+type user
+condition bad_map(a: map, b: map) {
+  a == b
+}
+`),
+    ).toThrow(/map<T> or list<T>/)
+
+    expect(() =>
+      parseFgaModelDsl(`model
+  schema 1.1
+type user
+condition bad_list(a: list, b: list) {
+  a == b
+}
+`),
+    ).toThrow(/map<T> or list<T>/)
+
+    const validContainerModel = parseFgaModelDsl(`model
+  schema 1.1
+type user
+condition tagged(a: map<string>, b: map<string>) {
+  a == b
+}
+`)
+    expect(validContainerModel.conditions.get('tagged')?.parameters.get('a')).toBe('map<string>')
+
+    // Mutual ungrounded relation cycle `a -> b -> a` rejected (N4)
+    expect(() =>
+      parseFgaModelDsl(`model
+  schema 1.1
+type user
+type home
+  relations
+    define a: b
+    define b: a
+`),
+    ).toThrow(/no reachable direct assignment entry point/)
+
+    // Direct `[agent]` on `sensitive_reader` rejected by household invariants (N4)
+    const withDirectAgentSensitive = HOUSEHOLD_MODEL_DSL.replace(
+      'define sensitive_reader: [user, user with not_expired, service, service with not_expired]',
+      'define sensitive_reader: [user, agent]',
+    )
+    expect(() =>
+      validateHouseholdModelInvariants(parseFgaModelDsl(withDirectAgentSensitive)),
+    ).toThrow(/direct "agent"|directly grant access to "agent"/)
+
+    // Mutating `agent#can_act_for` away from `delegated_to` rejected (N4)
+    const withBrokenCanActFor = HOUSEHOLD_MODEL_DSL.replace(
+      'define can_act_for: delegated_to',
+      'define can_act_for: [user]',
+    )
+    expect(() => validateHouseholdModelInvariants(parseFgaModelDsl(withBrokenCanActFor))).toThrow(
+      /can_act_for must resolve directly to "delegated_to"/,
+    )
   })
 })
 
@@ -423,7 +561,8 @@ describe('OpenFgaReferenceAuthorizationAdapter — Household Policy Scenarios (I
     expect(downgradeAttempt.verdict).toBe('deny')
     expect(downgradeAttempt.reason_code).toBe('autonomous_not_permitted')
 
-    // Attempting to disguise garage door as a sensor action is denied against store capability binding
+    // Attempting to disguise garage door as a sensor action is denied uniformly
+    // as relationship_denied (never leaking store capability_class existence)
     const sensorDisguise = await adapter.authorize(
       createHouseholdAuthorizationRequest({
         principal: FIXTURE_PRINCIPALS.agentAutonomous,
@@ -436,7 +575,7 @@ describe('OpenFgaReferenceAuthorizationAdapter — Household Policy Scenarios (I
       }),
     )
     expect(sensorDisguise.verdict).toBe('deny')
-    expect(sensorDisguise.reason_code).toBe('capability_missing')
+    expect(sensorDisguise.reason_code).toBe('relationship_denied')
 
     // High-risk camera read denied
     const cameraRead = await adapter.authorize(
@@ -527,6 +666,423 @@ describe('OpenFgaReferenceAuthorizationAdapter — Household Policy Scenarios (I
       }),
     )
     expect(expiredGuest.verdict).toBe('deny')
+  })
+
+  it('prevents backdated requested_at bypass via clock() anchoring, validates not_expired tuple context, rejects calendar rollovers, and clamps permit expires_at (B1, N2, N3)', async () => {
+    // Advance clock PAST guestActiveExpiresAt (18:00:00Z) and delegation expiry while
+    // sending a backdated req.requested_at (12:00:00Z): MUST fail closed!
+    let nowIso = '2026-08-06T18:00:00Z'
+    const { adapter } = createReferenceSetup({
+      clock: () => new Date(nowIso),
+      permitValidityMs: 60_000,
+    })
+
+    // Add a time-bounded delegation expiring at 18:00:00Z
+    adapter.addTuple({
+      user: fgaUserRef('user:homeowner'),
+      relation: 'delegated_to',
+      object: fgaAgentRef('agent:timeboxed-delegate'),
+      condition: {
+        name: 'not_expired',
+        context: { expires_at: FIXTURE_TIMESTAMPS.guestActiveExpiresAt },
+      },
+    })
+    adapter.addTuple({
+      user: fgaAgentRef('agent:timeboxed-delegate'),
+      relation: 'can_invoke_read',
+      object: fgaCapabilityClassRef('capability:garage_door'),
+    })
+
+    // Backdated guest request at clock=18:00:00Z with requested_at=12:00:00Z -> DENY
+    const backdatedGuest = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.guestActive,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        requestedAt: FIXTURE_TIMESTAMPS.activeBeforeExpiry,
+      }),
+    )
+    expect(backdatedGuest.verdict).toBe('deny')
+    expect(backdatedGuest.reason_code).toBe('relationship_denied')
+
+    // Backdated delegated agent request at clock=18:00:00Z with requested_at=12:00:00Z -> DENY
+    const backdatedAgent = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: {
+          sub: 'agent:timeboxed-delegate',
+          principal_type: 'agent',
+          acting: { kind: 'delegated', sub: 'user:homeowner' },
+        },
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        requestedAt: FIXTURE_TIMESTAMPS.activeBeforeExpiry,
+      }),
+    )
+    expect(backdatedAgent.verdict).toBe('deny')
+    expect(backdatedAgent.reason_code).toBe('delegation_denied')
+
+    // Permit expires_at clamping (N3): 10s before expiry with 60s permitValidityMs ->
+    // permit expires_at MUST clamp to 18:00:00.000Z (never 18:00:50.000Z)!
+    nowIso = '2026-08-06T17:59:50Z'
+    const clampedGuestPermit = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.guestActive,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        requestedAt: '2026-08-06T17:59:50Z',
+      }),
+    )
+    expect(isHouseholdAuthorizationPermit(clampedGuestPermit)).toBe(true)
+    expect(clampedGuestPermit.expires_at).toBe('2026-08-06T18:00:00.000Z')
+
+    const clampedDelegatedPermit = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: {
+          sub: 'agent:timeboxed-delegate',
+          principal_type: 'agent',
+          acting: { kind: 'delegated', sub: 'user:homeowner' },
+        },
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        requestedAt: '2026-08-06T17:59:50Z',
+      }),
+    )
+    expect(isHouseholdAuthorizationPermit(clampedDelegatedPermit)).toBe(true)
+    expect(clampedDelegatedPermit.expires_at).toBe('2026-08-06T18:00:00.000Z')
+
+    // addTuple rejects missing expires_at, injected requested_at, and calendar rollovers (B1, N2)
+    expect(() =>
+      adapter.addTuple({
+        user: fgaUserRef('user:guest-bad'),
+        relation: 'guest',
+        object: fgaHomeRef('home:primary'),
+        condition: { name: 'not_expired', context: {} },
+      }),
+    ).toThrow(/requires "expires_at"/)
+
+    expect(() =>
+      adapter.addTuple({
+        user: fgaUserRef('user:guest-bad'),
+        relation: 'guest',
+        object: fgaHomeRef('home:primary'),
+        condition: {
+          name: 'not_expired',
+          context: {
+            requested_at: '2020-01-01T00:00:00Z',
+            expires_at: '2026-08-06T18:00:00Z',
+          },
+        },
+      }),
+    ).toThrow(/must not bind "requested_at"/)
+
+    expect(() =>
+      adapter.addTuple({
+        user: fgaUserRef('user:guest-bad'),
+        relation: 'guest',
+        object: fgaHomeRef('home:primary'),
+        condition: {
+          name: 'not_expired',
+          context: { expires_at: '2026-02-31T12:00:00Z' },
+        },
+      }),
+    ).toThrow(/Invalid value for condition parameter "expires_at"/)
+
+    expect(parseStrictIsoTimestampMs('2026-02-31T12:00:00Z')).toBeUndefined()
+    expect(parseStrictIsoTimestampMs('2026-02-29T12:00:00Z')).toBeUndefined()
+    expect(parseStrictIsoTimestampMs('2024-02-29T12:00:00Z')).toBeTypeOf('number')
+
+    // Request with calendar-rollover timestamp fails closed before evaluation (N2)
+    await expect(
+      adapter.authorize(
+        createHouseholdAuthorizationRequest({
+          principal: FIXTURE_PRINCIPALS.homeowner,
+          action: 'household.garage.read',
+          resource: FIXTURE_RESOURCES.garageMain,
+          requestedAt: '2026-02-31T12:00:00Z',
+        }),
+      ),
+    ).rejects.toThrow(HouseholdAuthorizationValidationError)
+  })
+
+  it('prevents resource existence/capability-class oracles for unauthorized callers and computes max sensitivity regardless of tuple insertion order (B2)', async () => {
+    const { adapter } = createReferenceSetup()
+
+    // Unauthorized callers probing nonexistent resource vs door:garage-main vs lock:front-door
+    // with sensor action receive INDISTINGUISHABLE reason_code and detail
+    for (const principal of [
+      FIXTURE_PRINCIPALS.neighbor,
+      FIXTURE_PRINCIPALS.agentAutonomous,
+      FIXTURE_PRINCIPALS.agentDelegatedToNeighbor,
+    ]) {
+      const nonexistent = await adapter.authorize(
+        createHouseholdAuthorizationRequest({
+          principal,
+          action: 'household.sensor.read',
+          resource: { kind: 'device', id: 'door:nonexistent', sensitivity: 'non-sensitive' },
+        }),
+      )
+      const garageDoor = await adapter.authorize(
+        createHouseholdAuthorizationRequest({
+          principal,
+          action: 'household.sensor.read',
+          resource: { kind: 'device', id: 'door:garage-main', sensitivity: 'non-sensitive' },
+        }),
+      )
+      const frontLock = await adapter.authorize(
+        createHouseholdAuthorizationRequest({
+          principal,
+          action: 'household.sensor.read',
+          resource: { kind: 'device', id: 'lock:front-door', sensitivity: 'non-sensitive' },
+        }),
+      )
+      expect(nonexistent.verdict).toBe('deny')
+      expect(garageDoor.verdict).toBe('deny')
+      expect(frontLock.verdict).toBe('deny')
+      expect(garageDoor.reason_code).toBe(nonexistent.reason_code)
+      expect(frontLock.reason_code).toBe(nonexistent.reason_code)
+      if (
+        nonexistent.verdict === 'deny' &&
+        garageDoor.verdict === 'deny' &&
+        frontLock.verdict === 'deny'
+      ) {
+        expect(garageDoor.detail).toBe(nonexistent.detail)
+        expect(frontLock.detail).toBe(nonexistent.detail)
+      }
+    }
+
+    // Authorized homeowner calling mismatched sensor action on garage door gets capability_missing
+    const homeownerMismatch = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.homeowner,
+        action: 'household.sensor.read',
+        resource: { kind: 'device', id: 'door:garage-main', sensitivity: 'non-sensitive' },
+      }),
+    )
+    expect(homeownerMismatch.verdict).toBe('deny')
+    expect(homeownerMismatch.reason_code).toBe('capability_missing')
+
+    // Multi-capability-class device takes MAX sensitivity across ALL bound classes regardless
+    // of tuple insertion order (sensor first + camera second vs camera first + sensor second)
+    for (const order of [
+      ['capability:sensor', 'capability:camera'],
+      ['capability:camera', 'capability:sensor'],
+    ]) {
+      const multiAdapter = new OpenFgaReferenceAuthorizationAdapter({
+        auditRecorder: new InMemoryAuthorizationAuditRecorder(),
+        clock: FIXED_CLOCK,
+        tuples: [
+          {
+            user: fgaHomeRef('home:primary'),
+            relation: 'parent_home',
+            object: fgaAreaRef('area:front-entry'),
+          },
+          {
+            user: fgaAreaRef('area:front-entry'),
+            relation: 'parent_area',
+            object: fgaDeviceRef('combo:porch-cam-sensor'),
+          },
+          {
+            user: fgaUserRef('user:resident-member'),
+            relation: 'member',
+            object: fgaHomeRef('home:primary'),
+          },
+          {
+            user: fgaCapabilityClassRef(order[0]!),
+            relation: 'capability_class',
+            object: fgaDeviceRef('combo:porch-cam-sensor'),
+          },
+          {
+            user: fgaCapabilityClassRef(order[1]!),
+            relation: 'capability_class',
+            object: fgaDeviceRef('combo:porch-cam-sensor'),
+          },
+        ],
+      })
+      // Resident member (not owner) attempting sensor read on combo sensor+camera MUST be
+      // evaluated at high-risk (can_read_high_risk -> denied) regardless of tuple insertion order
+      const decision = await multiAdapter.authorize(
+        createHouseholdAuthorizationRequest({
+          principal: FIXTURE_PRINCIPALS.residentMember,
+          action: 'household.sensor.read',
+          resource: {
+            kind: 'device',
+            id: 'combo:porch-cam-sensor',
+            sensitivity: 'non-sensitive',
+          },
+        }),
+      )
+      expect(decision.verdict).toBe('deny')
+      expect(decision.reason_code).toBe('relationship_denied')
+    }
+  })
+
+  it('evaluates OpenFGA `and`, `but not`, `[group#member]` usersets, and `local_automation` `service with not_expired` expiry (N5)', async () => {
+    // 1. local_automation service with not_expired condition boundary (<, ===, >)
+    const { adapter } = createReferenceSetup({
+      clock: () => new Date('2026-08-06T12:00:00Z'),
+    })
+    const timedService = {
+      sub: 'service:timed-automation',
+      principal_type: 'service' as const,
+      acting: { kind: 'autonomous' as const },
+    }
+    adapter.addTuple({
+      user: fgaServiceRef('service:timed-automation'),
+      relation: 'local_automation',
+      object: fgaAreaRef('area:garage'),
+      condition: {
+        name: 'not_expired',
+        context: { expires_at: FIXTURE_TIMESTAMPS.guestActiveExpiresAt },
+      },
+    })
+    adapter.addTuple({
+      user: fgaServiceRef('service:timed-automation'),
+      relation: 'can_invoke_actuate_safe',
+      object: fgaCapabilityClassRef('capability:garage_door'),
+    })
+
+    expect(
+      isHouseholdAuthorizationPermit(
+        await adapter.authorize(
+          createHouseholdAuthorizationRequest({
+            principal: timedService,
+            action: 'household.garage.close',
+            resource: FIXTURE_RESOURCES.garageMain,
+            requestedAt: FIXTURE_TIMESTAMPS.justBeforeGuestExpiry,
+          }),
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      (
+        await adapter.authorize(
+          createHouseholdAuthorizationRequest({
+            principal: timedService,
+            action: 'household.garage.close',
+            resource: FIXTURE_RESOURCES.garageMain,
+            requestedAt: FIXTURE_TIMESTAMPS.guestActiveExpiresAt,
+          }),
+        )
+      ).verdict,
+    ).toBe('deny')
+
+    // 2. Custom model exercising `and`, `but not`, and `[group#member]` userset traversal
+    const advancedModel = parseFgaModelDsl(`model
+  schema 1.1
+type user
+type service
+type group
+  relations
+    define member: [user]
+type capability_class
+  relations
+    define can_invoke_read: [agent, service]
+    define can_invoke_actuate_safe: [agent, service]
+    define can_invoke_actuate_dangerous: [agent]
+    define can_invoke_capability: can_invoke_read or can_invoke_actuate_safe or can_invoke_actuate_dangerous
+type agent
+  relations
+    define delegated_to: [user]
+    define can_act_for: delegated_to
+type home
+  relations
+    define owner: [user]
+    define approved_group: [group#member]
+    define blocked: [user]
+    define member: [user] or owner
+    define guest: [user with not_expired]
+    define autonomous_reader: [agent]
+    define active_member: (member or approved_group) but not blocked
+    define dual_verified: owner and approved_group
+    define can_read_nonsensitive: member or guest or autonomous_reader
+    define can_read_sensitive: member
+    define can_read_high_risk: owner
+    define can_actuate_safe: member
+    define can_actuate_dangerous: owner
+type area
+  relations
+    define parent_home: [home]
+    define owner: [user] or owner from parent_home
+    define member: [user] or owner or member from parent_home
+    define guest: [user with not_expired] or guest from parent_home
+    define autonomous_reader: [agent]
+    define can_read_nonsensitive: member or guest or autonomous_reader
+    define can_read_sensitive: member
+    define can_read_high_risk: owner
+    define can_actuate_safe: member
+    define can_actuate_dangerous: owner
+type device
+  relations
+    define parent_area: [area]
+    define owner: [user] or owner from parent_area
+    define member: [user] or owner or member from parent_area
+    define guest: [user with not_expired] or guest from parent_area
+    define autonomous_reader: [agent]
+    define can_read_nonsensitive: member or guest or autonomous_reader
+    define can_read_sensitive: member
+    define can_read_high_risk: owner
+    define can_actuate_safe: member
+    define can_actuate_dangerous: owner
+type entity
+  relations
+    define parent_device: [device]
+    define owner: [user] or owner from parent_device
+    define member: [user] or owner or member from parent_device
+    define guest: [user with not_expired] or guest from parent_device
+    define autonomous_reader: [agent]
+    define can_read_nonsensitive: member or guest or autonomous_reader
+    define can_read_sensitive: member
+    define can_read_high_risk: owner
+    define can_actuate_safe: member
+    define can_actuate_dangerous: owner
+condition not_expired(requested_at: timestamp, expires_at: timestamp) {
+  requested_at < expires_at
+}
+`)
+    const advAdapter = new OpenFgaReferenceAuthorizationAdapter({
+      model: advancedModel,
+      auditRecorder: new InMemoryAuthorizationAuditRecorder(),
+      tuples: [
+        { user: fgaUserRef('user:alice'), relation: 'owner', object: fgaHomeRef('home:primary') },
+        { user: fgaUserRef('user:alice'), relation: 'member', object: 'group:family' },
+        { user: fgaUserRef('user:bob'), relation: 'member', object: 'group:family' },
+        { user: fgaUserRef('user:bob'), relation: 'blocked', object: fgaHomeRef('home:primary') },
+        {
+          user: 'group:family#member',
+          relation: 'approved_group',
+          object: fgaHomeRef('home:primary'),
+        },
+      ],
+    })
+    // Userset + `but not`
+    expect(
+      advAdapter.checkRelation(
+        fgaUserRef('user:alice'),
+        'active_member',
+        fgaHomeRef('home:primary'),
+      ),
+    ).toBe(true)
+    expect(
+      advAdapter.checkRelation(
+        fgaUserRef('user:bob'),
+        'approved_group',
+        fgaHomeRef('home:primary'),
+      ),
+    ).toBe(true)
+    expect(
+      advAdapter.checkRelation(fgaUserRef('user:bob'), 'active_member', fgaHomeRef('home:primary')),
+    ).toBe(false)
+    // `and` intersection
+    expect(
+      advAdapter.checkRelation(
+        fgaUserRef('user:alice'),
+        'dual_verified',
+        fgaHomeRef('home:primary'),
+      ),
+    ).toBe(true)
+    expect(
+      advAdapter.checkRelation(fgaUserRef('user:bob'), 'dual_verified', fgaHomeRef('home:primary')),
+    ).toBe(false)
   })
 
   it('enforces high-risk and household-sensitive tiers across cameras, locks, alarms, presence, access_history, and garage', async () => {
@@ -812,11 +1368,24 @@ describe('Structural payload/body/command/prototype rejection & audit integratio
     const protoPayload = JSON.parse(
       `{"__proto__":{"admin":true},"contract_id":"authorization-decision-request"}`,
     ) as unknown
+    const nonEnumerablePayload = { ...base }
+    Object.defineProperty(nonEnumerablePayload, 'body', {
+      value: { sneaky: true },
+      enumerable: false,
+    })
+    class CustomWrapper {
+      public readonly contract_id = 'authorization-decision-request'
+    }
 
     const hostileInputs: Array<{ label: string; input: unknown; expectedCode: string }> = [
       {
         label: 'request body',
         input: { ...base, body: { desired_state: 'open' } },
+        expectedCode: 'forbidden_payload_field',
+      },
+      {
+        label: 'non-enumerable request body (N1)',
+        input: nonEnumerablePayload,
         expectedCode: 'forbidden_payload_field',
       },
       {
@@ -845,6 +1414,16 @@ describe('Structural payload/body/command/prototype rejection & audit integratio
         expectedCode: 'credential_field_forbidden',
       },
       {
+        label: 'acronym APIKey credential field (N1)',
+        input: { ...base, ['API' + 'Key']: sentinelValue },
+        expectedCode: 'credential_field_forbidden',
+      },
+      {
+        label: 'non-plain object prototype (N1)',
+        input: new CustomWrapper(),
+        expectedCode: 'invalid_request_shape',
+      },
+      {
         label: 'JSON __proto__ key',
         input: protoPayload,
         expectedCode: 'prototype_key_forbidden',
@@ -855,11 +1434,45 @@ describe('Structural payload/body/command/prototype rejection & audit integratio
         expectedCode: 'prototype_key_forbidden',
       },
       {
+        label: 'whitespace in principal.sub (B3)',
+        input: {
+          ...base,
+          principal: { ...base.principal, sub: 'user:home owner' },
+        },
+        expectedCode: 'invalid_principal_identifier',
+      },
+      {
+        label: 'control char in principal.acting.sub (B3)',
+        input: {
+          ...base,
+          principal: {
+            sub: 'agent:home-status',
+            principal_type: 'agent',
+            acting: { kind: 'delegated', sub: 'user:home\u0007owner' },
+          },
+        },
+        expectedCode: 'invalid_principal_identifier',
+      },
+      {
         label: 'unknown extra property rejected by strict Zod schema',
         input: { ...base, extra_unrecognized: 'nope' },
         expectedCode: 'schema_violation',
       },
     ]
+
+    // Also verify FailClosedHouseholdAuthorizationPort rejects whitespace/control principal.sub identically (B3)
+    const failClosedAudit = new InMemoryAuthorizationAuditRecorder()
+    const failClosedPort = createFailClosedHouseholdAuthorizationPort({
+      auditRecorder: failClosedAudit,
+      clock: FIXED_CLOCK,
+    })
+    await expect(
+      failClosedPort.authorize({
+        ...base,
+        principal: { ...base.principal, sub: 'user:bad\tsub' },
+      }),
+    ).rejects.toThrow(HouseholdAuthorizationValidationError)
+    expect(failClosedAudit.listEntries()).toHaveLength(0)
 
     for (const testCase of hostileInputs) {
       let caught: unknown

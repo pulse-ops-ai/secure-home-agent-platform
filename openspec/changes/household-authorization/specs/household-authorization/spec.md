@@ -29,8 +29,10 @@ invariant checker (`fga-model-validator.ts`) without requiring any external
 - **AND** declares `schema 1.1`, distinct `user`, `service`, and `agent`
   principal types, `home`, `area`, `device`, `entity`, and `capability_class`
   resource types, explicit `agent#delegated_to` and `agent#can_act_for`
-  relations, `capability_class#can_invoke_capability`, `not_expired` condition
-  with `requested_at < expires_at`, and separated read/actuation relations
+  relations, operation-scoped `capability_class#can_invoke_read` /
+  `can_invoke_actuate_safe` / `can_invoke_actuate_dangerous` /
+  `can_invoke_capability`, `not_expired` condition with
+  `requested_at < expires_at`, and separated read/actuation relations
 - **AND** contains zero coarse shared-edge route types and zero public wildcards
 
 #### Scenario: Mutated or invalid OpenFGA DSL fails validation
@@ -86,7 +88,7 @@ autonomous-agent sensitive denial, sensitivity separation, and strict
 
 - **GIVEN** an `agent` principal with `acting.kind === "delegated"`
 - **WHEN** `agent:home-status` acts for `user:homeowner` on `door:garage-main`
-  with valid `delegated_to` and `can_invoke_capability` tuples
+  with valid `delegated_to` and operation-scoped `can_invoke_read` tuples
 - **THEN** `authorize()` returns `verdict: "permit"`
 - **WHEN** delegation is absent (`agent:rogue`), expired
   (`agent:expired-delegate`), capability class is missing, or the actor is

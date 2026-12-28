@@ -58,12 +58,13 @@ ADR-0005, ADR-0008, and ADR-0009:
 
 - **Versioned `.fga` model & offline validator (`household-model.fga`, `fga-model-validator.ts`, `model.ts`):**
   Models distinct `user`, `service`, and `agent` principal types, explicit agent
-  delegation (`agent#delegated_to` -> `user`), capability scoping
-  (`capability_class#can_invoke_capability`), household hierarchy inheritance
-  (`home` -> `area` -> `device` -> `entity`), time-bounded `not_expired`
-  conditions (`requested_at < expires_at`), and separated read/actuation
-  sensitivity relations — with zero coarse edge route types, zero public
-  wildcards, and zero external `openfga` npm dependencies.
+  delegation (`agent#delegated_to` -> `user`), operation-scoped capability
+  invocation (`capability_class#can_invoke_read`, `can_invoke_actuate_safe`,
+  `can_invoke_actuate_dangerous`, unioned as `can_invoke_capability`), household
+  hierarchy inheritance (`home` -> `area` -> `device` -> `entity`), time-bounded
+  `not_expired` conditions (`requested_at < expires_at`), and separated
+  read/actuation sensitivity relations — with zero coarse edge route types, zero
+  public wildcards, and zero external `openfga` npm dependencies.
 - **Contract-aligned port & audit seam (`household-authorization.port.ts`):**
   Consumes strict `@secure-home/contracts` `AuthorizationDecisionRequest`
   (structurally rejecting request bodies, household payloads, device commands,

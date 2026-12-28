@@ -9,7 +9,7 @@
 
 export const SUPPORTED_FGA_SCHEMA_VERSION = '1.1' as const
 
-export const FGA_CONDITION_PARAM_TYPES = [
+export const FGA_CONDITION_SCALAR_TYPES = [
   'string',
   'int',
   'uint',
@@ -17,14 +17,38 @@ export const FGA_CONDITION_PARAM_TYPES = [
   'bool',
   'timestamp',
   'duration',
-  'map',
-  'list',
   'ipaddress',
 ] as const
 
-export type FgaConditionParamType = (typeof FGA_CONDITION_PARAM_TYPES)[number]
+export type FgaConditionScalarType = (typeof FGA_CONDITION_SCALAR_TYPES)[number]
 
-const FGA_CONDITION_PARAM_TYPE_SET: ReadonlySet<string> = new Set(FGA_CONDITION_PARAM_TYPES)
+/**
+ * Valid OpenFGA `schema 1.1` condition parameter types: scalar primitives plus
+ * parameterized `map<T>` and `list<T>` container types (bare unparameterized
+ * `map` / `list` are rejected per OpenFGA 1.1).
+ */
+export type FgaConditionParamType =
+  FgaConditionScalarType | `map<${FgaConditionScalarType}>` | `list<${FgaConditionScalarType}>`
+
+/**
+ * Kept as exported constant listing the scalar OpenFGA 1.1 condition types.
+ */
+export const FGA_CONDITION_PARAM_TYPES = FGA_CONDITION_SCALAR_TYPES
+
+const FGA_CONDITION_SCALAR_TYPE_SET: ReadonlySet<string> = new Set(FGA_CONDITION_SCALAR_TYPES)
+
+export function isValidFgaConditionParamType(raw: string): raw is FgaConditionParamType {
+  if (FGA_CONDITION_SCALAR_TYPE_SET.has(raw)) {
+    return true
+  }
+  if (raw.startsWith('map<') && raw.endsWith('>')) {
+    return FGA_CONDITION_SCALAR_TYPE_SET.has(raw.slice(4, -1))
+  }
+  if (raw.startsWith('list<') && raw.endsWith('>')) {
+    return FGA_CONDITION_SCALAR_TYPE_SET.has(raw.slice(5, -1))
+  }
+  return false
+}
 
 export type FgaComparisonOperator = '<' | '<=' | '>' | '>=' | '==' | '!='
 
@@ -52,6 +76,15 @@ const REQUIRED_ACCESS_RELATIONS = [
 ] as const
 
 const PROTECTED_SENSITIVE_RELATIONS = [
+  'can_read_sensitive',
+  'can_read_high_risk',
+  'can_actuate_safe',
+  'can_actuate_dangerous',
+] as const
+
+const AGENT_FORBIDDEN_DIRECT_RELATIONS = [
+  'sensitive_reader',
+  'high_risk_reader',
   'can_read_sensitive',
   'can_read_high_risk',
   'can_actuate_safe',
@@ -166,11 +199,6 @@ interface ExprToken {
   readonly value: string
 }
 
-function stripLineComment(line: string): string {
-  const hashIndex = line.indexOf('#')
-  return hashIndex === -1 ? line : line.slice(0, hashIndex)
-}
-
 function countLeadingSpaces(line: string): number {
   let count = 0
   while (count < line.length && line[count] === ' ') {
@@ -239,6 +267,12 @@ function tokenizeExpression(input: string, lineNumber: number): readonly ExprTok
   return tokens
 }
 
+/**
+ * Recursive-descent parser matching OpenFGA `schema 1.1` (`OpenFGAParser.g4`):
+ * direct type restrictions (`[...]`) may appear at most once and ONLY as the
+ * leading operand of a relation definition (forbidden in RHS of `or`, `and`,
+ * `but not`, and inside parenthesized `relationDefNoDirect` subexpressions).
+ */
 class RewriteParser {
   private readonly tokens: readonly ExprToken[]
   private readonly lineNumber: number
@@ -253,7 +287,7 @@ class RewriteParser {
     if (this.tokens.length === 0) {
       throw this.fail('Empty relation rewrite expression')
     }
-    const expr = this.parseBinary()
+    const expr = this.parseBinary(true)
     if (this.pos < this.tokens.length) {
       const extra = this.tokens[this.pos]
       throw this.fail(`Unexpected trailing token "${extra?.value ?? ''}"`)
@@ -274,9 +308,9 @@ class RewriteParser {
     return tok
   }
 
-  private fail(message: string): FgaModelValidationError {
+  private fail(message: string, code = 'syntax_error'): FgaModelValidationError {
     return new FgaModelValidationError(`Line ${this.lineNumber}: ${message}`, [
-      { code: 'syntax_error', message, line: this.lineNumber },
+      { code, message, line: this.lineNumber },
     ])
   }
 
@@ -295,8 +329,8 @@ class RewriteParser {
     return undefined
   }
 
-  private parseBinary(): FgaRewriteExpr {
-    const first = this.parseAtom()
+  private parseBinary(allowLeadingDirect: boolean): FgaRewriteExpr {
+    const first = this.parseAtom(allowLeadingDirect)
     const firstOp = this.peekOperator()
     if (firstOp === undefined) {
       return first
@@ -305,7 +339,7 @@ class RewriteParser {
     if (firstOp === 'but not') {
       this.consume() // but
       this.consume() // not
-      const subtract = this.parseAtom()
+      const subtract = this.parseAtom(false)
       const trailingOp = this.peekOperator()
       if (trailingOp !== undefined) {
         throw this.fail(`Ambiguous operator "${trailingOp}" after "but not"; use parentheses`)
@@ -323,7 +357,7 @@ class RewriteParser {
         )
       }
       this.consume()
-      children.push(this.parseAtom())
+      children.push(this.parseAtom(false))
     }
 
     if (firstOp === 'or') {
@@ -332,7 +366,7 @@ class RewriteParser {
     return Object.freeze({ kind: 'intersection', children: Object.freeze(children) })
   }
 
-  private parseAtom(): FgaRewriteExpr {
+  private parseAtom(allowDirect: boolean): FgaRewriteExpr {
     const cur = this.peek()
     if (cur === undefined) {
       throw this.fail('Expected relation term')
@@ -340,7 +374,9 @@ class RewriteParser {
 
     if (cur.kind === 'punct' && cur.value === '(') {
       this.consume()
-      const inner = this.parseBinary()
+      // OpenFGA 1.1 `relationDefNoDirect`: direct `[...]` is never permitted
+      // inside parenthesized subexpressions.
+      const inner = this.parseBinary(false)
       const closing = this.consume()
       if (closing.kind !== 'punct' || closing.value !== ')') {
         throw this.fail('Missing closing ")"')
@@ -349,6 +385,12 @@ class RewriteParser {
     }
 
     if (cur.kind === 'punct' && cur.value === '[') {
+      if (!allowDirect) {
+        throw this.fail(
+          'Direct type restriction "[...]" may appear at most once and only as the leading operand of a relation definition (OpenFGA schema 1.1)',
+          'invalid_direct_placement',
+        )
+      }
       return this.parseDirectRestrictions()
     }
 
@@ -519,13 +561,13 @@ function parseConditionHeader(
         ],
       )
     }
-    if (!FGA_CONDITION_PARAM_TYPE_SET.has(paramType)) {
+    if (!isValidFgaConditionParamType(paramType)) {
       throw new FgaModelValidationError(
-        `Unknown condition parameter type "${paramType}" in condition "${name}"`,
+        `Unknown or unparameterized condition parameter type "${paramType}" in condition "${name}" (container types must be parameterized as map<T> or list<T>)`,
         [
           {
             code: 'unknown_condition_param_type',
-            message: `Unsupported OpenFGA condition parameter type "${paramType}"`,
+            message: `Unsupported OpenFGA condition parameter type "${paramType}" (container types must be parameterized as map<T> or list<T>)`,
             line: lineNumber,
           },
         ],
@@ -543,7 +585,7 @@ function parseConditionHeader(
         ],
       )
     }
-    parameters.set(paramName, paramType as FgaConditionParamType)
+    parameters.set(paramName, paramType)
   }
 
   const tail = afterKeyword.slice(closeParen + 1).trim()
@@ -682,14 +724,17 @@ export function parseFgaModelDsl(dsl: string): ParsedFgaModel {
         { code: 'syntax_error', message: 'Use spaces instead of tabs in .fga DSL', line: i + 1 },
       ])
     }
-    const uncommented = stripLineComment(rawLine)
-    const trimmed = uncommented.trim()
-    if (trimmed.length === 0) continue
+    const trimmed = rawLine.trim()
+    // Per OpenFGA 1.1 grammar (`OpenFGAParser.g4`), `#` starts a comment ONLY
+    // as a whole-line comment (leading whitespace followed by `#`). Mid-line
+    // `#` is the userset delimiter (e.g. `[group#member]`) and MUST NOT be
+    // stripped.
+    if (trimmed.length === 0 || trimmed.startsWith('#')) continue
     lines.push({
       lineNumber: i + 1,
-      raw: uncommented,
+      raw: rawLine,
       trimmed,
-      indent: countLeadingSpaces(uncommented),
+      indent: countLeadingSpaces(rawLine),
     })
   }
 
@@ -1015,9 +1060,53 @@ function walkRewrite(expr: FgaRewriteExpr, visit: (node: FgaRewriteExpr) => void
   }
 }
 
+function hasDirectEntryPoint(
+  model: ParsedFgaModel,
+  typeName: string,
+  relationName: string,
+  visited = new Set<string>(),
+): boolean {
+  const key = `${typeName}#${relationName}`
+  if (visited.has(key)) return false
+  visited.add(key)
+
+  const typeDef = model.types.get(typeName)
+  const relDef = typeDef?.relations.get(relationName)
+  if (relDef === undefined) return false
+
+  let grounded = false
+  walkRewrite(relDef.rewrite, (node) => {
+    if (grounded) return
+    if (node.kind === 'direct') {
+      grounded = true
+      return
+    }
+    if (node.kind === 'computed') {
+      if (hasDirectEntryPoint(model, typeName, node.relation, visited)) {
+        grounded = true
+      }
+      return
+    }
+    if (node.kind === 'ttu') {
+      const tupleset = typeDef?.relations.get(node.tuplesetRelation)
+      if (tupleset?.rewrite.kind === 'direct') {
+        for (const r of tupleset.rewrite.restrictions) {
+          if (hasDirectEntryPoint(model, r.targetType, node.computedRelation, visited)) {
+            grounded = true
+            return
+          }
+        }
+      }
+    }
+  })
+
+  return grounded
+}
+
 /**
  * Validates structural OpenFGA `schema 1.1` correctness across all types,
- * relations, direct restrictions, tuple-to-userset references, and conditions.
+ * relations, direct restrictions, tuple-to-userset references, ungrounded
+ * mutual cycles, and conditions.
  */
 export function validateFgaModel(model: ParsedFgaModel): void {
   const issues: FgaValidationIssue[] = []
@@ -1142,6 +1231,21 @@ export function validateFgaModel(model: ParsedFgaModel): void {
     }
   }
 
+  // Detect indirect / mutual cycles with no direct entry point (e.g. `a -> b -> a`).
+  if (issues.length === 0) {
+    for (const typeDef of model.types.values()) {
+      for (const relDef of typeDef.relations.values()) {
+        if (!hasDirectEntryPoint(model, typeDef.name, relDef.name)) {
+          issues.push({
+            code: 'ungrounded_relation_cycle',
+            message: `Relation ${typeDef.name}#${relDef.name} has no reachable direct assignment entry point (cyclic relation definition)`,
+            line: relDef.line,
+          })
+        }
+      }
+    }
+  }
+
   if (issues.length > 0) {
     throw new FgaModelValidationError(
       `OpenFGA model failed structural validation with ${issues.length} issue(s): ${issues[0]?.message ?? ''}`,
@@ -1178,6 +1282,50 @@ function collectReachableRelations(
   })
 
   return visited
+}
+
+function collectReachableDirectTargets(
+  model: ParsedFgaModel,
+  typeName: string,
+  relationName: string,
+  visited = new Set<string>(),
+  targets = new Set<string>(),
+): ReadonlySet<string> {
+  const key = `${typeName}#${relationName}`
+  if (visited.has(key)) return targets
+  visited.add(key)
+
+  const typeDef = model.types.get(typeName)
+  const relDef = typeDef?.relations.get(relationName)
+  if (relDef === undefined) return targets
+
+  walkRewrite(relDef.rewrite, (node) => {
+    if (node.kind === 'direct') {
+      for (const r of node.restrictions) {
+        targets.add(r.targetType)
+        if (r.targetRelation !== undefined) {
+          collectReachableDirectTargets(model, r.targetType, r.targetRelation, visited, targets)
+        }
+      }
+    } else if (node.kind === 'computed') {
+      collectReachableDirectTargets(model, typeName, node.relation, visited, targets)
+    } else if (node.kind === 'ttu') {
+      const tupleset = typeDef?.relations.get(node.tuplesetRelation)
+      if (tupleset?.rewrite.kind === 'direct') {
+        for (const r of tupleset.rewrite.restrictions) {
+          collectReachableDirectTargets(
+            model,
+            r.targetType,
+            node.computedRelation,
+            visited,
+            targets,
+          )
+        }
+      }
+    }
+  })
+
+  return targets
 }
 
 /**
@@ -1233,7 +1381,8 @@ export function validateHouseholdModelInvariants(model: ParsedFgaModel): void {
     }
   }
 
-  // Verify explicit agent delegation relation strictly targets `user`.
+  // Verify explicit agent delegation relation strictly targets `user` and
+  // `agent#can_act_for` resolves to `delegated_to`.
   const agentType = model.types.get('agent')
   const delegatedTo = agentType?.relations.get('delegated_to')
   const canActFor = agentType?.relations.get('can_act_for')
@@ -1257,6 +1406,15 @@ export function validateHouseholdModelInvariants(model: ParsedFgaModel): void {
     issues.push({
       code: 'missing_agent_can_act_for',
       message: 'Type "agent" must declare relation "can_act_for"',
+    })
+  } else if (
+    canActFor.rewrite.kind !== 'computed' ||
+    canActFor.rewrite.relation !== 'delegated_to'
+  ) {
+    issues.push({
+      code: 'invalid_agent_can_act_for',
+      message: 'agent#can_act_for must resolve directly to "delegated_to"',
+      line: canActFor.line,
     })
   }
 
@@ -1293,8 +1451,9 @@ export function validateHouseholdModelInvariants(model: ParsedFgaModel): void {
     })
   }
 
-  // Verify hierarchy resource types declare all required read/actuation relations
-  // and that neither `autonomous_reader` nor unprivileged `guest` reaches protected relations.
+  // Verify hierarchy resource types declare all required read/actuation relations,
+  // forbid direct `[agent]` assignments on sensitive/high-risk/actuation relations,
+  // and forbid `autonomous_reader` or `guest` from reaching protected relations.
   for (const resourceTypeName of REQUIRED_HIERARCHY_RESOURCE_TYPES) {
     const typeDef = model.types.get(resourceTypeName)
     if (typeDef === undefined) continue
@@ -1306,6 +1465,24 @@ export function validateHouseholdModelInvariants(model: ParsedFgaModel): void {
           message: `Resource type "${resourceTypeName}" must declare relation "${relName}"`,
         })
       }
+    }
+
+    for (const agentForbiddenRel of AGENT_FORBIDDEN_DIRECT_RELATIONS) {
+      const relDef = typeDef.relations.get(agentForbiddenRel)
+      if (relDef === undefined) continue
+      walkRewrite(relDef.rewrite, (node) => {
+        if (node.kind === 'direct') {
+          for (const restriction of node.restrictions) {
+            if (restriction.targetType === 'agent') {
+              issues.push({
+                code: 'direct_agent_sensitive_grant_forbidden',
+                message: `Relation "${resourceTypeName}#${agentForbiddenRel}" must not directly grant access to "agent" principals (ADR-0004/0008)`,
+                line: relDef.line,
+              })
+            }
+          }
+        }
+      })
     }
 
     for (const protectedRel of PROTECTED_SENSITIVE_RELATIONS) {
@@ -1323,6 +1500,18 @@ export function validateHouseholdModelInvariants(model: ParsedFgaModel): void {
             message: `Protected relation "${resourceTypeName}#${protectedRel}" must never inherit unprivileged "${entry}"`,
           })
         }
+      }
+
+      const reachableDirectTargets = collectReachableDirectTargets(
+        model,
+        resourceTypeName,
+        protectedRel,
+      )
+      if (reachableDirectTargets.has('agent')) {
+        issues.push({
+          code: 'direct_agent_sensitive_grant_forbidden',
+          message: `Protected relation "${resourceTypeName}#${protectedRel}" must never reach a direct "agent" principal grant (ADR-0004/0008)`,
+        })
       }
     }
   }

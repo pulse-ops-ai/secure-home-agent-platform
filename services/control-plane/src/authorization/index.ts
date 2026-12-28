@@ -15,7 +15,9 @@ export {
 } from './authorization.port.js'
 export {
   FGA_CONDITION_PARAM_TYPES,
+  FGA_CONDITION_SCALAR_TYPES,
   FgaModelValidationError,
+  isValidFgaConditionParamType,
   parseFgaModelDsl,
   SUPPORTED_FGA_SCHEMA_VERSION,
   validateFgaModel,
@@ -25,6 +27,7 @@ export {
   type FgaConditionDefinition,
   type FgaConditionExpression,
   type FgaConditionParamType,
+  type FgaConditionScalarType,
   type FgaDirectNode,
   type FgaExclusionNode,
   type FgaIntersectionNode,
@@ -65,6 +68,7 @@ export {
   type HouseholdAuthorizationValidationIssue,
 } from './household-authorization.port.js'
 export {
+  decodeFgaId,
   encodeFgaId,
   fgaAgentRef,
   fgaAreaRef,
@@ -83,6 +87,7 @@ export {
   HOUSEHOLD_MODEL_DSL,
   HOUSEHOLD_MODEL_FGA_PATH,
   parseFgaRef,
+  parseStrictIsoTimestampMs,
   readHouseholdModelFgaFile,
   resolveCapabilityInvocationRelation,
   resolveEffectiveSensitivity,

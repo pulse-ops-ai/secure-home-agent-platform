@@ -39,8 +39,10 @@ export const HOUSEHOLD_MODEL_DSL = `# Canonical Household Relationship Authoriza
 #
 # Invariants:
 # - Distinct principal types: \`user\`, \`service\`, \`agent\` (never collapsed).
-# - Explicit agent delegation (\`agent#delegated_to\` -> \`user\`) and capability
-#   class scoping (\`capability_class#can_invoke_capability\`).
+# - Explicit agent delegation (\`agent#delegated_to\` -> \`user\`) and operation-
+#   scoped capability authorization (\`capability_class#can_invoke_read\`,
+#   \`can_invoke_actuate_safe\`, \`can_invoke_actuate_dangerous\`, unioned as
+#   \`can_invoke_capability\`).
 # - Provider-neutral household resource hierarchy (\`home\` -> \`area\` -> \`device\`
 #   -> \`entity\`) with zero coarse edge/route types and zero public wildcards.
 # - Time-bounded guest and delegated windows enforced via \`not_expired\`
@@ -162,14 +164,93 @@ export function getParsedHouseholdModel(): ParsedFgaModel {
 
 const CONTROL_OR_WHITESPACE_RE = /[\u0000-\u0020\u007f]/
 
+const STRICT_ISO_DATETIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
+}
+
+function daysInMonth(year: number, month: number): number {
+  switch (month) {
+    case 1:
+    case 3:
+    case 5:
+    case 7:
+    case 8:
+    case 10:
+    case 12:
+      return 31
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30
+    case 2:
+      return isLeapYear(year) ? 29 : 28
+    default:
+      return 0
+  }
+}
+
+/**
+ * Strictly parses an RFC 3339 / ISO-8601 UTC or offset datetime into epoch
+ * milliseconds, rejecting JavaScript `Date.parse` calendar rollovers (such as
+ * `2026-02-31T12:00:00Z` or `2026-02-29T12:00:00Z`).
+ */
+export function parseStrictIsoTimestampMs(raw: string): number | undefined {
+  const match = STRICT_ISO_DATETIME_RE.exec(raw)
+  if (match === null) {
+    return undefined
+  }
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const hour = Number(match[4])
+  const minute = Number(match[5])
+  const second = Number(match[6])
+  const fracRaw = match[7]
+  const tzRaw = match[8]
+  const tzSign = match[9]
+  const tzHourRaw = match[10]
+  const tzMinRaw = match[11]
+
+  if (month < 1 || month > 12) return undefined
+  const maxDay = daysInMonth(year, month)
+  if (day < 1 || day > maxDay) return undefined
+  if (hour < 0 || hour > 23) return undefined
+  if (minute < 0 || minute > 59) return undefined
+  if (second < 0 || second > 59) return undefined
+
+  let ms = 0
+  if (fracRaw !== undefined) {
+    ms = Number(fracRaw.slice(0, 3).padEnd(3, '0'))
+  }
+
+  let tzOffsetMs = 0
+  if (tzRaw !== 'Z') {
+    const tzHour = Number(tzHourRaw)
+    const tzMin = Number(tzMinRaw)
+    if (tzHour < 0 || tzHour > 23 || tzMin < 0 || tzMin > 59) {
+      return undefined
+    }
+    const sign = tzSign === '+' ? 1 : -1
+    tzOffsetMs = sign * (tzHour * 60 + tzMin) * 60_000
+  }
+
+  const epochMs = Date.UTC(year, month - 1, day, hour, minute, second, ms) - tzOffsetMs
+  return Number.isFinite(epochMs) ? epochMs : undefined
+}
+
 /**
  * Injective, OpenFGA-safe segment encoder.
  *
- * OpenFGA reserves `:`, `#`, `@`, and whitespace as structural tuple
- * delimiters. Percent-encoding `%`, `:`, `#`, and `@` preserves a 1-to-1
- * collision-free bijection between platform identifiers (e.g.
- * `door:garage-main`, `user:homeowner`) and OpenFGA object/user IDs so two
- * distinct subjects or resources can never alias to the same OpenFGA ref.
+ * OpenFGA reserves `:`, `#`, `@`, `*`, and whitespace as structural tuple
+ * delimiters/wildcards. Percent-encoding `%`, `:`, `#`, `@`, and `*` preserves
+ * a 1-to-1 collision-free bijection between platform identifiers (e.g.
+ * `door:garage-main`, `user:homeowner`, or a literal `*`) and OpenFGA
+ * object/user IDs so two distinct subjects or resources can never alias to the
+ * same OpenFGA ref or spoof a wildcard grant (`user:*`).
  */
 export function encodeFgaId(raw: string): string {
   if (raw.length === 0 || CONTROL_OR_WHITESPACE_RE.test(raw)) {
@@ -186,9 +267,50 @@ export function encodeFgaId(raw: string): string {
       out += '%23'
     } else if (ch === '@') {
       out += '%40'
+    } else if (ch === '*') {
+      out += '%2A'
     } else {
       out += ch
     }
+  }
+  return out
+}
+
+/**
+ * Single-pass exact inverse of `encodeFgaId`.
+ */
+export function decodeFgaId(encoded: string): string {
+  let out = ''
+  for (let i = 0; i < encoded.length; i += 1) {
+    if (encoded[i] === '%' && i + 2 < encoded.length) {
+      const hex = encoded.slice(i + 1, i + 3)
+      if (hex === '25') {
+        out += '%'
+        i += 2
+        continue
+      }
+      if (hex === '3A') {
+        out += ':'
+        i += 2
+        continue
+      }
+      if (hex === '23') {
+        out += '#'
+        i += 2
+        continue
+      }
+      if (hex === '40') {
+        out += '@'
+        i += 2
+        continue
+      }
+      if (hex === '2A') {
+        out += '*'
+        i += 2
+        continue
+      }
+    }
+    out += encoded[i] ?? ''
   }
   return out
 }
@@ -236,15 +358,16 @@ export function fgaCapabilityClassRef(id: string): string {
 export interface ParsedFgaRef {
   readonly type: string
   readonly id: string
+  readonly isWildcard: boolean
   readonly relation?: string
 }
 
 const FGA_TYPE_IDENT_RE = /^[a-z][a-z0-9_]*$/
 
 /**
- * Parses an OpenFGA object or user reference of the form `<type>:<id>` or
- * `<type>:<id>#<relation>` while strictly rejecting malformed or multi-colon
- * identifiers.
+ * Parses an OpenFGA object or user reference of the form `<type>:<id>`,
+ * `<type>:*`, or `<type>:<id>#<relation>` while strictly rejecting malformed,
+ * multi-colon, or embedded-wildcard identifiers.
  */
 export function parseFgaRef(ref: string): ParsedFgaRef {
   if (ref.length === 0 || CONTROL_OR_WHITESPACE_RE.test(ref)) {
@@ -260,12 +383,19 @@ export function parseFgaRef(ref: string): ParsedFgaRef {
   }
 
   const remainder = ref.slice(firstColon + 1)
+  if (remainder === '*') {
+    return Object.freeze({ type, id: '*', isWildcard: true })
+  }
+  if (remainder.includes('*')) {
+    throw new Error(`Malformed OpenFGA reference "${ref}": unescaped "*" is forbidden in id`)
+  }
+
   const hashIndex = remainder.indexOf('#')
   if (hashIndex === -1) {
     if (remainder.length === 0 || remainder.includes('@')) {
       throw new Error(`Malformed OpenFGA reference "${ref}": invalid id`)
     }
-    return Object.freeze({ type, id: remainder })
+    return Object.freeze({ type, id: remainder, isWildcard: false })
   }
 
   if (remainder.indexOf('#', hashIndex + 1) !== -1) {
@@ -276,7 +406,7 @@ export function parseFgaRef(ref: string): ParsedFgaRef {
   if (id.length === 0 || id.includes('@') || !FGA_TYPE_IDENT_RE.test(relation)) {
     throw new Error(`Malformed OpenFGA reference "${ref}": invalid userset format`)
   }
-  return Object.freeze({ type, id, relation })
+  return Object.freeze({ type, id, isWildcard: false, relation })
 }
 
 export type HouseholdOperationKind = 'read' | 'actuate_safe' | 'actuate_dangerous'
@@ -427,12 +557,18 @@ export const HOUSEHOLD_ACTION_CATALOG: ReadonlyMap<string, HouseholdActionSpec> 
 export function resolveEffectiveSensitivity(
   declared: ResourceSensitivityT,
   actionMinimum: ResourceSensitivityT,
-  capabilityClass?: string,
+  capabilityClasses?: string | readonly string[],
 ): ResourceSensitivityT {
   let effective: ResourceSensitivityT =
     SENSITIVITY_LEVEL[declared] >= SENSITIVITY_LEVEL[actionMinimum] ? declared : actionMinimum
-  if (capabilityClass !== undefined) {
-    const floor = CAPABILITY_SENSITIVITY_FLOOR.get(capabilityClass)
+  const classes =
+    capabilityClasses === undefined
+      ? []
+      : typeof capabilityClasses === 'string'
+        ? [capabilityClasses]
+        : capabilityClasses
+  for (const cls of classes) {
+    const floor = CAPABILITY_SENSITIVITY_FLOOR.get(cls)
     if (floor !== undefined && SENSITIVITY_LEVEL[floor] > SENSITIVITY_LEVEL[effective]) {
       effective = floor
     }

@@ -29,7 +29,7 @@ import {
 
 import { type AuditOutcome, type AuditPort } from '../audit/index.js'
 import { CONTROL_PLANE_TOKENS } from '../tokens.js'
-import { HOUSEHOLD_AUTHORIZATION_MODEL_VERSION } from './model.js'
+import { HOUSEHOLD_AUTHORIZATION_MODEL_VERSION, parseStrictIsoTimestampMs } from './model.js'
 
 export const POLICY_DECISION_POINT_DEPENDENCY = 'policy-decision-point' as const
 
@@ -39,6 +39,7 @@ export interface HouseholdAuthorizationValidationIssue {
     | 'prototype_key_forbidden'
     | 'forbidden_payload_field'
     | 'credential_field_forbidden'
+    | 'invalid_principal_identifier'
     | 'invalid_timestamp'
     | 'schema_violation'
   readonly path: string
@@ -73,99 +74,152 @@ const FORBIDDEN_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
   'args',
 ])
 
-const FORBIDDEN_CREDENTIAL_KEYS: ReadonlySet<string> = new Set([
+const FORBIDDEN_CREDENTIAL_TOKENS: ReadonlySet<string> = new Set([
   'token',
+  'tokens',
   'access_token',
+  'accesstoken',
   'refresh_token',
+  'refreshtoken',
   'id_token',
+  'idtoken',
+  'session_token',
+  'sessiontoken',
   'password',
+  'passwd',
+  'pwd',
+  'passphrase',
   'secret',
+  'secrets',
+  'client_secret',
+  'clientsecret',
   'api_key',
   'apikey',
+  'access_key',
+  'accesskey',
   'authorization',
   'cookie',
+  'cookies',
   'private_key',
+  'privatekey',
   'credential',
   'credentials',
+  'bearer',
+  'jwt',
+  'oauth',
 ])
 
+const PRINCIPAL_CONTROL_OR_WHITESPACE_RE = /[\u0000-\u0020\u007f]/
+
 /**
- * Linear-time key normalizer (camelCase / kebab-case -> lower_snake_case)
- * without any polynomial regex backtracking.
+ * Linear-time key normalizer matching `topology/schema.ts` (handles acronyms
+ * such as `APIKey` -> `api_key`, `deviceCommand` -> `device_command`, and
+ * hyphen/space separators without polynomial regex backtracking).
  */
-function normalizeKeyToSnakeCase(key: string): string {
-  let out = ''
-  for (let i = 0; i < key.length; i += 1) {
-    const code = key.charCodeAt(i)
-    if (code === 45 || code === 32) {
-      out += '_'
-    } else if (code >= 65 && code <= 90) {
-      if (i > 0 && out.length > 0 && out[out.length - 1] !== '_') {
-        out += '_'
-      }
-      out += String.fromCharCode(code + 32)
-    } else {
-      out += key[i] ?? ''
+function splitKeyToSnakeCase(key: string): string {
+  const raw = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1_$2')
+    .replace(/[^A-Za-z0-9]+/g, '_')
+    .toLowerCase()
+  let start = 0
+  let end = raw.length
+  while (start < end && raw.charCodeAt(start) === 95) start += 1
+  while (end > start && raw.charCodeAt(end - 1) === 95) end -= 1
+  return raw.slice(start, end)
+}
+
+function isForbiddenCredentialKey(key: string): boolean {
+  const snake = splitKeyToSnakeCase(key)
+  const compact = snake.replace(/_/g, '')
+  if (FORBIDDEN_CREDENTIAL_TOKENS.has(snake) || FORBIDDEN_CREDENTIAL_TOKENS.has(compact)) {
+    return true
+  }
+  const tokens = snake.split('_').filter((part) => part.length > 0)
+  for (const token of tokens) {
+    if (FORBIDDEN_CREDENTIAL_TOKENS.has(token)) {
+      return true
     }
   }
-  return out
+  return false
 }
 
 function inspectRawObject(
   value: unknown,
   path: string,
   issues: HouseholdAuthorizationValidationIssue[],
-  seen: WeakSet<object>,
+  ancestors: WeakSet<object>,
+  verified: WeakSet<object>,
 ): void {
   if (value === null || typeof value !== 'object') {
     return
   }
-  if (seen.has(value)) {
+  if (ancestors.has(value)) {
     issues.push({
       code: 'invalid_request_shape',
-      path,
+      path: path.length === 0 ? '$' : path,
       message: 'Circular reference is not permitted in AuthorizationDecisionRequest',
     })
     return
   }
-  seen.add(value)
-
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      inspectRawObject(value[i], `${path}[${i}]`, issues, seen)
-    }
+  if (verified.has(value)) {
     return
   }
 
-  const record = value as Record<string, unknown>
-  for (const key of Object.keys(record)) {
-    const fieldPath = path.length === 0 ? key : `${path}.${key}`
-    if (PROTOTYPE_KEYS.has(key)) {
-      issues.push({
-        code: 'prototype_key_forbidden',
-        path: fieldPath,
-        message: `Prototype-pollution key "${key}" is forbidden in AuthorizationDecisionRequest`,
-      })
-      continue
+  ancestors.add(value)
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        inspectRawObject(value[i], `${path}[${i}]`, issues, ancestors, verified)
+      }
+      verified.add(value)
+      return
     }
-    const normalized = normalizeKeyToSnakeCase(key)
-    if (FORBIDDEN_CREDENTIAL_KEYS.has(normalized)) {
+
+    const proto: unknown = Object.getPrototypeOf(value)
+    if (proto !== Object.prototype && proto !== null) {
       issues.push({
-        code: 'credential_field_forbidden',
-        path: fieldPath,
-        message: `Credential field "${key}" must never cross the authorization boundary (ADR-0008 §2)`,
+        code: 'invalid_request_shape',
+        path: path.length === 0 ? '$' : path,
+        message: 'Non-plain object prototype is not permitted in AuthorizationDecisionRequest',
       })
-      continue
+      return
     }
-    if (FORBIDDEN_PAYLOAD_KEYS.has(normalized)) {
-      issues.push({
-        code: 'forbidden_payload_field',
-        path: fieldPath,
-        message: `Request body, household payload, or device command field "${key}" must never cross the authorization boundary (ADR-0008 §2)`,
-      })
-      continue
+
+    const record = value as Record<string, unknown>
+    // Inspect ALL own property names (including non-enumerable keys).
+    for (const key of Object.getOwnPropertyNames(record)) {
+      const fieldPath = path.length === 0 ? key : `${path}.${key}`
+      if (PROTOTYPE_KEYS.has(key)) {
+        issues.push({
+          code: 'prototype_key_forbidden',
+          path: fieldPath,
+          message: `Prototype-pollution key "${key}" is forbidden in AuthorizationDecisionRequest`,
+        })
+        continue
+      }
+      if (isForbiddenCredentialKey(key)) {
+        issues.push({
+          code: 'credential_field_forbidden',
+          path: fieldPath,
+          message: `Credential field "${key}" must never cross the authorization boundary (ADR-0008 §2)`,
+        })
+        continue
+      }
+      const normalized = splitKeyToSnakeCase(key)
+      if (FORBIDDEN_PAYLOAD_KEYS.has(normalized)) {
+        issues.push({
+          code: 'forbidden_payload_field',
+          path: fieldPath,
+          message: `Request body, household payload, or device command field "${key}" must never cross the authorization boundary (ADR-0008 §2)`,
+        })
+        continue
+      }
+      inspectRawObject(record[key], fieldPath, issues, ancestors, verified)
     }
-    inspectRawObject(record[key], fieldPath, issues, seen)
+    verified.add(value)
+  } finally {
+    ancestors.delete(value)
   }
 }
 
@@ -208,7 +262,7 @@ export function validateHouseholdAuthorizationRequest(
   }
 
   const preIssues: HouseholdAuthorizationValidationIssue[] = []
-  inspectRawObject(input, '', preIssues, new WeakSet<object>())
+  inspectRawObject(input, '', preIssues, new WeakSet<object>(), new WeakSet<object>())
   if (preIssues.length > 0) {
     throw new HouseholdAuthorizationValidationError(
       `AuthorizationDecisionRequest rejected with ${preIssues.length} structural security violation(s): ${preIssues[0]?.message ?? ''}`,
@@ -231,17 +285,38 @@ export function validateHouseholdAuthorizationRequest(
     )
   }
 
-  const requestedMs = Date.parse(parsed.data.requested_at)
-  if (!Number.isFinite(requestedMs)) {
+  const postIssues: HouseholdAuthorizationValidationIssue[] = []
+  if (PRINCIPAL_CONTROL_OR_WHITESPACE_RE.test(parsed.data.principal.sub)) {
+    postIssues.push({
+      code: 'invalid_principal_identifier',
+      path: 'principal.sub',
+      message: 'principal.sub must not contain whitespace or control characters',
+    })
+  }
+  if (
+    parsed.data.principal.acting.kind === 'delegated' &&
+    PRINCIPAL_CONTROL_OR_WHITESPACE_RE.test(parsed.data.principal.acting.sub)
+  ) {
+    postIssues.push({
+      code: 'invalid_principal_identifier',
+      path: 'principal.acting.sub',
+      message: 'principal.acting.sub must not contain whitespace or control characters',
+    })
+  }
+
+  const requestedMs = parseStrictIsoTimestampMs(parsed.data.requested_at)
+  if (requestedMs === undefined) {
+    postIssues.push({
+      code: 'invalid_timestamp',
+      path: 'requested_at',
+      message: 'requested_at must be a valid calendar-accurate ISO-8601 UTC/offset timestamp',
+    })
+  }
+
+  if (postIssues.length > 0) {
     throw new HouseholdAuthorizationValidationError(
-      'AuthorizationDecisionRequest.requested_at must be a valid finite ISO-8601 timestamp',
-      [
-        {
-          code: 'invalid_timestamp',
-          path: 'requested_at',
-          message: 'requested_at is not a valid finite UTC timestamp',
-        },
-      ],
+      `AuthorizationDecisionRequest failed semantic validation: ${postIssues[0]?.message ?? 'invalid request'}`,
+      postIssues,
     )
   }
 
