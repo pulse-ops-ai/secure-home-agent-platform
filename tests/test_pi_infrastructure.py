@@ -685,9 +685,167 @@ def test_prepare_host_persistent_rollback_and_interruption_safety(tmp_path: Path
     assert rb_status_b["nftables_action"] == "removed_new"
     assert rb_status_b["sshd_action"] == "removed_new"
 
+    # Case C (B1): Genuine SIGTERM after remote-access mutation MUST roll back,
+    # write provenance.incomplete.json, and exit 143 (NEVER exit 0!).
+    root_c = _seed_staging_root(tmp_path / "rollback-sigterm", operator="piop")
+    (root_c / "etc" / "ssh" / "sshd_config.d").mkdir(parents=True)
+    nft_path_c = root_c / "etc" / "nftables.conf"
+    sshd_path_c = root_c / "etc" / "ssh" / "sshd_config.d" / "00-secure-home-hardening.conf"
+    nft_path_c.write_text(orig_nft, encoding="utf-8")
+    nft_path_c.chmod(0o600)
+    sshd_path_c.write_text(orig_sshd, encoding="utf-8")
+    sshd_path_c.chmod(0o640)
+
+    sigterm_res = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root_c),
+        "--harden-ssh",
+        "--confirm-ssh-pubkey-verified",
+        "--operator-user",
+        "piop",
+        "--lan-subnet",
+        "198.51.100.0/24",
+        env_extra={"SECURE_HOME_TEST_SIGNAL_AFTER_REMOTE": "TERM"},
+    )
+    assert sigterm_res.returncode == 143, (
+        f"expected exit 143 on SIGTERM, got {sigterm_res.returncode}: "
+        f"{sigterm_res.stdout}{sigterm_res.stderr}"
+    )
+    assert nft_path_c.read_text(encoding="utf-8") == orig_nft
+    assert sshd_path_c.read_text(encoding="utf-8") == orig_sshd
+    inc_c = json.loads(
+        (root_c / "opt" / "secure-home" / "provenance.incomplete.json").read_text(encoding="utf-8")
+    )
+    assert inc_c["status"] == "FAILED_ROLLED_BACK"
+    assert inc_c["reason"] == "apply_aborted_sigterm_rc_143"
+
+    # Case D (B3): Previously-inactive nftables.service rollback MUST NOT run `nft -f`
+    # (which would flush live Docker chains if Debian default /etc/nftables.conf has
+    # `flush ruleset`); previously-active nftables.service DOES reload `nft -f`.
+    for prior_active, expect_nft_f, expect_live_action in (
+        (False, False, "deleted_secure_home_table_only"),
+        (True, True, "reloaded_prior_active_ruleset"),
+    ):
+        tag = "active" if prior_active else "inactive"
+        rb_root = tmp_path / f"nft-state-{tag}"
+        (rb_root / "etc").mkdir(parents=True)
+        orig_flush = "#!/usr/sbin/nft -f\nflush ruleset\ntable inet filter {}\n"
+        (rb_root / "etc" / "nftables.conf").write_text(orig_flush, encoding="utf-8")
+
+        stub_dir = tmp_path / f"nft-stubs-{tag}"
+        stub_dir.mkdir()
+        nft_log = stub_dir / "nft.log"
+        sc_log = stub_dir / "systemctl.log"
+        stub_nft = stub_dir / "nft"
+        stub_nft.write_text(
+            f'#!/usr/bin/env bash\necho "$*" >> "{nft_log}"\nexit 0\n', encoding="utf-8"
+        )
+        stub_nft.chmod(0o755)
+        stub_sc = stub_dir / "systemctl"
+        active_rc = "0" if prior_active else "3"
+        stub_sc.write_text(
+            f'#!/usr/bin/env bash\necho "$*" >> "{sc_log}"\n'
+            'case "$1" in\n'
+            f"  is-active|is-enabled) exit {active_rc} ;;\n"
+            "  *) exit 0 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        stub_sc.chmod(0o755)
+
+        snap_cmd = (
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'create_remote_access_rollback_snapshot "{rb_root}" 1 0'
+        )
+        snap_res = subprocess.run(
+            ["bash", "-c", snap_cmd],
+            env={
+                **os.environ,
+                "SECURE_HOME_TEST_SNAPSHOT_NFT_STATE": "1",
+                "SYSTEMCTL_BIN": str(stub_sc),
+                "NFT_BIN": str(stub_nft),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert snap_res.returncode == 0, snap_res.stderr
+        rb_dir = Path(snap_res.stdout.strip())
+        # Overwrite /etc/nftables.conf to simulate apply mutation, then run restore script
+        (rb_root / "etc" / "nftables.conf").write_text("# mutated\n", encoding="utf-8")
+        nft_log.write_text("", encoding="utf-8")
+        sc_log.write_text("", encoding="utf-8")
+
+        run_rb = subprocess.run(
+            ["bash", str(rb_dir / "restore-remote-access.sh")],
+            env={
+                **os.environ,
+                "SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE": "1",
+                "SYSTEMCTL_BIN": str(stub_sc),
+                "NFT_BIN": str(stub_nft),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run_rb.returncode == 0, run_rb.stderr
+        assert (rb_root / "etc" / "nftables.conf").read_text(encoding="utf-8") == orig_flush
+        nft_calls = nft_log.read_text(encoding="utf-8")
+        assert "delete table inet secure_home_host" in nft_calls
+        assert ("-f " in nft_calls) is expect_nft_f
+        status_obj = json.loads((rb_dir / "rollback-status.json").read_text(encoding="utf-8"))
+        assert status_obj["nftables_live_action"] == expect_live_action
+        if not prior_active:
+            sc_calls = sc_log.read_text(encoding="utf-8")
+            assert "stop nftables.service" in sc_calls
+            assert "disable nftables.service" in sc_calls
+
+    # Case E (NB6 & NB7): Symlink refusal on rollback dir/marker + FAILED_INCOMPLETE label
+    sym_rb_root = tmp_path / "sym-rb-root"
+    (sym_rb_root / "var" / "lib" / "secure-home").mkdir(parents=True)
+    outside_dir = tmp_path / "outside-rb"
+    outside_dir.mkdir()
+    (sym_rb_root / "var" / "lib" / "secure-home" / "rollback").symlink_to(outside_dir)
+    sym_rb_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'create_remote_access_rollback_snapshot "{sym_rb_root}" 1 0',
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert sym_rb_res.returncode == 1
+    assert "symlink" in sym_rb_res.stderr
+
+    inc_root = tmp_path / "inc-label-root"
+    inc_root.mkdir()
+    inc_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'write_incomplete_provenance_marker "{inc_root}" 1 "service_failed" "none" "0"',
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert inc_res.returncode == 0, inc_res.stderr
+    inc_payload = json.loads(
+        (inc_root / "opt" / "secure-home" / "provenance.incomplete.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert inc_payload["status"] == "FAILED_INCOMPLETE"
+
 
 def test_prepare_host_disable_and_verify_unit_post_check(tmp_path: Path) -> None:
-    """disable_and_verify_unit verifies inactive + masked + port 111 closed and fails closed."""
+    """disable_and_verify_unit enforces mask exit, inactive, masked state, & port 111 closed."""
 
     def _make_stubs(
         sub: str,
@@ -695,6 +853,7 @@ def test_prepare_host_disable_and_verify_unit_post_check(tmp_path: Path) -> None
         is_active: str,
         is_enabled: str,
         port_111_open: bool,
+        mask_rc: int = 0,
     ) -> tuple[Path, Path]:
         d = tmp_path / sub
         d.mkdir(parents=True)
@@ -703,7 +862,8 @@ def test_prepare_host_disable_and_verify_unit_post_check(tmp_path: Path) -> None
             "#!/usr/bin/env bash\n"
             'case "$1" in\n'
             '  list-unit-files) echo "rpcbind.service enabled" ;;\n'
-            "  disable|mask) exit 0 ;;\n"
+            "  disable) exit 0 ;;\n"
+            f"  mask) exit {mask_rc} ;;\n"
             f'  is-active) echo "{is_active}"; '
             f'[ "{is_active}" = "active" ] && exit 0 || exit 3 ;;\n'
             f'  is-enabled) echo "{is_enabled}"; exit 0 ;;\n'
@@ -718,10 +878,14 @@ def test_prepare_host_disable_and_verify_unit_post_check(tmp_path: Path) -> None
         ss.chmod(0o755)
         return sc, ss
 
-    def _invoke(
+    def _invoke_unit(
         sc: Path, ss: Path, unit: str = "rpcbind.service"
     ) -> subprocess.CompletedProcess[str]:
-        cmd = f'source "{DEPLOY_PI / "prepare-host.sh"}" && disable_and_verify_unit "{unit}"'
+        # Run inside `if !` to mirror live main() call context (catches B2 `set -e` pitfall!).
+        cmd = (
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'if ! disable_and_verify_unit "{unit}"; then exit 1; fi'
+        )
         return subprocess.run(
             ["bash", "-c", cmd],
             env={**os.environ, "SYSTEMCTL_BIN": str(sc), "SS_BIN": str(ss)},
@@ -730,31 +894,59 @@ def test_prepare_host_disable_and_verify_unit_post_check(tmp_path: Path) -> None
             check=False,
         )
 
+    def _invoke_port_111(ss: Path) -> subprocess.CompletedProcess[str]:
+        cmd = (
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            "if ! verify_port_111_closed; then exit 1; fi"
+        )
+        return subprocess.run(
+            ["bash", "-c", cmd],
+            env={**os.environ, "SS_BIN": str(ss)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
     # 1. Compliant: inactive + masked + port 111 closed -> PASS (exit 0)
     sc_ok, ss_ok = _make_stubs("ok", is_active="inactive", is_enabled="masked", port_111_open=False)
-    res_ok = _invoke(sc_ok, ss_ok)
+    res_ok = _invoke_unit(sc_ok, ss_ok)
     assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
     assert "verified inactive" in res_ok.stdout
+    assert _invoke_port_111(ss_ok).returncode == 0
 
-    # 2. Still active after disable/mask -> FAIL CLOSED (exit 1)
+    # 2. B2: Failed `systemctl mask` inside `if !` MUST FAIL CLOSED (exit 1)
+    sc_mf, ss_mf = _make_stubs(
+        "maskfail", is_active="inactive", is_enabled="masked", port_111_open=False, mask_rc=1
+    )
+    assert _invoke_unit(sc_mf, ss_mf).returncode == 1
+
+    # 3. B2: Unmasked `disabled` state after mask on a present unit MUST FAIL CLOSED (exit 1)
+    sc_dis, ss_dis = _make_stubs(
+        "unmasked-dis", is_active="inactive", is_enabled="disabled", port_111_open=False
+    )
+    res_dis = _invoke_unit(sc_dis, ss_dis)
+    assert res_dis.returncode == 1
+    assert "expected masked" in res_dis.stderr
+
+    # 4. Still active after disable/mask -> FAIL CLOSED (exit 1)
     sc_act, ss_act = _make_stubs(
         "act", is_active="active", is_enabled="masked", port_111_open=False
     )
-    res_act = _invoke(sc_act, ss_act)
+    res_act = _invoke_unit(sc_act, ss_act)
     assert res_act.returncode == 1
     assert "still 'active'" in res_act.stderr
 
-    # 3. Still enabled (mask failed/ignored) -> FAIL CLOSED (exit 1)
+    # 5. Still enabled -> FAIL CLOSED (exit 1)
     sc_en, ss_en = _make_stubs(
         "en", is_active="inactive", is_enabled="enabled", port_111_open=False
     )
-    res_en = _invoke(sc_en, ss_en)
+    res_en = _invoke_unit(sc_en, ss_en)
     assert res_en.returncode == 1
     assert "enabled state is 'enabled'" in res_en.stderr
 
-    # 4. Port 111 still listening after masking rpcbind -> FAIL CLOSED (exit 1)
-    sc_p, ss_p = _make_stubs("p111", is_active="inactive", is_enabled="masked", port_111_open=True)
-    res_p = _invoke(sc_p, ss_p)
+    # 6. NB5: Port 111 still listening after masking both rpcbind units -> FAIL CLOSED (exit 1)
+    _, ss_p = _make_stubs("p111", is_active="inactive", is_enabled="masked", port_111_open=True)
+    res_p = _invoke_port_111(ss_p)
     assert res_p.returncode == 1
     assert "port 111 (rpcbind) is still listening" in res_p.stderr
 
@@ -1190,8 +1382,8 @@ def test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restor
 
     out_dir = tmp_path / "out"
 
-    # B1: Reject malicious --name values (traversal, slash, leading dot/dash, embedded ..)
-    for bad_name in ("../escape", "sub/dir", ".hidden", "-flag", "bad..name"):
+    # B1 & NB8: Reject malicious --name values (traversal, slash, leading dot/dash, .., newline)
+    for bad_name in ("../escape", "sub/dir", ".hidden", "-flag", "bad..name", "good\n../evil"):
         bad_res = _run_bash(
             DEPLOY_PI / "backup-verify.sh",
             "--mode",
@@ -1596,16 +1788,37 @@ def test_pi_infrastructure_documentation_links_and_canonical_root() -> None:
         openspec_dir / "tasks.md",
         openspec_dir / "specs" / "pi-reproducible-infrastructure" / "spec.md",
     )
-    link_re = re.compile(r"\]\(([^)#]+)(?:#[^)]*)?\)")
+    link_re = re.compile(r"\]\(([^)#]+)(?:#([^)]*))?\)")
+
+    def _heading_slugs(md_path: Path) -> set[str]:
+        slugs: set[str] = set()
+        for line in md_path.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
+            if not m:
+                continue
+            raw_h = m.group(1).lower()
+            cleaned = re.sub(r"[^a-z0-9\s-]", "", raw_h)
+            slug = cleaned.strip().replace(" ", "-")
+            slugs.add(slug)
+        return slugs
+
+    slug_cache: dict[Path, set[str]] = {}
     missing: list[str] = []
     for doc in docs:
         text = doc.read_text(encoding="utf-8")
         for match in link_re.finditer(text):
             target = match.group(1)
+            anchor = match.group(2)
             if target.startswith(("http://", "https://", "mailto:")):
                 continue
             resolved = (doc.parent / target).resolve()
             if not resolved.exists():
                 missing.append(f"{doc.relative_to(REPO_ROOT)} -> {target}")
+                continue
+            if anchor and resolved.is_file() and resolved.suffix == ".md":
+                if resolved not in slug_cache:
+                    slug_cache[resolved] = _heading_slugs(resolved)
+                if anchor not in slug_cache[resolved]:
+                    missing.append(f"{doc.relative_to(REPO_ROOT)} -> {target}#{anchor}")
 
-    assert missing == [], f"broken documentation links: {missing}"
+    assert missing == [], f"broken documentation links or anchors: {missing}"

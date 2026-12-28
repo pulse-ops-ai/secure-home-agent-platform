@@ -164,7 +164,7 @@ case "$CIPHER" in
     ;;
 esac
 
-if ! printf '%s' "$BACKUP_NAME" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'; then
+if [[ ! "$BACKUP_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
   printf 'Invalid --name %s (must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$)\n' "$BACKUP_NAME" >&2
   exit 2
 fi

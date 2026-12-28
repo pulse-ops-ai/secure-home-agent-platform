@@ -1,10 +1,10 @@
 # Runbook: Raspberry Pi 5 deployment, secrets, logging, and recovery baseline
 
 Defines the deterministic Debian 13 (`trixie`) ARM64 host-hardening baseline,
-service-account and filesystem layout, operator-side Bitwarden Secrets Manager
-(`bws`) credential boundary, bounded Docker/journald logging limits,
-configuration provenance, backup/rebuild procedures, RPO/RTO targets, and
-power-loss recovery drills for the household control-plane host.
+service-account and filesystem layout, operator-side 1Password (preferred) /
+Bitwarden Secrets Manager (`bws`) credential boundary, bounded Docker/journald
+logging limits, configuration provenance, backup/rebuild procedures, RPO/RTO
+targets, and power-loss recovery drills for the household control-plane host.
 
 > **Status: baseline documentation and reviewable templates ONLY — NOT YET
 > AUTHORIZED FOR LIVE DEPLOYMENT.**
@@ -41,9 +41,10 @@ power-loss recovery drills for the household control-plane host.
     WAN-down lifecycle, idempotent operator scripts (`prepare-host.sh`,
     `validate-config.sh`, `check-drift.sh`, `backup-verify.sh`), and the
     replacement-NVMe rebuild checklist.
-  - This runbook owns the host-hardening baseline, operator-side `bws` secret
-    boundary, bounded logging limits, RPO/RTO targets, and power-loss recovery
-    drills paired with [`deploy/pi/`](../../deploy/pi/README.md).
+  - This runbook owns the host-hardening baseline, operator-side 1Password
+    (preferred) / `bws` secret boundary, bounded logging limits, RPO/RTO
+    targets, and power-loss recovery drills paired with
+    [`deploy/pi/`](../../deploy/pi/README.md).
 
 ---
 
@@ -530,34 +531,36 @@ ADR-0026 are accepted and live deployment is authorized.
 ```mermaid
 flowchart LR
     OP["Human operator (online workstation or ephemeral SSH session)"]
-    BWS["Bitwarden Secrets Manager (bws vault of record)"]
+    VAULT["Operator Vault: 1Password (preferred, op CLI) or Bitwarden (bws compatible)"]
 
-    subgraph PI["Raspberry Pi 5 (zero runtime WAN or bws dependency)"]
+    subgraph PI["Raspberry Pi 5 (zero runtime WAN or vault CLI dependency)"]
         TMPFS["/run/secure-home/secrets (tmpfs, mode 0700, noswap/noexec/nosuid/nodev)"]
         FILE["0400 file owned by secure-home UID/GID (atomic temp + rename)"]
         SVC["Future credential-holding container (read-only mount /run/secrets/*)"]
         RUN["Future B4 household agent sandboxes and runner-control"]
     end
 
-    OP -->|"1. Short-lived bws session (zero stdout, unset token after)"| BWS
+    OP -->|"1. Short-lived op / bws session (zero stdout, unset token after)"| VAULT
     OP -->|"2. Atomic 0400 write into tmpfs (never .env or Compose env)"| TMPFS
     TMPFS --> FILE
     FILE -->|"3. Docker Compose secrets: read-only mount"| SVC
-    RUN -.->|"BLOCKED: zero secret mount, zero BWS_ACCESS_TOKEN"| TMPFS
+    RUN -.->|"BLOCKED: zero secret mount, zero vault tokens"| TMPFS
 ```
 
 ### 5.1 Atomic operator-side materialization pattern (zero stdout, atomic swap)
 
-The preferred path runs `bws` on the operator's trusted workstation and streams
-raw secret bytes over SSH stdin into a remote `sudo bash -c '...'` atomic writer
-on the Pi so `BWS_ACCESS_TOKEN` never enters the Pi's memory.
+The preferred path runs **1Password (`op read`)** (aligned with `solar-pi`;
+Bitwarden `bws` remains supported as an optional ADR-0025 compatible path) on
+the operator's trusted workstation and streams raw secret bytes over SSH stdin
+into a remote `sudo bash -c '...'` atomic writer on the Pi so neither
+`OP_SERVICE_ACCOUNT_TOKEN` nor `BWS_ACCESS_TOKEN` ever enters the Pi's memory.
 
-> **Important stdin rule:** Never combine a pipe (`bws | jq | ssh ...`) with a
-> heredoc (`<<'REMOTE'`) on the same `ssh` command — the heredoc replaces the
-> pipe as `ssh`'s stdin and writes zero secret bytes. Pass the remote writer
-> command via `-c '...'` so `ssh` stdin carries **only** the secret bytes, and
-> use `jq -j` (not `jq -r`) for raw bearer credentials so no trailing newline is
-> appended.
+> **Important stdin rule:** Never combine a pipe (`op read ... | ssh ...` or
+> `bws | jq | ssh ...`) with a heredoc (`<<'REMOTE'`) on the same `ssh` command
+> — the heredoc replaces the pipe as `ssh`'s stdin and writes zero secret bytes.
+> Pass the remote writer command via `-c '...'` so `ssh` stdin carries **only**
+> the secret bytes, and use `op read --no-newline` / `jq -j` for raw bearer
+> credentials so no trailing newline is appended.
 
 Allowed target filenames in `/run/secure-home/secrets`:
 
@@ -572,12 +575,6 @@ Allowed target filenames in `/run/secure-home/secrets`:
 set -euo pipefail
 set +x
 umask 077
-
-# Read BWS_ACCESS_TOKEN interactively without terminal echo (never in shell history):
-read -r -s -p "BWS machine access token: " BWS_ACCESS_TOKEN
-printf '\n'
-export BWS_ACCESS_TOKEN
-trap 'unset BWS_ACCESS_TOKEN' EXIT
 
 # Portable helper: validates target filename locally and passes the remote atomic
 # writer via `sudo bash -ceu "..." _ <name>` (POSIX /bin/sh-safe, zero stdin
@@ -613,17 +610,23 @@ push_secret() {
   " _ '"$target_name"
 }
 
-# 1. Raw bearer credential (ha_read_token or openfga_client_key) — jq -j avoids trailing newline:
-bws secret get "<BWS_HA_READ_UUID>" | jq -j '.value' | push_secret "ha_read_token"
-bws secret get "<BWS_OPENFGA_KEY_UUID>" | jq -j '.value' | push_secret "openfga_client_key"
-
-# 2. Native OpenFGA Viper config (/etc/openfga/config.yaml) — JSON is valid YAML 1.2
-#    and jq safely escapes key material without echoing secret bytes to argv or stdout:
-bws secret get "<BWS_OPENFGA_KEY_UUID>" \
-  | jq '{authn: {method: "preshared", preshared: {keys: [.value]}}}' \
+# Option A (PREFERRED — 1Password CLI `op`, aligned with solar-pi):
+# Sign in interactively on your operator workstation (`eval "$(op signin)"`), never on the Pi.
+op read --no-newline "op://<VAULT>/<HA_READ_ITEM>/credential" | push_secret "ha_read_token"
+op read --no-newline "op://<VAULT>/<OPENFGA_KEY_ITEM>/credential" | push_secret "openfga_client_key"
+op read --no-newline "op://<VAULT>/<OPENFGA_KEY_ITEM>/credential" \
+  | jq -Rs '{authn: {method: "preshared", preshared: {keys: [.]}}}' \
   | push_secret "openfga_authn_config.yaml"
 
-unset BWS_ACCESS_TOKEN
+# Option B (COMPATIBLE ADR-0025 OPTION — Bitwarden Secrets Manager `bws`):
+# read -r -s -p "BWS machine access token: " BWS_ACCESS_TOKEN; printf '\n'
+# export BWS_ACCESS_TOKEN; trap 'unset BWS_ACCESS_TOKEN' EXIT
+# bws secret get "<BWS_HA_READ_UUID>" | jq -j '.value' | push_secret "ha_read_token"
+# bws secret get "<BWS_OPENFGA_KEY_UUID>" | jq -j '.value' | push_secret "openfga_client_key"
+# bws secret get "<BWS_OPENFGA_KEY_UUID>" \
+#   | jq '{authn: {method: "preshared", preshared: {keys: [.value]}}}' \
+#   | push_secret "openfga_authn_config.yaml"
+# unset BWS_ACCESS_TOKEN
 ```
 
 Verify permissions on the Pi without ever printing file contents:

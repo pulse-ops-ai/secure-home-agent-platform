@@ -39,8 +39,9 @@ procedures for the Debian 13 (`trixie`) ARM64 Raspberry Pi 5 control-plane host.
     verification (for development machines, not required on a clean production
     runtime Pi).
   - [`pi-deployment-baseline.md`](pi-deployment-baseline.md) — security
-    hardening invariants, `bws` operator-side secret materialization, RPO/RTO
-    targets, and host-level / full-stack drill checklists.
+    hardening invariants, operator-side 1Password (preferred) / `bws` secret
+    materialization, RPO/RTO targets, and host-level / full-stack drill
+    checklists.
   - [`deploy/pi/README.md`](../../deploy/pi/README.md) — canonical template
     inventory, resource ceilings, and failure modes.
 
@@ -378,8 +379,9 @@ sudo bash deploy/pi/check-drift.sh
    ([`pi-deployment-baseline.md` §7.3](pi-deployment-baseline.md#73-explicit-rpo-and-rto-expectations)):
    audit any outage window preceding NVMe loss, prune expired guest tuples, and
    re-apply any unshipped local revocations before bringing traffic online.
-3. **Re-materialize `/run/secure-home/secrets/*` (`0400`)** from `bws` or
-   offline LAN recovery ([`pi-deployment-baseline.md` §5](pi-deployment-baseline.md#5-bitwarden-secrets-manager-bws-operator-retrieval-boundary)),
+3. **Re-materialize `/run/secure-home/secrets/*` (`0400`)** from 1Password
+   (preferred) / `bws` or offline LAN recovery
+   ([`pi-deployment-baseline.md` §5](pi-deployment-baseline.md#5-operator-credential-vault-boundary-1password-preferred-bws-compatible)),
    confirm `openfga migrate` and `(store_id, authorization_model_id)` pin parity,
    and record post-recovery verification results.
 
@@ -451,7 +453,7 @@ and restore `/boot/firmware/cmdline.txt.bak` if `--enable-memory-cgroup` was use
 
 - [`INDEX.md`](INDEX.md) — Operational runbooks index
 - [`pi-bootstrap.md`](pi-bootstrap.md) — Developer checkout & workspace toolchain bootstrap
-- [`pi-deployment-baseline.md`](pi-deployment-baseline.md) — Host hardening, `bws` secret boundary, RPO/RTO targets, and power-loss drills
+- [`pi-deployment-baseline.md`](pi-deployment-baseline.md) — Host hardening, operator-side 1Password (preferred) / `bws` secret boundary, RPO/RTO targets, and power-loss drills
 - [`deploy/pi/README.md`](../../deploy/pi/README.md) — Template inventory, resource caps, and operator scripts
 - [`deploy/AGENTS.md`](../../deploy/AGENTS.md) — Deployment asset boundaries (no live execution by coding agents, no Kubernetes)
 - [ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md) — Hybrid-home deployment profile and local-first availability

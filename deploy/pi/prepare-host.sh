@@ -65,7 +65,7 @@ disable_and_verify_unit() {
   fi
 
   "$systemctl_cmd" disable --now "$unit" || true
-  "$systemctl_cmd" mask "$unit"
+  "$systemctl_cmd" mask "$unit" || return 1
 
   local active_state enabled_state
   active_state="$("$systemctl_cmd" is-active "$unit" 2>/dev/null || true)"
@@ -78,24 +78,26 @@ disable_and_verify_unit() {
 
   enabled_state="$("$systemctl_cmd" is-enabled "$unit" 2>/dev/null || true)"
   case "$enabled_state" in
-    masked|masked-runtime|disabled|not-found)
+    masked|masked-runtime|not-found)
       ;;
     *)
-      log_err "Post-disable verification FAILED: ${unit} enabled state is '${enabled_state:-unknown}' (expected masked or disabled)"
+      log_err "Post-disable verification FAILED: ${unit} enabled state is '${enabled_state:-unknown}' (expected masked)"
       return 1
       ;;
   esac
 
-  if [ "$unit" = "rpcbind.service" ] || [ "$unit" = "rpcbind.socket" ]; then
-    if command -v "$ss_cmd" >/dev/null 2>&1; then
-      if "$ss_cmd" -tuln 2>/dev/null | grep -qE '[:.]111[[:space:]]'; then
-        log_err "Post-disable verification FAILED: port 111 (rpcbind) is still listening after masking ${unit}"
-        return 1
-      fi
+  log_info "Disabled, masked, and verified inactive: ${unit} (active=${active_state:-inactive}, enabled=${enabled_state})"
+  return 0
+}
+
+verify_port_111_closed() {
+  local ss_cmd="${SS_BIN:-ss}"
+  if command -v "$ss_cmd" >/dev/null 2>&1; then
+    if "$ss_cmd" -tuln 2>/dev/null | grep -qE '[:.]111[[:space:]]'; then
+      log_err "Post-disable verification FAILED: port 111 (rpcbind) is still listening after masking rpcbind.socket and rpcbind.service"
+      return 1
     fi
   fi
-
-  log_info "Disabled, masked, and verified inactive: ${unit} (active=${active_state:-inactive}, enabled=${enabled_state})"
   return 0
 }
 
@@ -114,12 +116,20 @@ create_remote_access_rollback_snapshot() {
   else
     rollback_base="/var/lib/secure-home/rollback"
   fi
+  if [ -L "$rollback_base" ] || [ -L "$(dirname "$rollback_base")" ]; then
+    log_err "Refusing to create rollback snapshot through symlink: ${rollback_base}"
+    return 1
+  fi
   mkdir -p "$rollback_base"
   chmod 0700 "$rollback_base"
 
   local ts rollback_dir
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
   rollback_dir="${rollback_base}/${ts}-$$"
+  if [ -L "$rollback_dir" ]; then
+    log_err "Refusing symlink at rollback dir: ${rollback_dir}"
+    return 1
+  fi
   mkdir -p "$rollback_dir"
   chmod 0700 "$rollback_dir"
 
@@ -140,9 +150,22 @@ create_remote_access_rollback_snapshot() {
     : > "${rollback_dir}/nftables.conf.absent"
   fi
 
-  # Snapshot prior live kernel nftables ruleset when live
-  if [ "$staging_mode" -eq 0 ] && command -v nft >/dev/null 2>&1; then
-    nft list ruleset > "${rollback_dir}/nftables.ruleset.orig" 2>/dev/null || true
+  # Snapshot prior live nftables.service state & kernel ruleset (never wipe live
+  # Docker chains on rollback if nftables.service was previously inactive!)
+  local systemctl_cmd="${SYSTEMCTL_BIN:-systemctl}"
+  local nft_cmd="${NFT_BIN:-nft}"
+  if [ "$staging_mode" -eq 0 ] || [ "${SECURE_HOME_TEST_SNAPSHOT_NFT_STATE:-0}" = "1" ]; then
+    if command -v "$systemctl_cmd" >/dev/null 2>&1; then
+      if "$systemctl_cmd" is-active --quiet nftables.service 2>/dev/null; then
+        : > "${rollback_dir}/nftables.service.was_active"
+      fi
+      if "$systemctl_cmd" is-enabled --quiet nftables.service 2>/dev/null; then
+        : > "${rollback_dir}/nftables.service.was_enabled"
+      fi
+    fi
+    if command -v "$nft_cmd" >/dev/null 2>&1; then
+      "$nft_cmd" list ruleset > "${rollback_dir}/nftables.ruleset.orig" 2>/dev/null || true
+    fi
   fi
 
   # Snapshot prior sshd drop-in when --harden-ssh is opted in
@@ -205,13 +228,30 @@ elif [ -f "${{ROLLBACK_DIR}}/nftables.conf.absent" ]; then
   nft_action="removed_new"
 fi
 
-# 2. Restore live nftables kernel state (live host only)
-if [ "$STAGING_MODE" = "0" ] && command -v nft >/dev/null 2>&1; then
-  nft delete table inet secure_home_host 2>/dev/null || true
-  if [ "$nft_action" = "restored_original" ] && [ -s "$NFT_PATH" ]; then
-    nft -f "$NFT_PATH" || true
-  elif [ "$nft_action" = "removed_new" ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now nftables.service 2>/dev/null || true
+# 2. Restore live nftables kernel state (live host only; or unit-test stub harness)
+#    CRITICAL: Only execute `nft -f "$NFT_PATH"` when nftables.service was previously
+#    ACTIVE — Debian's default /etc/nftables.conf begins with `flush ruleset`, which
+#    would wipe live Docker iptables-nft chains if loaded when nftables was inactive!
+NFT_CMD="${{NFT_BIN:-nft}}"
+SYSTEMCTL_CMD="${{SYSTEMCTL_BIN:-systemctl}}"
+nft_live_action="skipped_staging"
+if [ "$STAGING_MODE" = "0" ] || [ "${{SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE:-0}}" = "1" ]; then
+  if command -v "$NFT_CMD" >/dev/null 2>&1; then
+    "$NFT_CMD" delete table inet secure_home_host 2>/dev/null || true
+    if [ -f "${{ROLLBACK_DIR}}/nftables.service.was_active" ] && [ "$nft_action" = "restored_original" ] && [ -s "$NFT_PATH" ]; then
+      "$NFT_CMD" -f "$NFT_PATH" || true
+      nft_live_action="reloaded_prior_active_ruleset"
+    else
+      nft_live_action="deleted_secure_home_table_only"
+      if command -v "$SYSTEMCTL_CMD" >/dev/null 2>&1; then
+        if [ ! -f "${{ROLLBACK_DIR}}/nftables.service.was_active" ]; then
+          "$SYSTEMCTL_CMD" stop nftables.service 2>/dev/null || true
+        fi
+        if [ ! -f "${{ROLLBACK_DIR}}/nftables.service.was_enabled" ]; then
+          "$SYSTEMCTL_CMD" disable nftables.service 2>/dev/null || true
+        fi
+      fi
+    fi
   fi
 fi
 
@@ -231,7 +271,7 @@ if [ "$HARDEN_SSH" = "1" ]; then
   fi
   if [ "$STAGING_MODE" = "0" ] && command -v sshd >/dev/null 2>&1; then
     if sshd -t 2>/dev/null; then
-      systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+      "$SYSTEMCTL_CMD" reload ssh 2>/dev/null || "$SYSTEMCTL_CMD" reload sshd 2>/dev/null || true
     fi
   fi
 fi
@@ -243,6 +283,7 @@ cat > "${{ROLLBACK_DIR}}/rollback-status.json" <<JSON
   "restored_at_utc": "${{restored_at}}",
   "staging_mode": $([ "$STAGING_MODE" = "1" ] && echo true || echo false),
   "nftables_action": "${{nft_action}}",
+  "nftables_live_action": "${{nft_live_action}}",
   "sshd_action": "${{sshd_action}}",
   "exit_code": 0
 }}
@@ -254,6 +295,10 @@ script_path.write_text(content, encoding="utf-8")
 os.chmod(script_path, 0o700)
 PY
 
+  if [ -L "${rollback_base}/LATEST" ]; then
+    log_err "Refusing symlink at ${rollback_base}/LATEST"
+    return 1
+  fi
   printf '%s\n' "$rollback_dir" > "${rollback_base}/LATEST"
   chmod 0644 "${rollback_base}/LATEST"
   printf '%s' "$rollback_dir"
@@ -265,6 +310,7 @@ write_incomplete_provenance_marker() {
   local reason="$3"
   local rollback_dir="$4"
   local rollback_rc="$5"
+  local explicit_status="${6:-}"
 
   local marker_path
   if [ "$staging_mode" -eq 1 ]; then
@@ -272,18 +318,36 @@ write_incomplete_provenance_marker() {
   else
     marker_path="/opt/secure-home/provenance.incomplete.json"
   fi
+  if [ -L "$marker_path" ] || [ -L "$(dirname "$marker_path")" ]; then
+    log_err "Refusing to write incomplete provenance marker through symlink: ${marker_path}"
+    return 1
+  fi
   mkdir -p "$(dirname "$marker_path")"
-  python3 - "$marker_path" "$reason" "$rollback_dir" "$rollback_rc" "$staging_mode" <<'PY'
+  python3 - "$marker_path" "$reason" "$rollback_dir" "$rollback_rc" "$staging_mode" "$explicit_status" <<'PY'
 import datetime, json, os, sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
+if path.is_symlink():
+    sys.exit(1)
+rollback_dir = sys.argv[3]
+rollback_rc = int(sys.argv[4])
+explicit_status = sys.argv[6]
+if explicit_status:
+    status = explicit_status
+elif rollback_dir in ("", "none"):
+    status = "FAILED_INCOMPLETE"
+elif rollback_rc == 0:
+    status = "FAILED_ROLLED_BACK"
+else:
+    status = "FAILED_ROLLBACK_ERROR"
+
 payload = {
     "schema_version": "1.0.0",
-    "status": "FAILED_ROLLED_BACK" if sys.argv[4] == "0" else "FAILED_ROLLBACK_ERROR",
+    "status": status,
     "reason": sys.argv[2],
-    "rollback_dir": sys.argv[3],
-    "rollback_exit_code": int(sys.argv[4]),
+    "rollback_dir": rollback_dir,
+    "rollback_exit_code": rollback_rc,
     "staging_mode": sys.argv[5] == "1",
     "failed_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
@@ -653,18 +717,22 @@ PY
   }
 
   on_apply_abort() {
-    local abort_rc=$?
+    local abort_rc="${1:-$?}"
+    local abort_source="${2:-err}"
     trap - ERR INT TERM
+    if [ -z "$abort_rc" ] || [ "$abort_rc" -eq 0 ]; then
+      abort_rc=1
+    fi
     if [ "$remote_mutation_active" -eq 1 ] && [ -n "$rollback_script" ] && [ -x "$rollback_script" ]; then
-      log_warn "Interrupted or failed during remote-access apply (rc=${abort_rc}); invoking rollback: ${rollback_script}"
+      log_warn "Interrupted or failed during remote-access apply (${abort_source}, rc=${abort_rc}); invoking rollback: ${rollback_script}"
       local rb_rc=0
       "$rollback_script" || rb_rc=$?
-      write_incomplete_provenance_marker "$target_root" "$staging_mode" "apply_aborted_rc_${abort_rc}" "$rollback_dir" "$rb_rc"
+      write_incomplete_provenance_marker "$target_root" "$staging_mode" "apply_aborted_${abort_source}_rc_${abort_rc}" "$rollback_dir" "$rb_rc"
     elif [ "$mode" = "apply" ]; then
-      write_incomplete_provenance_marker "$target_root" "$staging_mode" "apply_aborted_rc_${abort_rc}" "${rollback_dir:-none}" "0"
+      write_incomplete_provenance_marker "$target_root" "$staging_mode" "apply_aborted_${abort_source}_rc_${abort_rc}" "none" "0" "FAILED_INCOMPLETE"
     fi
     cleanup_temp_files
-    exit "${abort_rc:-1}"
+    exit "$abort_rc"
   }
 
   trap cleanup_temp_files EXIT
@@ -767,9 +835,13 @@ PY
     fi
 
     remote_mutation_active=1
-    trap on_apply_abort ERR INT TERM
+    trap 'on_apply_abort "$?" "err"' ERR
+    trap 'on_apply_abort 130 "sigint"' INT
+    trap 'on_apply_abort 143 "sigterm"' TERM
   elif [ "$mode" = "apply" ]; then
-    trap on_apply_abort ERR INT TERM
+    trap 'on_apply_abort "$?" "err"' ERR
+    trap 'on_apply_abort 130 "sigint"' INT
+    trap 'on_apply_abort 143 "sigterm"' TERM
   fi
 
   # -------------------------------------------------------------------------
@@ -1091,10 +1163,16 @@ if cmdline_path.is_file():
 else:
     print(f"  [INFO]      {cmdline_rel} not present under target root (skipped cmdline update)")
 
-# Optional offline-staging-only failure injection AFTER remote-access mutations to prove ERR trap rollback.
-if is_apply and is_staging and os.environ.get("SECURE_HOME_TEST_FAIL_AFTER_REMOTE") == "1":
-    print("  [TEST]      Simulated mid-apply interruption after remote-access mutation", file=sys.stderr)
-    sys.exit(99)
+# Optional offline-staging-only failure/signal injection AFTER remote-access mutations to prove trap rollback.
+if is_apply and is_staging:
+    if os.environ.get("SECURE_HOME_TEST_FAIL_AFTER_REMOTE") == "1":
+        print("  [TEST]      Simulated mid-apply error after remote-access mutation", file=sys.stderr)
+        sys.exit(99)
+    if os.environ.get("SECURE_HOME_TEST_SIGNAL_AFTER_REMOTE") == "TERM":
+        import signal
+        print("  [TEST]      Simulated mid-apply SIGTERM after remote-access mutation", file=sys.stderr)
+        os.kill(os.getppid(), signal.SIGTERM)
+        sys.exit(0)
 
 # 6. Non-secret provenance manifest (/opt/secure-home/provenance.json)
 prov_path = map_path("/opt/secure-home/provenance.json")
@@ -1233,6 +1311,10 @@ PY
       service_verify_failed=1
     fi
   done
+  # Verify port 111 is closed AFTER both rpcbind.socket and rpcbind.service are masked.
+  if ! verify_port_111_closed; then
+    service_verify_failed=1
+  fi
 
   # Recommended opt-in hardening (USB serial dongle safety) — only after confirming zero dependencies
   if [ "$disable_modem_manager" -eq 1 ]; then
@@ -1268,7 +1350,7 @@ PY
 
   if [ "$service_verify_failed" -ne 0 ]; then
     log_err "One or more targeted host services failed post-disable verification."
-    write_incomplete_provenance_marker "$target_root" "$staging_mode" "service_disable_verification_failed" "${rollback_dir:-none}" "0"
+    write_incomplete_provenance_marker "$target_root" "$staging_mode" "service_disable_verification_failed" "none" "0" "FAILED_INCOMPLETE"
     remote_mutation_active=0
     trap - ERR INT TERM
     exit 1
