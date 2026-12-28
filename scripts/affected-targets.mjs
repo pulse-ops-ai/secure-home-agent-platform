@@ -81,6 +81,15 @@ const TS_FANOUT_PREFIXES = [
 const PY_FANOUT = ['pyproject.toml', 'uv.lock', '.github/workflows/checks.yml']
 
 /**
+ * Non-member paths (such as versioned execution profiles) whose changes must
+ * trigger conformance verification on their owning workspace package and all
+ * transitive dependents.
+ */
+const EXTRA_TARGET_PREFIXES = [
+  { prefix: 'profiles/household/home-status/', target: '@secure-home/agent-home-status' },
+]
+
+/**
  * Dependency fields that make one member a dependent of another. All four
  * count: a peer or optional dependency is still an edge in the graph, and
  * missing an edge means a required check is silently skipped.
@@ -96,6 +105,7 @@ function discoverTypescriptTargets(ROOT) {
     'packages',
     'agents',
     'agents/adapters/coding',
+    'agents/implementations/typescript',
   ]
   const targets = new Map() // name -> { name, dir, deps: Set<string> }
 
@@ -204,6 +214,19 @@ export function computeAffected(changedFiles, root = DEFAULT_ROOT) {
       for (const dep of dependentsOf(best.name, targets)) {
         if (!selected.has(dep)) reason.dependents.push(`${best.name} → ${dep}`)
         selected.add(dep)
+      }
+    }
+
+    // Non-member artifacts owned by a workspace package (e.g. versioned
+    // execution profiles verified by their agent's conformance suite).
+    for (const mapping of EXTRA_TARGET_PREFIXES) {
+      if (file.startsWith(mapping.prefix) && targets.has(mapping.target)) {
+        selected.add(mapping.target)
+        reason.direct.push(`${file} → ${mapping.target}`)
+        for (const dep of dependentsOf(mapping.target, targets)) {
+          if (!selected.has(dep)) reason.dependents.push(`${mapping.target} → ${dep}`)
+          selected.add(dep)
+        }
       }
     }
   }

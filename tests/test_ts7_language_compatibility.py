@@ -98,6 +98,7 @@ MEMBER_GLOBS = (
     "packages",
     "agents",
     "agents/adapters/coding",
+    "agents/implementations/typescript",
 )
 DEPLOYABLE_ROOTS = frozenset({"services", "apps"})
 RUNTIME_DEP_FIELDS = ("dependencies", "peerDependencies", "optionalDependencies")

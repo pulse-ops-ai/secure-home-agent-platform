@@ -3,14 +3,13 @@
 Execution profiles for the **household runner class** — runs that observe and
 propose actions on the house.
 
-> **Status: empty.** No profile exists. This directory holds only this README.
-
-> **Blocked:** no household profile may grant a sensitive capability until agent
-> delegation is modelled
-> ([ADR-0004](../../docs/decisions/ADR-0004-treat-agents-as-clients.md) is
-> accepted, but the model is not built) and
-> [U1](../../docs/architecture/unresolved-decisions.md#u1) is resolved — it is
-> not. Until then, household profiles are limited to observation.
+> **Status: read-only offline conformance profile landed (`home-status/v1.0.0.json`).**
+> [`home-status/`](home-status/) carries the first versioned, read-only `R0`
+> household execution profile (`household-home-status@1.0.0`, Issue #37)
+> granting strictly `garage.getDoorState` (`household.garage.read`) with an
+> offline placeholder `runtime.image_digest`. Live sandboxed execution remains
+> blocked on L9 / #57, U2 / #7, and U4 / #9, and no profile here grants
+> actuation or high-risk capabilities while `U1-U11` remain open.
 
 ## What a household profile grants
 

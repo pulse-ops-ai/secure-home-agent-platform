@@ -193,6 +193,7 @@ def _pnpm_members() -> list[Path]:
         "packages",
         "agents",
         "agents/adapters/coding",
+        "agents/implementations/typescript",
     ):
         root = REPO_ROOT / glob
         if not root.is_dir():

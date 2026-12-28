@@ -97,8 +97,13 @@ export const LAYERS = {
   'agents/adapters/coding/claude-code': 3,
   'agents/adapters/coding/copilot-cli': 3,
 
-  // 5 — composes infrastructure into a worker runtime.
+  // 5 — composes infrastructure into a worker runtime or household agent
+  // implementation sitting strictly above @secure-home/agent-sdk (4) and
+  // strictly below testing (6) and deployables (99).
   'packages/worker-base': 5,
+  // 5 — offline deterministic read-only home-status agent (Issue #37): consumes
+  // contracts (1), errors (2), and agent-sdk (4) strictly inward.
+  'agents/implementations/typescript/home-status': 5,
 
   // 6 — test helpers may reach anything below them.
   'packages/testing': 6,
@@ -149,6 +154,7 @@ export const MEMBER_GLOBS = [
   'packages',
   'agents',
   'agents/adapters/coding',
+  'agents/implementations/typescript',
 ]
 
 /** The taxonomy root a member path sits under. */

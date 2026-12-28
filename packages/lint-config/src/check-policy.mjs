@@ -37,6 +37,11 @@ export const ROLE_PROJECTION = [
   { prefix: 'services/', role: 'service', why: 'a deployable composition root' },
   { prefix: 'apps/', role: 'application', why: 'a human-facing application' },
   { prefix: 'agents/adapters/coding/', role: 'library', why: 'a reusable adapter library' },
+  {
+    prefix: 'agents/implementations/typescript/',
+    role: 'library',
+    why: 'a reusable household agent implementation library',
+  },
   { prefix: 'packages/', role: 'library', why: 'a reusable library' },
 ]
 
@@ -65,6 +70,7 @@ export const MEMBER_GLOBS = [
   'apps',
   'agents',
   'agents/adapters/coding',
+  'agents/implementations/typescript',
 ]
 
 export function members(repoRoot = REPO_ROOT) {

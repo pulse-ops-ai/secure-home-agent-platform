@@ -64,6 +64,7 @@ describe('member assignment drift', () => {
     member(root, 'services/control-plane')
     member(root, 'apps/web')
     member(root, 'agents/adapters/coding/claude-code')
+    member(root, 'agents/implementations/typescript/home-status')
     expect(problems(root)).toEqual([])
   })
 
@@ -202,6 +203,7 @@ describe('the projection is a rule, not a list', () => {
     ['services/brand-new', 'service'],
     ['apps/brand-new', 'application'],
     ['agents/adapters/coding/brand-new', 'library'],
+    ['agents/implementations/typescript/brand-new', 'library'],
   ])('covers %s the day it appears', (rel, role) => {
     expect((expectedRoleFor(rel) as { role: string }).role).toBe(role)
   })

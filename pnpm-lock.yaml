@@ -129,6 +129,37 @@ importers:
         specifier: 'catalog:'
         version: 4.1.10(@types/node@24.10.1)(vite@8.2.0(@types/node@24.10.1)(yaml@2.9.0))
 
+  agents/implementations/typescript/home-status:
+    dependencies:
+      '@secure-home/agent-sdk':
+        specifier: workspace:*
+        version: link:../../../../packages/agent-sdk
+      '@secure-home/contracts':
+        specifier: workspace:*
+        version: link:../../../../packages/contracts
+      '@secure-home/errors':
+        specifier: workspace:*
+        version: link:../../../../packages/errors
+    devDependencies:
+      '@secure-home/lint-config':
+        specifier: workspace:*
+        version: link:../../../../packages/lint-config
+      '@secure-home/testing':
+        specifier: workspace:*
+        version: link:../../../../packages/testing
+      '@secure-home/tsconfig':
+        specifier: workspace:*
+        version: link:../../../../packages/tsconfig
+      '@types/node':
+        specifier: 'catalog:'
+        version: 24.10.1
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+      vitest:
+        specifier: 'catalog:'
+        version: 4.1.10(@types/node@24.10.1)(vite@8.2.0(@types/node@24.10.1)(yaml@2.9.0))
+
   apps/web:
     devDependencies:
       '@secure-home/lint-config':
@@ -534,6 +565,9 @@ importers:
         specifier: 'catalog:'
         version: 4.4.3
     devDependencies:
+      '@secure-home/agent-home-status':
+        specifier: workspace:*
+        version: link:../../agents/implementations/typescript/home-status
       '@secure-home/agent-sdk':
         specifier: workspace:*
         version: link:../../packages/agent-sdk
