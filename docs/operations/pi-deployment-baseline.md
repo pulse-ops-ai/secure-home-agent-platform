@@ -56,7 +56,7 @@ verified with [`deploy/pi/verify-host-readiness.sh`](../../deploy/pi/verify-host
 |---|---|---|
 | **Reference hostname** | `home-agent-pi` | Reference unit only; templates are hostname-agnostic |
 | **Hardware** | Raspberry Pi 5 Model B Rev 1.1 (`aarch64`, 4 cores) | Target `linux/arm64` control-plane host ([ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md)) |
-| **Memory & swap** | `7.9 GiB` RAM (`~7.3 GiB` available at idle); `zram0` (`2 GiB`) + `loop0` (`2 GiB`) swap | Container memory limits must preserve `>= 2 GiB` OS/page-cache headroom |
+| **Memory & swap** | `7.9 GiB` RAM (`~7.3 GiB` available at idle); `zram0` (`2 GiB`) + `loop0` (`2 GiB`) swap | Container memory limits must preserve `>= 2 GiB` OS/page-cache headroom; active `loop0` NVMe swap makes `noswap` mandatory on `/run/secure-home/secrets` (`tmpfs`, supported by Linux `6.12`) |
 | **Storage** | `238.5 GiB` Samsung NVMe (`MZ9LQ256HBJD-00BVL`), `ext4`, `noatime`, `~212 GiB` free | Single consumer NVMe — authoritative durable history stays on the VPS ([ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md)) |
 | **OS & kernel** | Debian GNU/Linux 13.2 (`trixie`), Linux `6.12.47+rpt-rpi-2712` (`aarch64`) | Matches repository ARM64 target |
 | **Logging & clock** | Persistent `/var/log/journal`; `systemd-timesyncd` active & synced | Persistent logs require explicit disk caps (`SystemMaxUse`) |
@@ -171,7 +171,7 @@ id -g secure-home
 | `/var/lib/secure-home/audit-buffer` | NVMe (`ext4`) | `secure-home:secure-home` | `0700` | Local bounded audit spool during `vps_down` / `wan_down` ([ADR-0009](../decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md)) |
 | `/var/lib/secure-home/backups` | NVMe (`ext4`) | `root:root` | `0700` | Short-lived staging directory for encrypted off-Pi export archives prior to VPS transfer |
 | `/run/secure-home` | `tmpfs` (`/run`) | `root:secure-home` | `0750` | Ephemeral runtime parent directory |
-| `/run/secure-home/secrets` | Dedicated `tmpfs` | `secure-home:secure-home` | `0700` | RAM-backed secret mount holding individual `0400` credential files (`noexec,nosuid,nodev,size=4m`) |
+| `/run/secure-home/secrets` | Dedicated `tmpfs` | `secure-home:secure-home` | `0700` | RAM-backed secret mount holding individual `0400` credential files (`noswap,noexec,nosuid,nodev,size=4m`) |
 
 Create the persistent directories idempotently:
 
@@ -188,7 +188,9 @@ sudo install -d -o root -g root -m 0700 /var/lib/secure-home/backups
 
 Configure a dedicated, size-bounded `tmpfs` mount via `systemd-tmpfiles` and a
 systemd `.mount` unit so `/run/secure-home/secrets` is recreated automatically on
-every boot with strict `0700` permissions and zero swap/exec exposure:
+every boot with strict `0700` permissions and `noswap,noexec,nosuid,nodev`
+(`noswap` is supported on Linux `6.12` and prevents secret bytes from paging out
+to the active `2 GiB` `loop0` swap file on NVMe):
 
 ```sh
 sudo tee /etc/tmpfiles.d/secure-home.conf >/dev/null <<'EOF'
@@ -202,7 +204,7 @@ SECURE_HOME_GID="$(id -g secure-home)"
 
 sudo tee '/etc/systemd/system/run-secure\x2dhome-secrets.mount' >/dev/null <<EOF
 [Unit]
-Description=Ephemeral tmpfs for secure-home 0400 secret files
+Description=Ephemeral noswap tmpfs for secure-home 0400 secret files
 DefaultDependencies=no
 Before=local-fs.target docker.service
 
@@ -210,7 +212,7 @@ Before=local-fs.target docker.service
 What=tmpfs
 Where=/run/secure-home/secrets
 Type=tmpfs
-Options=mode=0700,uid=${SECURE_HOME_UID},gid=${SECURE_HOME_GID},size=4m,noexec,nosuid,nodev
+Options=mode=0700,uid=${SECURE_HOME_UID},gid=${SECURE_HOME_GID},size=4m,noswap,noexec,nosuid,nodev
 
 [Install]
 WantedBy=local-fs.target
@@ -218,13 +220,14 @@ EOF
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now 'run-secure\x2dhome-secrets.mount'
-findmnt -o TARGET,FSTYPE,OPTIONS /run/secure-home/secrets
+findmnt -o TARGET,FSTYPE,OPTIONS --mountpoint /run/secure-home/secrets
 ```
 
-#### Explicit trade-off: pure RAM `tmpfs` vs. unattended cold-boot secret staging
+#### Explicit trade-off: pure RAM `tmpfs` (`noswap`) vs. unattended cold-boot secret staging
 
-Because `/run/secure-home/secrets` lives strictly in RAM (`tmpfs`), a power loss
-or cold reboot clears all `0400` credential files:
+Because `/run/secure-home/secrets` lives strictly in non-swappable RAM
+(`tmpfs` with `noswap`), a power loss or cold reboot clears all `0400`
+credential files and prevents secret pages from spilling to `loop0` NVMe swap:
 
 - **Default baseline posture (strict ephemeral `tmpfs`):** Zero plaintext
   secret bytes ever touch the Pi NVMe. After a power loss or cold reboot,
@@ -287,12 +290,13 @@ sudo nft -c -f /etc/nftables.conf
 # 4. Arm an automatic 120-second rollback timer if applying over remote SSH:
 sudo systemd-run --unit=nft-rollback --on-active=120s /usr/sbin/nft delete table inet secure_home_host
 
-# 5. Apply and enable on boot:
+# 5. Apply ruleset immediately (rollback timer protects remote SSH):
 sudo nft -f /etc/nftables.conf
-sudo systemctl enable nftables.service
 
-# 6. Open a SECOND SSH session to verify connectivity, then cancel the rollback timer:
+# 6. Open a SECOND SSH session to verify connectivity, cancel the rollback timer,
+#    and activate nftables.service so the unit is immediately active and persists across reboot:
 sudo systemctl stop nft-rollback.timer 2>/dev/null || true
+sudo systemctl enable --now nftables.service
 sudo nft list table inet secure_home_host
 ```
 
@@ -302,15 +306,26 @@ Inspect Docker's complementary `DOCKER-USER` chain whenever Docker is running:
 sudo nft list chain ip filter DOCKER-USER 2>/dev/null || true
 ```
 
-### 4.2 SSH hardening (pubkey-only)
+### 4.2 SSH hardening (pubkey-only, OpenSSH first-match-wins)
+
+OpenSSH evaluates `Include /etc/ssh/sshd_config.d/*.conf` using
+**first-match-wins** precedence: the *first* matching directive wins, so a late
+file such as `99-*` can be silently overridden by an earlier drop-in (for
+example, `50-cloud-init.conf` setting `PasswordAuthentication yes`). Always name
+the hardening drop-in `00-secure-home-hardening.conf` and inspect existing
+drop-ins for conflicting directives before reloading.
 
 Confirm your SSH public key works in a fresh session **before** disabling
 password authentication:
 
 ```sh
+# Inspect existing drop-ins for conflicting PasswordAuthentication / PermitRootLogin entries:
+sudo grep -rnEi '^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication|PermitRootLogin)' \
+  /etc/ssh/sshd_config.d/ /etc/ssh/sshd_config 2>/dev/null || true
+
 # Replace <OPERATOR_USER> with your non-root operator account (never secure-home).
-sudo tee /etc/ssh/sshd_config.d/99-secure-home-hardening.conf >/dev/null <<'EOF'
-# Hardened SSH drop-in for Raspberry Pi 5 control-plane host.
+sudo tee /etc/ssh/sshd_config.d/00-secure-home-hardening.conf >/dev/null <<'EOF'
+# Hardened SSH drop-in (00-* wins under OpenSSH first-match-wins precedence).
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -326,7 +341,7 @@ ClientAliveCountMax 2
 # AllowUsers <OPERATOR_USER>
 EOF
 
-sudo chmod 0644 /etc/ssh/sshd_config.d/99-secure-home-hardening.conf
+sudo chmod 0644 /etc/ssh/sshd_config.d/00-secure-home-hardening.conf
 sudo sshd -t
 sudo systemctl reload ssh
 sudo sshd -T | grep -E '^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin|pubkeyauthentication|authenticationmethods) '
@@ -456,7 +471,7 @@ flowchart LR
     BWS["Bitwarden Secrets Manager (bws vault of record)"]
 
     subgraph PI["Raspberry Pi 5 (zero runtime WAN or bws dependency)"]
-        TMPFS["/run/secure-home/secrets (tmpfs, mode 0700, noexec/nosuid/nodev)"]
+        TMPFS["/run/secure-home/secrets (tmpfs, mode 0700, noswap/noexec/nosuid/nodev)"]
         FILE["0400 file owned by secure-home UID/GID (atomic temp + rename)"]
         SVC["Future credential-holding container (read-only mount /run/secrets/*)"]
         RUN["Future B4 household agent sandboxes and runner-control"]
@@ -472,13 +487,27 @@ flowchart LR
 ### 5.1 Atomic operator-side materialization pattern (zero stdout, atomic swap)
 
 The preferred path runs `bws` on the operator's trusted workstation and streams
-the raw value over SSH into a root-invoked atomic writer on the Pi so
-`BWS_ACCESS_TOKEN` never even enters the Pi's memory:
+raw secret bytes over SSH stdin into a remote `sudo bash -c '...'` atomic writer
+on the Pi so `BWS_ACCESS_TOKEN` never enters the Pi's memory.
+
+> **Important stdin rule:** Never combine a pipe (`bws | jq | ssh ...`) with a
+> heredoc (`<<'REMOTE'`) on the same `ssh` command — the heredoc replaces the
+> pipe as `ssh`'s stdin and writes zero secret bytes. Pass the remote writer
+> command via `-c '...'` so `ssh` stdin carries **only** the secret bytes, and
+> use `jq -j` (not `jq -r`) for raw bearer credentials so no trailing newline is
+> appended.
+
+Allowed target filenames in `/run/secure-home/secrets`:
+
+- `ha_read_token` — raw Home Assistant LLAT mounted at `/run/secrets/ha_read_token` in `control-plane` (post-ADR-0025).
+- `openfga_client_key` — raw OpenFGA bearer key mounted at `/run/secrets/openfga_client_key` in `control-plane` (post-ADR-0026).
+- `openfga_authn_config.yaml` — native OpenFGA Viper configuration file mounted at `/etc/openfga/config.yaml` inside distroless `openfga/openfga` (which has no `_FILE` env var; declares `authn.method: preshared` and `authn.preshared.keys`, post-ADR-0026).
 
 ```sh
 # Run on the OPERATOR WORKSTATION (replace placeholders only after ADR-0025/0026
 # acceptance and explicit deployment authorization).
 # Disables command tracing and sets restrictive umask.
+set -euo pipefail
 set +x
 umask 077
 
@@ -488,32 +517,49 @@ printf '\n'
 export BWS_ACCESS_TOKEN
 trap 'unset BWS_ACCESS_TOKEN' EXIT
 
-# Fetch a single secret UUID via bws -> jq -> SSH stdin -> atomic 0400 write on Pi.
-# Secret bytes NEVER touch stdout, argv, or NVMe disk.
-bws secret get "<BWS_SECRET_UUID>" \
-  | jq -r '.value' \
-  | ssh "<OPERATOR_USER>@<PI_HOST>" 'sudo bash -s -- "<TARGET_SECRET_NAME>"' <<'REMOTE'
-set -euo pipefail
-set +x
-umask 077
-NAME="$1"
-case "$NAME" in
-  ha_read_token|openfga_preshared_keys) ;;
-  *) echo "Refusing unexpected secret filename" >&2; exit 2 ;;
-esac
-DIR="/run/secure-home/secrets"
-test -d "$DIR"
-test "$(findmnt -no FSTYPE -T "$DIR")" = "tmpfs"
-TMP="$(mktemp "${DIR}/.${NAME}.tmp.XXXXXX")"
-trap 'rm -f "$TMP"' EXIT
-cat > "$TMP"
-test -s "$TMP"
-chown secure-home:secure-home "$TMP"
-chmod 0400 "$TMP"
-sync "$TMP"
-mv -f "$TMP" "${DIR}/${NAME}"
-trap - EXIT
-REMOTE
+# Portable helper: validates target filename locally and passes the remote atomic
+# writer via `sudo bash -ceu "..." _ <name>` (POSIX /bin/sh-safe, zero stdin
+# collision with ssh, and rejects non-tmpfs or non-noswap targets).
+push_secret() {
+  local target_name="$1"
+  case "$target_name" in
+    ha_read_token|openfga_client_key|openfga_authn_config.yaml) ;;
+    *) echo "Refusing unexpected secret filename" >&2; return 2 ;;
+  esac
+  ssh "<OPERATOR_USER>@<PI_HOST>" 'sudo bash -ceu "
+    set -o pipefail; set +x; umask 077
+    NAME=\$1
+    case \$NAME in
+      ha_read_token|openfga_client_key|openfga_authn_config.yaml) ;;
+      *) echo Refusing_unexpected_secret_filename >&2; exit 2 ;;
+    esac
+    DIR=/run/secure-home/secrets
+    test -d \"\$DIR\"
+    MNT=\$(findmnt -no FSTYPE,OPTIONS --mountpoint \"\$DIR\")
+    read -r FS OPTS <<< \"\$MNT\"
+    test \"\$FS\" = tmpfs
+    case ,\$OPTS, in *,noswap,*) ;; *) echo Missing_noswap_mount_option >&2; exit 2 ;; esac
+    TMP=\$(mktemp \"\${DIR}/.\${NAME}.tmp.XXXXXX\")
+    trap \"rm -f \\\"\$TMP\\\"\" EXIT
+    cat > \"\$TMP\"
+    test -s \"\$TMP\"
+    chown secure-home:secure-home \"\$TMP\"
+    chmod 0400 \"\$TMP\"
+    sync \"\$TMP\"
+    mv -f \"\$TMP\" \"\${DIR}/\${NAME}\"
+    trap - EXIT
+  " _ '"$target_name"
+}
+
+# 1. Raw bearer credential (ha_read_token or openfga_client_key) — jq -j avoids trailing newline:
+bws secret get "<BWS_HA_READ_UUID>" | jq -j '.value' | push_secret "ha_read_token"
+bws secret get "<BWS_OPENFGA_KEY_UUID>" | jq -j '.value' | push_secret "openfga_client_key"
+
+# 2. Native OpenFGA Viper config (/etc/openfga/config.yaml) — JSON is valid YAML 1.2
+#    and jq safely escapes key material without echoing secret bytes to argv or stdout:
+bws secret get "<BWS_OPENFGA_KEY_UUID>" \
+  | jq '{authn: {method: "preshared", preshared: {keys: [.value]}}}' \
+  | push_secret "openfga_authn_config.yaml"
 
 unset BWS_ACCESS_TOKEN
 ```
@@ -524,6 +570,20 @@ Verify permissions on the Pi without ever printing file contents:
 sudo stat -c '%a %U:%G %s bytes %n' /run/secure-home/secrets/*
 # Expect mode 400, owner secure-home:secure-home, non-zero byte count
 ```
+
+#### Standalone Docker Compose `secrets:` caveats (permissions & rotation)
+
+1. **Host permissions are authoritative:** In standalone (non-Swarm) Docker
+   Compose, file-based `secrets:` are bind mounts and the Compose `mode: 0400`
+   field is advisory. Access control is enforced by the host file's `0400`
+   permissions and `secure-home:secure-home` (`SECURE_HOME_UID:SECURE_HOME_GID`)
+   ownership set by the atomic writer above.
+2. **Inode pinning on single-file bind mounts:** Binding a single file pins the
+   original host inode inside the running container. Because `mv -f` atomically
+   swaps in a new inode, rotating a secret requires recreating or restarting the
+   consuming container (once authorized, e.g. `docker compose up -d --force-recreate <service>`)
+   so it opens the new inode — unless the service mounts the parent read-only
+   secret directory instead of individual files.
 
 ### 5.2 Offline-LAN emergency recovery when WAN / `bws` is unreachable
 
@@ -555,7 +615,10 @@ during a fault loop and freeze SQLite writes. Both layers are capped explicitly.
 Install [`deploy/pi/docker-daemon.json`](../../deploy/pi/docker-daemon.json)
 (validates `json-file` `10m` × `5` compressed log caps, `live-restore: true`,
 `no-new-privileges: true`, `icc: false`, `userland-proxy: false`, and `nofile`
-ulimits while leaving Docker 29.7.1's `overlayfs` snapshotter intact):
+ulimits while leaving Docker 29.7.1's `overlayfs` snapshotter intact). Note that
+with `"userland-proxy": false`, Docker routes loopback-published ports such as
+`127.0.0.1:3000:3000` via kernel netfilter and `route_localnet=1`, which serves
+IPv4 `127.0.0.1` only (not IPv6 `[::1]`):
 
 ```sh
 python3 -m json.tool deploy/pi/docker-daemon.json >/dev/null
@@ -603,7 +666,7 @@ whenever baseline host configs or authorized service manifests change:
 - Exact Git commit SHA of `secure-home-agent-platform`
 - SHA-256 digests of installed host configs (`/etc/docker/daemon.json`,
   `/etc/systemd/journald.conf.d/99-secure-home.conf`, `/etc/nftables.conf`,
-  `/etc/ssh/sshd_config.d/99-secure-home-hardening.conf`)
+  `/etc/ssh/sshd_config.d/00-secure-home-hardening.conf`)
 - Exact immutable `linux/arm64` OCI image digests (`@sha256:...` — never
   floating tags, per [`deploy/AGENTS.md`](../../deploy/AGENTS.md))
 - Pinned OpenFGA `(store_id, authorization_model_id)` ↔ `policy_model_version`
@@ -616,7 +679,7 @@ sudo sha256sum \
   /etc/docker/daemon.json \
   /etc/systemd/journald.conf.d/99-secure-home.conf \
   /etc/nftables.conf \
-  /etc/ssh/sshd_config.d/99-secure-home-hardening.conf
+  /etc/ssh/sshd_config.d/00-secure-home-hardening.conf
 ```
 
 ### 7.2 Authoritative state classification & backup boundary
@@ -688,7 +751,8 @@ any household service is ever authorized to launch:
    sudo nft list table inet secure_home_host
    sudo ss -tulnp
    journalctl --disk-usage
-   findmnt -o TARGET,FSTYPE,OPTIONS / /run/secure-home/secrets
+   findmnt -o TARGET,FSTYPE,OPTIONS --mountpoint /
+   findmnt -o TARGET,FSTYPE,OPTIONS --mountpoint /run/secure-home/secrets
    ```
 
 2. **Execute graceful reboot test:**
@@ -706,7 +770,7 @@ any household service is ever authorized to launch:
      - `docker.service` active with `/etc/docker/daemon.json` settings applied;
      - `systemd-timesyncd` synchronized;
      - `/var/log/journal` persisted across reboot and bounded by `SystemMaxUse=512M`;
-     - `/run/secure-home/secrets` mounted as `tmpfs` (`0700`) and **empty** (proving zero plaintext secrets survived reboot).
+     - `/run/secure-home/secrets` mounted as a dedicated `tmpfs` (`0700`, `noswap,noexec,nosuid,nodev`) and **empty** (proving zero plaintext secrets survived reboot).
 4. **Execute controlled hard power-loss test (non-production validation window):**
    - Disconnect power cleanly at the PSU/UPS outlet for 15 seconds, then restore
      power.
@@ -793,7 +857,7 @@ sudo systemctl disable --now nftables.service
 sudo rm -f /etc/nftables.conf
 
 # Remove SSH hardening drop-in (only if rolling back a test host)
-sudo rm -f /etc/ssh/sshd_config.d/99-secure-home-hardening.conf
+sudo rm -f /etc/ssh/sshd_config.d/00-secure-home-hardening.conf
 sudo sshd -t && sudo systemctl reload ssh
 
 # Remove Docker daemon and journald drop-ins

@@ -17,6 +17,9 @@
 
 set -uo pipefail
 
+# Ensure standard sbin locations are searchable even when invoked without sudo.
+export PATH="/usr/sbin:/sbin:${PATH}"
+
 PASSES=0
 WARNINGS=0
 FAILURES=0
@@ -186,14 +189,20 @@ try:
 except Exception as exc:
     print(f"PARSE_ERR:{exc}")
     sys.exit(0)
+if not isinstance(cfg, dict):
+    print("PARSE_ERR:root JSON value must be an object")
+    sys.exit(0)
 issues = []
 if cfg.get("log-driver") != "json-file":
     issues.append("log-driver!=json-file")
-log_opts = cfg.get("log-opts") or {}
-if not log_opts.get("max-size"):
-    issues.append("missing log-opts.max-size")
-if not log_opts.get("max-file"):
-    issues.append("missing log-opts.max-file")
+log_opts = cfg.get("log-opts")
+if not isinstance(log_opts, dict):
+    issues.append("log-opts must be an object")
+else:
+    if not log_opts.get("max-size"):
+        issues.append("missing log-opts.max-size")
+    if not log_opts.get("max-file"):
+        issues.append("missing log-opts.max-file")
 if cfg.get("live-restore") is not True:
     issues.append("live-restore!=true")
 if cfg.get("no-new-privileges") is not True:
@@ -212,6 +221,9 @@ PY
         ;;
       ISSUES:*)
         fail "${DAEMON_JSON} missing hardening settings: ${daemon_check#ISSUES:}"
+        ;;
+      *)
+        fail "${DAEMON_JSON} validation failed unexpectedly (${daemon_check:-empty output})"
         ;;
     esac
   else
@@ -233,11 +245,24 @@ else
   fail "/var/log/journal is missing"
 fi
 
-if grep -rqE '^[[:space:]]*SystemMaxUse[[:space:]]*=' /etc/systemd/journald.conf.d/ /etc/systemd/journald.conf 2>/dev/null; then
-  max_use="$(grep -rhE '^[[:space:]]*SystemMaxUse[[:space:]]*=' /etc/systemd/journald.conf.d/ /etc/systemd/journald.conf 2>/dev/null | tail -n 1)"
-  pass "journald SystemMaxUse is configured (${max_use})"
+journald_cfg=""
+if command -v systemd-analyze >/dev/null 2>&1; then
+  journald_cfg="$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null || echo '')"
+fi
+
+if [ -n "$journald_cfg" ]; then
+  effective_max_use="$(printf '%s\n' "$journald_cfg" \
+    | awk -F= '/^[[:space:]]*SystemMaxUse[[:space:]]*=/ {v=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); last=v} END {print last}')"
 else
-  fail "No journald SystemMaxUse cap found in /etc/systemd/journald.conf.d/ (install deploy/pi/journald-secure-home.conf)"
+  effective_max_use="$(grep -rhE '^[[:space:]]*SystemMaxUse[[:space:]]*=' \
+    /etc/systemd/journald.conf /etc/systemd/journald.conf.d/*.conf 2>/dev/null \
+    | awk -F= '{v=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); last=v} END {print last}')"
+fi
+
+if [ -n "$effective_max_use" ]; then
+  pass "journald effective SystemMaxUse is configured (${effective_max_use})"
+else
+  fail "No non-empty effective journald SystemMaxUse cap found (install deploy/pi/journald-secure-home.conf)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -269,22 +294,24 @@ else
 fi
 
 if [ "$(id -u)" -eq 0 ] && command -v nft >/dev/null 2>&1; then
-  if nft list ruleset 2>/dev/null | grep -qE 'hook input .*policy drop'; then
+  live_ruleset="$(nft list ruleset 2>/dev/null || echo '')"
+  if printf '%s\n' "$live_ruleset" | grep -qE 'hook input .*policy drop'; then
     pass "Live kernel nftables ruleset enforces input policy drop"
   else
     fail "Live kernel nftables ruleset does NOT enforce input policy drop"
   fi
-  if nft list ruleset 2>/dev/null | grep -qE '(docker_user_guard|chain DOCKER-USER)'; then
-    pass "Live kernel nftables ruleset includes Docker forward/DOCKER-USER guard"
+  # Match chain docker_user_guard specifically (Docker's empty default DOCKER-USER must NOT satisfy this check).
+  if printf '%s\n' "$live_ruleset" | grep -qE 'chain[[:space:]]+docker_user_guard\b'; then
+    pass "Live kernel nftables ruleset includes chain docker_user_guard"
   else
-    warn "No docker_user_guard or DOCKER-USER chain detected in live ruleset"
+    fail "Live kernel nftables ruleset is missing chain docker_user_guard (install deploy/pi/nftables-home-pi.conf)"
   fi
 else
   warn "Run with sudo to verify live kernel nftables ruleset (skipping privileged netfilter read)"
 fi
 
 # ---------------------------------------------------------------------------
-# 7. SSH Hardening (Pubkey-Only)
+# 7. SSH Hardening (Pubkey-Only; OpenSSH first-match-wins)
 # ---------------------------------------------------------------------------
 
 section "7. SSH Hardening"
@@ -314,11 +341,14 @@ if [ -n "$sshd_effective" ]; then
     fail "sshd effective PubkeyAuthentication is ${pubkey_auth:-unknown} (expected yes)"
   fi
 else
-  warn "Run with sudo to inspect effective sshd -T configuration; checking drop-in files read-only"
-  if grep -rqiE '^[[:space:]]*PasswordAuthentication[[:space:]]+no' /etc/ssh/sshd_config.d/ /etc/ssh/sshd_config 2>/dev/null; then
-    pass "Found PasswordAuthentication no in sshd configuration files"
+  # Non-root fallback: flag any conflicting PasswordAuthentication yes and NEVER
+  # report PASS without effective sshd -T verification (OpenSSH is first-match-wins).
+  if grep -rqiE '^[[:space:]]*PasswordAuthentication[[:space:]]+yes\b' /etc/ssh/sshd_config.d/ /etc/ssh/sshd_config 2>/dev/null; then
+    fail "Found active 'PasswordAuthentication yes' in /etc/ssh/sshd_config* (OpenSSH is first-match-wins; use 00-secure-home-hardening.conf and verify via sudo sshd -T)"
+  elif grep -rqiE '^[[:space:]]*PasswordAuthentication[[:space:]]+no\b' /etc/ssh/sshd_config.d/ /etc/ssh/sshd_config 2>/dev/null; then
+    warn "Found 'PasswordAuthentication no' in sshd files, but run with sudo to confirm effective sshd -T posture"
   else
-    fail "PasswordAuthentication no not found in /etc/ssh/sshd_config*"
+    fail "PasswordAuthentication no not found in /etc/ssh/sshd_config* (and sudo sshd -T was unavailable)"
   fi
 fi
 
@@ -402,7 +432,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 10. Service User, Directory Layout & tmpfs Secret Boundary
+# 10. Service User, Directory Layout & Exact tmpfs Secret Boundary
 # ---------------------------------------------------------------------------
 
 section "10. Service User & Directory Layout"
@@ -424,26 +454,57 @@ else
   fail "Service user secure-home does not exist"
 fi
 
-for dir in /opt/secure-home /var/lib/secure-home; do
-  if [ -d "$dir" ]; then
-    mode="$(stat -c '%a' "$dir" 2>/dev/null || echo unknown)"
-    pass "Directory exists: ${dir} (mode ${mode})"
-  else
-    fail "Required directory missing: ${dir}"
+check_dir_spec() {
+  local path="$1" expected_owner="$2" expected_mode="$3"
+  if [ ! -d "$path" ]; then
+    fail "Required directory missing: ${path}"
+    return
   fi
-done
+  local actual_owner actual_mode
+  actual_owner="$(stat -c '%U:%G' "$path" 2>/dev/null || echo unknown)"
+  actual_mode="$(stat -c '%a' "$path" 2>/dev/null || echo unknown)"
+  if [ "$actual_owner" = "$expected_owner" ] && [ "$actual_mode" = "$expected_mode" ]; then
+    pass "Directory ${path} (${actual_owner}, mode 0${actual_mode})"
+  else
+    fail "Directory ${path} expected ${expected_owner} mode 0${expected_mode}, found ${actual_owner} mode 0${actual_mode}"
+  fi
+}
+
+check_dir_spec /opt/secure-home              "root:secure-home"        "750"
+check_dir_spec /opt/secure-home/config       "root:secure-home"        "750"
+check_dir_spec /var/lib/secure-home          "secure-home:secure-home" "750"
+check_dir_spec /var/lib/secure-home/openfga  "secure-home:secure-home" "700"
+check_dir_spec /var/lib/secure-home/audit-buffer "secure-home:secure-home" "700"
+check_dir_spec /var/lib/secure-home/backups  "root:root"               "700"
+check_dir_spec /run/secure-home              "root:secure-home"        "750"
 
 SECRETS_DIR="/run/secure-home/secrets"
 if [ -d "$SECRETS_DIR" ]; then
+  sec_owner="$(stat -c '%U:%G' "$SECRETS_DIR" 2>/dev/null || echo unknown)"
   sec_mode="$(stat -c '%a' "$SECRETS_DIR" 2>/dev/null || echo unknown)"
-  sec_fs="$(findmnt -no FSTYPE -T "$SECRETS_DIR" 2>/dev/null || echo unknown)"
-  if [ "$sec_mode" = "700" ] && [ "$sec_fs" = "tmpfs" ]; then
-    pass "${SECRETS_DIR} exists on tmpfs with mode 0700"
+  sec_mount="$(findmnt -no FSTYPE,OPTIONS --mountpoint "$SECRETS_DIR" 2>/dev/null || echo '')"
+  if [ -z "$sec_mount" ]; then
+    fail "${SECRETS_DIR} is NOT a dedicated mountpoint (expected dedicated tmpfs mount with noswap,noexec,nosuid,nodev)"
   else
-    fail "${SECRETS_DIR} expected tmpfs mode 700, found fstype=${sec_fs} mode=${sec_mode}"
+    sec_fs="$(printf '%s' "$sec_mount" | awk '{print $1}')"
+    sec_opts="$(printf '%s' "$sec_mount" | awk '{print $2}')"
+    sec_issues=()
+    [ "$sec_fs" = "tmpfs" ] || sec_issues+=("fstype=${sec_fs}")
+    [ "$sec_owner" = "secure-home:secure-home" ] || sec_issues+=("owner=${sec_owner}")
+    [ "$sec_mode" = "700" ] || sec_issues+=("mode=0${sec_mode}")
+    for opt in noswap noexec nosuid nodev; do
+      if ! printf ',%s,' "$sec_opts" | grep -q ",${opt},"; then
+        sec_issues+=("missing-${opt}")
+      fi
+    done
+    if [ "${#sec_issues[@]}" -eq 0 ]; then
+      pass "${SECRETS_DIR} is a dedicated tmpfs mount (secure-home:secure-home, mode 0700, noswap,noexec,nosuid,nodev)"
+    else
+      fail "${SECRETS_DIR} mount hardening incomplete: ${sec_issues[*]}"
+    fi
   fi
 else
-  fail "${SECRETS_DIR} tmpfs directory is missing"
+  fail "${SECRETS_DIR} dedicated tmpfs directory is missing"
 fi
 
 # ---------------------------------------------------------------------------

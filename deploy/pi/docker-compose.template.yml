@@ -33,6 +33,9 @@ services:
     # PLACEHOLDER DIGEST: replace with reviewed linux/arm64 openfga/openfga OCI
     # index digest before any authorized deployment (ADR-0026 obligation O3).
     image: 'openfga/openfga@sha256:${OPENFGA_IMAGE_DIGEST:-0000000000000000000000000000000000000000000000000000000000000000}'
+    # PREREQUISITE BEFORE FIRST RUN AND ON UPGRADES (post-authorization only):
+    # Run `openfga migrate` against the SQLite datastore volume before starting
+    # `openfga run` (Proposed ADR-0026 §2).
     command:
       - run
     platform: linux/arm64
@@ -58,12 +61,15 @@ services:
       OPENFGA_GRPC_ADDR: '0.0.0.0:8081'
       OPENFGA_LOG_FORMAT: json
       OPENFGA_LOG_LEVEL: info
-      # Authenticated B5 access (Proposed ADR-0026 S2): key material MUST be
-      # loaded from the 0400 tmpfs secret mount below, never via Compose env.
+      # Authenticated B5 access (Proposed ADR-0026 S2): distroless openfga/openfga
+      # has no _FILE env var; keeping OPENFGA_AUTHN_METHOD=preshared fails closed
+      # at startup unless keys are loaded via Viper from /etc/openfga/config.yaml.
       OPENFGA_AUTHN_METHOD: preshared
     secrets:
-      - source: openfga_preshared_keys
-        target: /run/secrets/openfga_preshared_keys
+      # Native OpenFGA Viper config file (0400 host tmpfs file) declaring:
+      #   authn: { method: preshared, preshared: { keys: [...] } }
+      - source: openfga_authn_config
+        target: /etc/openfga/config.yaml
         mode: 0400
     volumes:
       - type: bind
@@ -111,15 +117,22 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
-    # Loopback-only host binding; never bind 0.0.0.0 directly.
+    # IPv4 loopback-only host binding; never bind 0.0.0.0 directly.
+    # Note: with daemon.json userland-proxy=false, Docker routes 127.0.0.1 via
+    # kernel iptables/route_localnet=1 (IPv4 loopback only, not IPv6 [::1]).
     ports:
       - '127.0.0.1:3000:3000'
     networks:
       - control_plane_ingress
       - authz_internal
+    # Do NOT block control-plane boot on household-openfga health (required: false):
+    # control-plane must start even during authz_unreachable so it enforces ADR-0009
+    # fail-closed /ready (HTTP 503 naming policy-decision-point) and CONTINUE/EMERGENCY
+    # semantics rather than failing to boot.
     depends_on:
       household-openfga:
-        condition: service_healthy
+        condition: service_started
+        required: false
     environment:
       # Strict CONTROL_PLANE_* keys aligned with services/control-plane/src/config/config.schema.ts.
       # Raw secret environment variables (HA_TOKEN, HASS_TOKEN, BWS_ACCESS_TOKEN,
@@ -135,13 +148,13 @@ services:
       # CONTROL_PLANE_HA_WS_URL: 'ws://<HA_STATIC_LAN_IP>:8123/api/websocket'
       # Post-ADR-0026 (U8) acceptance only — Pi-local dedicated OpenFGA & model pins:
       # CONTROL_PLANE_OPENFGA_API_URL: 'http://household-openfga:8080'
-      # CONTROL_PLANE_OPENFGA_KEY_FILE: /run/secrets/openfga_preshared_keys
+      # CONTROL_PLANE_OPENFGA_KEY_FILE: /run/secrets/openfga_client_key
     secrets:
       - source: ha_read_token
         target: /run/secrets/ha_read_token
         mode: 0400
-      - source: openfga_preshared_keys
-        target: /run/secrets/openfga_preshared_keys
+      - source: openfga_client_key
+        target: /run/secrets/openfga_client_key
         mode: 0400
     volumes:
       - type: bind
@@ -193,10 +206,20 @@ networks:
     driver: bridge
 
 secrets:
-  # Materialized out-of-band into host tmpfs (/run/secure-home/secrets, mode 0700)
-  # by the human operator from Bitwarden Secrets Manager (bws) or offline LAN mint.
-  # Never commit real secret files into Git or container images.
+  # Materialized out-of-band into host tmpfs (/run/secure-home/secrets, mode 0700,
+  # noswap) by the human operator from Bitwarden Secrets Manager (bws) or offline
+  # LAN mint. Never commit real secret files into Git or container images.
+  #
+  # STANDALONE DOCKER COMPOSE CAVEATS:
+  #   1. In non-Swarm Docker Compose, file-based `secrets:` are bind-mounted and
+  #      `mode: 0400` in Compose is advisory — host ownership (SECURE_HOME_UID:
+  #      SECURE_HOME_GID) and host permissions (0400) enforce actual access.
+  #   2. Single-file bind mounts pin the original host inode. After an atomic
+  #      `mv -f` swap on the host, running containers retain the old inode until
+  #      recreated/restarted (unless mounting the read-only secret directory).
   ha_read_token:
     file: '${SECURE_HOME_SECRETS_DIR:-/run/secure-home/secrets}/ha_read_token'
-  openfga_preshared_keys:
-    file: '${SECURE_HOME_SECRETS_DIR:-/run/secure-home/secrets}/openfga_preshared_keys'
+  openfga_authn_config:
+    file: '${SECURE_HOME_SECRETS_DIR:-/run/secure-home/secrets}/openfga_authn_config.yaml'
+  openfga_client_key:
+    file: '${SECURE_HOME_SECRETS_DIR:-/run/secure-home/secrets}/openfga_client_key'
