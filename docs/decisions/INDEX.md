@@ -204,6 +204,7 @@ action in its own change.
 | ADR | Title | Status | Would govern | Would decide |
 |---|---|---|---|---|
 | [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md) | Place runner-control by workload class — household control on the Pi, coding execution off it | **Proposed** | [`services/runner-control/`](../../services/runner-control/), [`deploy/`](../../deploy/) | [U4](../architecture/unresolved-decisions.md#u4) — runner-control placement (issue #9) |
+| [ADR-0026](ADR-0026-choose-household-openfga-topology.md) | Choose a dedicated local-first Pi OpenFGA runtime and store for household authorization | **Proposed** | [`services/control-plane/`](../../services/control-plane/), [`deploy/`](../../deploy/) | [U8](../architecture/unresolved-decisions.md#u8) — household OpenFGA runtime and store topology (issue #13) |
 
 > **ADR-0020 is `Proposed`.** [U4](../architecture/unresolved-decisions.md#u4) is
 > **still open**, and L9 (#57) remains gated. It selects a deployment topology
@@ -212,6 +213,17 @@ action in its own change.
 > already define — it changes no accepted ADR and no contract. It surfaces one
 > contract question (whether execution-host placement should be a declared
 > profile property) and deliberately does **not** answer it.
+>
+> **ADR-0026 is `Proposed`.** [U8](../architecture/unresolved-decisions.md#u8) is
+> **still open**, no OpenFGA runtime or store is deployed, and
+> [U1](../architecture/unresolved-decisions.md#u1) and
+> [U9](../architecture/unresolved-decisions.md#u9) remain open (`BOUNDED` still
+> behaves as `FAIL CLOSED`). It proposes a dedicated local-first Pi household
+> OpenFGA runtime and store topology as the working direction inside the space
+> [ADR-0002](ADR-0002-adopt-hybrid-home-deployment-profile.md),
+> [ADR-0008](ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md),
+> and [ADR-0009](ADR-0009-define-degraded-mode-and-offline-authorization.md)
+> already define — it changes no accepted ADR and no contract.
 
 ### ADR-0023 acceptance record
 
