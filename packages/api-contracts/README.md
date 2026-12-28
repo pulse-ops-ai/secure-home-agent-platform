@@ -14,8 +14,11 @@ Operation contracts and the operation catalog.
   idempotency, audit event names, degraded-mode semantics, and explicit MCP
   eligibility metadata
   ([ADR-0012 §10](../../docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md)).
-- The first read-only household operation contract (`GetGarageDoorState` and
-  `GarageDoorProjectionConfig`), ready for downstream #35 control-plane wiring.
+- The first read-only household operation contract (`GetGarageDoorState`, a
+  narrow single-door read accepting only `{ doorId }` and rejecting unexpected
+  query parameters) plus the reusable `GarageDoorProjectionConfig` exported for
+  future multi-door collection endpoints, ready for downstream #35 control-plane
+  wiring.
 - Framework-neutral single-source OpenAPI 3.1.0 projection
   (`projectOpenApiDocument`, `validateProjectedOpenApiDocument`) derived
   directly from Zod schemas.

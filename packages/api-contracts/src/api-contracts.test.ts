@@ -5,7 +5,7 @@
  */
 import { describe, expect, expectTypeOf, it } from 'vitest'
 import { z } from 'zod'
-import { ResourceResponse } from '@secure-home/contracts'
+import { GarageDoorStateCollectionResponse, ResourceResponse } from '@secure-home/contracts'
 import {
   describeProjectionMetadata,
   type AnyProjectionConfig,
@@ -54,57 +54,36 @@ describe('GetGarageDoorState operation contract and runtime validation (EX-HH-00
     if (validIn.ok) {
       expect(validIn.value.params.doorId).toBe('door:garage-main')
       expect(validIn.value.query).toBeUndefined()
-      expectTypeOf(validIn.value.query).toEqualTypeOf<ValidatedQueryAst | undefined>()
+      expectTypeOf(validIn.value.query).toEqualTypeOf<undefined>()
     }
 
-    // Valid projection-backed query input is validated fail-closed into a ValidatedQueryAst (B1).
-    const validWithQuery = validateOperationInput(GetGarageDoorState, {
-      params: { doorId: 'door:garage-main' },
-      query: {
-        fields: ['position'],
-        filters: [{ field: 'area_id', operator: 'eq', value: 'area:garage' }],
-        sort: [{ field: 'area_id', direction: 'asc' }],
-        includes: [{ name: 'area', depth: 1 }],
-        pageSize: 10,
-      },
-    })
-    expect(validWithQuery.ok).toBe(true)
-    if (validWithQuery.ok) {
-      expect(validWithQuery.value.query).toBeDefined()
-      expect(validWithQuery.value.query?.resource).toBe('garage-door')
-      expect(validWithQuery.value.query?.fields).toEqual(['position', 'id'])
-      expect(validWithQuery.value.query?.sort).toEqual([
-        { field: 'area_id', direction: 'asc' },
-        { field: 'id', direction: 'asc' },
-      ])
-      expect(validWithQuery.value.query?.includes).toEqual([{ name: 'area', depth: 1, cost: 1 }])
-      expect(validWithQuery.value.query?.pageSize).toBe(10)
-    }
-
-    // Hostile projection-backed query inputs fail closed with RFC 9457 ProblemDetails (B1).
-    const hostileQueries: readonly { readonly query: unknown; readonly expectedPath: string }[] = [
-      { query: { fields: ['nonexistent_field'] }, expectedPath: 'query.fields[0]' },
-      {
-        query: { filters: [{ field: 'area_id', operator: 'contains', value: 'garage' }] },
-        expectedPath: 'query.filters[0].operator',
-      },
-      { query: { pageSize: 99999 }, expectedPath: 'query.pageSize' },
-      {
-        query: { includes: [{ name: 'area', depth: 2 }] },
-        expectedPath: 'query.includes[0].depth',
-      },
-      { query: { evilExtra: true }, expectedPath: 'query' },
+    // Single-door GetGarageDoorState intentionally omits collection projection and
+    // rejects ANY query parameter payload fail-closed with unexpected_query.
+    const rejectedSingleDoorQueries: readonly unknown[] = [
+      {},
+      { fields: ['id', 'position'] },
+      { filters: [{ field: 'area_id', operator: 'eq', value: 'area:garage' }] },
+      { sort: [{ field: 'observed_at', direction: 'desc' }] },
+      { includes: [{ name: 'area', depth: 1 }] },
+      { pageSize: 10 },
+      { cursor: 'Y3Vyc29yX3YxXzAwMDE' },
+      { countMode: 'exact' },
     ]
-    for (const { query, expectedPath } of hostileQueries) {
+    for (const unexpectedQuery of rejectedSingleDoorQueries) {
       const rejected = validateOperationInput(GetGarageDoorState, {
         params: { doorId: 'door:garage-main' },
-        query,
+        query: unexpectedQuery,
       })
-      expect(rejected.ok, `hostile query ${JSON.stringify(query)} must be rejected`).toBe(false)
+      expect(
+        rejected.ok,
+        `GetGarageDoorState must reject query ${JSON.stringify(unexpectedQuery)}`,
+      ).toBe(false)
       if (!rejected.ok) {
         expect(rejected.problem.code).toBe('validation.invalid_input')
         expect(rejected.problem.status).toBe(400)
-        expect(rejected.problem.field_errors?.some((e) => e.path === expectedPath)).toBe(true)
+        expect(rejected.problem.field_errors).toEqual([
+          expect.objectContaining({ path: 'query', code: 'unexpected_query' }),
+        ])
       }
     }
 
@@ -250,18 +229,52 @@ describe('GetGarageDoorState operation contract and runtime validation (EX-HH-00
     }
   })
 
-  it('keeps MCP exposure explicitly disabled and attaches GarageDoorProjectionConfig to catalog metadata', () => {
+  it('keeps MCP exposure explicitly disabled and narrows GetGarageDoorState away from collection projection', () => {
     expect(GetGarageDoorState.mcp.eligible).toBe(false)
-    expect(GetGarageDoorState.projection).toBe(GarageDoorProjectionConfig)
+    expect(GetGarageDoorState.projection).toBeUndefined()
     expect(HOUSEHOLD_OPERATION_CATALOG.mcpAllowlist).toEqual([])
     expect(HOUSEHOLD_OPERATION_CATALOG.getCatalogOverview().mcpEligibleCount).toBe(0)
     expect(GarageDoorProjectionConfig.resource).toBe('garage-door')
 
     const opMeta = HOUSEHOLD_OPERATION_CATALOG.getOperationMetadata('garage.getDoorState')
-    expect(opMeta?.queryCapabilities).toEqual(
+    expect(opMeta).toBeDefined()
+    expect(opMeta?.queryCapabilities).toBeUndefined()
+  })
+
+  it('validates projection-backed collection queries and exposes catalog queryCapabilities on multi-door list operations', () => {
+    const ListGarageDoors = defineOperation({
+      operationId: 'garage.listDoors',
+      method: 'GET',
+      path: '/v1/garage/doors',
+      summary: 'List deterministic read-only states for garage doors.',
+      projection: GarageDoorProjectionConfig,
+      response: GarageDoorStateCollectionResponse,
+      capability: 'household.garage.read',
+      sensitivity: 'household-sensitive',
+      sideEffect: 'read-only',
+      confirmation: 'none',
+      idempotency: 'inherent',
+      audit: {
+        onSuccess: 'household.state.read',
+        onDenied: 'household.authz.decided',
+        onDegradedRefusal: 'household.degraded.refused',
+      },
+      degradedMode: {
+        class: 'FAIL_CLOSED',
+        note: 'Synthetic collection operation proving projection contract validation.',
+      },
+      mcp: {
+        eligible: false,
+        reason: 'Synthetic test fixture only.',
+      },
+    })
+
+    const collectionCatalog = defineOperationCatalog([ListGarageDoors])
+    const listMeta = collectionCatalog.getOperationMetadata('garage.listDoors')
+    expect(listMeta?.queryCapabilities).toEqual(
       describeProjectionMetadata(GarageDoorProjectionConfig),
     )
-    expect(opMeta?.queryCapabilities?.selectableFields).toEqual([
+    expect(listMeta?.queryCapabilities?.selectableFields).toEqual([
       'id',
       'area_id',
       'outcome',
@@ -269,18 +282,110 @@ describe('GetGarageDoorState operation contract and runtime validation (EX-HH-00
       'freshness_status',
       'observed_at',
     ])
-    expect(opMeta?.queryCapabilities?.sortableFields).toEqual(['id', 'area_id', 'observed_at'])
-    expect(opMeta?.queryCapabilities?.filterableFields['observed_at']).toEqual([
+    expect(listMeta?.queryCapabilities?.sortableFields).toEqual(['id', 'area_id', 'observed_at'])
+    expect(listMeta?.queryCapabilities?.filterableFields['observed_at']).toEqual([
       'lt',
       'lte',
       'gt',
       'gte',
       'between',
     ])
-    expect(opMeta?.queryCapabilities?.includes['area']).toEqual({
+    expect(listMeta?.queryCapabilities?.includes['area']).toEqual({
       maxDepth: 1,
       cost: 1,
       description: 'Enclosing household area summary.',
+    })
+
+    // Omitting query remains valid for projection-backed collection operations.
+    const omittedQuery = validateOperationInput(ListGarageDoors, {})
+    expect(omittedQuery.ok).toBe(true)
+    if (omittedQuery.ok) {
+      expect(omittedQuery.value.query).toBeUndefined()
+      expectTypeOf(omittedQuery.value.query).toEqualTypeOf<ValidatedQueryAst | undefined>()
+    }
+
+    // Valid projection-backed query input is validated fail-closed into a ValidatedQueryAst (B1).
+    const validWithQuery = validateOperationInput(ListGarageDoors, {
+      query: {
+        fields: ['position'],
+        filters: [{ field: 'area_id', operator: 'eq', value: 'area:garage' }],
+        sort: [{ field: 'area_id', direction: 'asc' }],
+        includes: [{ name: 'area', depth: 1 }],
+        pageSize: 10,
+      },
+    })
+    expect(validWithQuery.ok).toBe(true)
+    if (validWithQuery.ok) {
+      expect(validWithQuery.value.query).toBeDefined()
+      expect(validWithQuery.value.query?.resource).toBe('garage-door')
+      expect(validWithQuery.value.query?.fields).toEqual(['position', 'id'])
+      expect(validWithQuery.value.query?.sort).toEqual([
+        { field: 'area_id', direction: 'asc' },
+        { field: 'id', direction: 'asc' },
+      ])
+      expect(validWithQuery.value.query?.includes).toEqual([{ name: 'area', depth: 1, cost: 1 }])
+      expect(validWithQuery.value.query?.pageSize).toBe(10)
+    }
+
+    // Hostile projection-backed query inputs fail closed with RFC 9457 ProblemDetails (B1).
+    const hostileQueries: readonly { readonly query: unknown; readonly expectedPath: string }[] = [
+      { query: { fields: ['nonexistent_field'] }, expectedPath: 'query.fields[0]' },
+      {
+        query: { filters: [{ field: 'area_id', operator: 'contains', value: 'garage' }] },
+        expectedPath: 'query.filters[0].operator',
+      },
+      { query: { pageSize: 99999 }, expectedPath: 'query.pageSize' },
+      {
+        query: { includes: [{ name: 'area', depth: 2 }] },
+        expectedPath: 'query.includes[0].depth',
+      },
+      { query: { evilExtra: true }, expectedPath: 'query' },
+    ]
+    for (const { query, expectedPath } of hostileQueries) {
+      const rejected = validateOperationInput(ListGarageDoors, { query })
+      expect(rejected.ok, `hostile query ${JSON.stringify(query)} must be rejected`).toBe(false)
+      if (!rejected.ok) {
+        expect(rejected.problem.code).toBe('validation.invalid_input')
+        expect(rejected.problem.status).toBe(400)
+        expect(rejected.problem.field_errors?.some((e) => e.path === expectedPath)).toBe(true)
+      }
+    }
+
+    // OpenAPI 3.1.0 projects all 7 query parameters, x-query-capabilities, and referenced schemas
+    // without leaving an unreferenced duplicate composite `garage-door_query_input` definition (M1).
+    const listDoc = projectOpenApiDocument(collectionCatalog, {
+      title: 'Garage Collection API Fixture',
+      version: '1.0.0',
+    })
+    expect(validateProjectedOpenApiDocument(listDoc, collectionCatalog)).toEqual([])
+    const listOp = listDoc.paths['/v1/garage/doors']?.['get']
+    expect(listOp?.parameters).toEqual([
+      expect.objectContaining({ name: 'fields', in: 'query', required: false }),
+      expect.objectContaining({ name: 'filters', in: 'query', required: false }),
+      expect.objectContaining({ name: 'sort', in: 'query', required: false }),
+      expect.objectContaining({ name: 'includes', in: 'query', required: false }),
+      expect.objectContaining({ name: 'pageSize', in: 'query', required: false }),
+      expect.objectContaining({ name: 'cursor', in: 'query', required: false }),
+      expect.objectContaining({ name: 'countMode', in: 'query', required: false }),
+    ])
+    expect(listOp?.['x-query-capabilities']).toEqual(
+      describeProjectionMetadata(GarageDoorProjectionConfig),
+    )
+    expect(listDoc.components.schemas['garage-door_query_input']).toBeUndefined()
+    expect(listDoc.components.schemas['OpaqueCursor']).toBeDefined()
+    expect(listDoc.components.schemas['CountMode']).toBeDefined()
+
+    const queryParamMap = new Map((listOp?.parameters ?? []).map((p) => [`${p.in}:${p.name}`, p]))
+    expect(queryParamMap.get('query:cursor')?.schema).toEqual({
+      $ref: '#/components/schemas/OpaqueCursor',
+    })
+    expect(queryParamMap.get('query:countMode')?.schema).toEqual({
+      $ref: '#/components/schemas/CountMode',
+    })
+    expect(queryParamMap.get('query:pageSize')?.schema).toMatchObject({
+      type: 'integer',
+      minimum: 1,
+      maximum: 50,
     })
   })
 })
@@ -496,43 +601,21 @@ describe('deterministic single-source OpenAPI 3.1.0 projection (EX-HH-006, PROP-
     expect(getOp?.requestBody).toBeUndefined()
     expect(getOp?.parameters).toEqual([
       expect.objectContaining({ name: 'doorId', in: 'path', required: true }),
-      expect.objectContaining({ name: 'fields', in: 'query', required: false }),
-      expect.objectContaining({ name: 'filters', in: 'query', required: false }),
-      expect.objectContaining({ name: 'sort', in: 'query', required: false }),
-      expect.objectContaining({ name: 'includes', in: 'query', required: false }),
-      expect.objectContaining({ name: 'pageSize', in: 'query', required: false }),
-      expect.objectContaining({ name: 'cursor', in: 'query', required: false }),
-      expect.objectContaining({ name: 'countMode', in: 'query', required: false }),
     ])
-    expect(getOp?.['x-query-capabilities']).toEqual(
-      describeProjectionMetadata(GarageDoorProjectionConfig),
-    )
+    expect(getOp?.['x-query-capabilities']).toBeUndefined()
     expect(getOp?.['x-capability']).toBe('household.garage.read')
     expect(getOp?.['x-sensitivity']).toBe('household-sensitive')
     expect(getOp?.['x-mcp']).toEqual(GetGarageDoorState.mcp)
 
-    // Single-source proof: core and projection-derived referenced schemas live in components.schemas
-    // without leaving an unreferenced duplicate composite `garage-door_query_input` definition (M1).
+    // Single-source proof: core schemas live in components.schemas and no unimplemented
+    // collection query schemas leak onto the single-door OpenAPI document.
     expect(first.components.schemas['GarageDoorStateOutcome']).toBeDefined()
     expect(first.components.schemas['HouseholdResourceRef']).toBeDefined()
     expect(first.components.schemas['StateFreshness']).toBeDefined()
     expect(first.components.schemas['ProblemDetails']).toBeDefined()
     expect(first.components.schemas['garage-door_query_input']).toBeUndefined()
-    expect(first.components.schemas['OpaqueCursor']).toBeDefined()
-    expect(first.components.schemas['CountMode']).toBeDefined()
-
-    const queryParamMap = new Map((getOp?.parameters ?? []).map((p) => [`${p.in}:${p.name}`, p]))
-    expect(queryParamMap.get('query:cursor')?.schema).toEqual({
-      $ref: '#/components/schemas/OpaqueCursor',
-    })
-    expect(queryParamMap.get('query:countMode')?.schema).toEqual({
-      $ref: '#/components/schemas/CountMode',
-    })
-    expect(queryParamMap.get('query:pageSize')?.schema).toMatchObject({
-      type: 'integer',
-      minimum: 1,
-      maximum: 50,
-    })
+    expect(first.components.schemas['OpaqueCursor']).toBeUndefined()
+    expect(first.components.schemas['CountMode']).toBeUndefined()
     expect(first.components.schemas['DenialProblemDetails']).toMatchObject({
       required: expect.arrayContaining(['code', 'deciding_control']),
     })
