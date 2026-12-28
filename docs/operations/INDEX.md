@@ -4,9 +4,10 @@ Procedures for the people who run the household platform. Written for a human at
 a terminal, not for a coding agent.
 
 > **Status: nothing is deployed.** The runbooks here define preparing,
-> hardening, and verifying the Pi host and reviewable deployment templates, and
-> explicitly stop short of installing or launching Home Assistant, OpenFGA, or
-> control-plane services (gated on Proposed ADR-0025 / U10 and Proposed
+> hardening, and verifying the Pi host, reviewable deployment templates, and
+> planning the Home Assistant Container lifecycle, and explicitly stop short of
+> installing or launching Home Assistant, OpenFGA, or control-plane services
+> (gated on Proposed ADR-0028, Proposed ADR-0025 / U10, and Proposed
 > ADR-0026 / U8 acceptance plus explicit deployment authorization).
 
 This index is validated by [`../../scripts/validate-scaffold.sh`](../../scripts/validate-scaffold.sh):
@@ -19,6 +20,7 @@ be referenced here.
 |---|---|
 | [`pi-bootstrap.md`](pi-bootstrap.md) | Preparing the Raspberry Pi as the household control-plane host — prerequisites, repository checkout, toolchain verification, and the boundary where bootstrap stops |
 | [`pi-deployment-baseline.md`](pi-deployment-baseline.md) | Deterministic Debian 13 ARM64 host-hardening baseline, `secure-home` layout, `nftables`/SSH/service hardening, operator-side `bws` → `tmpfs` `0400` secret boundary, bounded Docker/journald logging, provenance, RPO/RTO targets, and power-loss/reboot recovery drills (paired with inert templates in [`../../deploy/pi/`](../../deploy/pi/README.md)) |
+| [`home-assistant-container-lifecycle.md`](home-assistant-container-lifecycle.md) | Operational strategy, Pi 5 host prerequisites (`cgroup` memory, `ModemManager`), ARM64 digest pinning, LAN/`nftables` isolation, Bluetooth/USB radio posture, encrypted backup/restore, schema-safe rollback, and Stage A / Stage B authorization matrix for Home Assistant Container (planning/reference runbook only — live execution gated on Proposed [ADR-0028](../decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md) and explicit operator authorization) |
 
 ## Planned, not yet written
 
@@ -31,7 +33,7 @@ still needs its own reviewed work.
 
 | Runbook | Blocked on |
 |---|---|
-| Home Assistant installation and hardening | [U10](../architecture/unresolved-decisions.md#u10) credential strategy (Proposed [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md)) |
+| Home Assistant Container live deployment & Stage B control-plane integration | Stage A live launch: Proposed [ADR-0028](../decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md) acceptance + narrow `deploy/` governance amendment + operator execution authorization (lifecycle runbook authored in [`home-assistant-container-lifecycle.md`](home-assistant-container-lifecycle.md)); Stage B control-plane read integration: [U10](../architecture/unresolved-decisions.md#u10) (Proposed [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md)), [U8](../architecture/unresolved-decisions.md#u8) (Proposed [ADR-0026](../decisions/ADR-0026-choose-household-openfga-topology.md)), and `#131` readiness |
 | Deploying the local control plane and Household OpenFGA | service implementations; [U3](../architecture/unresolved-decisions.md#u3), [U4](../architecture/unresolved-decisions.md#u4), [U8](../architecture/unresolved-decisions.md#u8) (Proposed [ADR-0026](../decisions/ADR-0026-choose-household-openfga-topology.md)), [U10](../architecture/unresolved-decisions.md#u10) |
 | Runner image build and publication | base-image contract (now in scope under a task contract) |
 | Tailnet ACL configuration | deployment work under a task contract |
