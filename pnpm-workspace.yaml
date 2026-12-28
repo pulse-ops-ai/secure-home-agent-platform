@@ -30,6 +30,10 @@ packages:
   # root rather than recursive: agents/adapters/coding/<adapter>/package.json
   # joins by decision, and README-only adapter directories (codex) do not.
   - 'agents/adapters/coding/*'
+  # TypeScript household agent implementations (Issue #37). One level deep
+  # under an explicit root, matching 'agents/adapters/coding/*' above so
+  # implementations join by decision rather than recursively.
+  - 'agents/implementations/typescript/*'
 
 # ---------------------------------------------------------------------------
 # Catalog — the canonical declaration point for shared external versions

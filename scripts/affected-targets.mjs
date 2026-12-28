@@ -96,6 +96,7 @@ function discoverTypescriptTargets(ROOT) {
     'packages',
     'agents',
     'agents/adapters/coding',
+    'agents/implementations/typescript',
   ]
   const targets = new Map() // name -> { name, dir, deps: Set<string> }
 

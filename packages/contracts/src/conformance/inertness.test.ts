@@ -23,8 +23,12 @@ describe('inertness (C-EX-004)', () => {
     // (typed household audit events consuming `@secure-home/events`), and
     // `packages/agent-sdk` admitted under Issue #36 (governed read-only agent
     // SDK consuming canonical household state, resource, correlation, and
-    // RFC 9457 ProblemDetails contracts). Any OTHER importer (including
-    // `apps/web`) still fails.
+    // RFC 9457 ProblemDetails contracts), and
+    // `agents/implementations/typescript/home-status` admitted under Issue #37
+    // (offline deterministic read-only home-status agent consuming
+    // `ExecutionProfile`, `Digest`, `PlatformResourceId`, `CorrelationId`, and
+    // canonical household state/warning contracts). Any OTHER importer
+    // (including `apps/web` or any unadmitted agent implementation) still fails.
     const layer = new Set([
       'packages/contracts',
       'packages/events',
@@ -35,9 +39,16 @@ describe('inertness (C-EX-004)', () => {
       'packages/runner-core',
       'services/runner-control',
       'services/control-plane',
+      'agents/implementations/typescript/home-status',
     ])
     const offenders: string[] = []
-    for (const group of ['packages', 'services', 'apps']) {
+    for (const group of [
+      'packages',
+      'services',
+      'apps',
+      'agents/adapters/coding',
+      'agents/implementations/typescript',
+    ]) {
       const groupDir = join(repoRoot, group)
       for (const entry of readdirSync(groupDir, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue

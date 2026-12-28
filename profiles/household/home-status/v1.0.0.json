@@ -1,0 +1,43 @@
+{
+  "contract_id": "execution-profile",
+  "contract_version": "1.0.0",
+  "identity": {
+    "name": "household-home-status",
+    "version": "1.0.0"
+  },
+  "runtime": {
+    "image_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000037",
+    "adapter": "offline-deterministic-home-status"
+  },
+  "capability": {
+    "tools": ["garage.getDoorState"],
+    "mounts": [],
+    "network": {
+      "default": "deny",
+      "granted_destinations": []
+    },
+    "credentials": []
+  },
+  "execution": {
+    "routing_class": "R0",
+    "model_route": "none",
+    "fallback": "refuse"
+  },
+  "limits": {
+    "wall_clock_seconds": 15,
+    "cpu_cores": 0.5,
+    "memory_bytes": 67108864,
+    "pids": 16,
+    "output_bytes": 65536
+  },
+  "principal": {
+    "sub": "agent:home-status",
+    "actor_required": true
+  },
+  "knowledge": {
+    "selection": "home-status-default"
+  },
+  "evidence": {
+    "contract": "evidence-bundle@2.0.0"
+  }
+}

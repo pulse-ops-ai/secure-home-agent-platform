@@ -22,7 +22,7 @@
     "typecheck": "tsc --noEmit",
     "test": "pnpm run deps && pnpm run build && vitest run --passWithNoTests",
     "build": "tsc -p tsconfig.build.json",
-    "deps": "pnpm --filter @secure-home/contracts run build && pnpm --filter @secure-home/events --filter @secure-home/errors --filter @secure-home/logging --filter @secure-home/query-model run build && pnpm --filter @secure-home/api-contracts run build && pnpm --filter @secure-home/agent-sdk run build",
+    "deps": "pnpm --filter @secure-home/contracts run build && pnpm --filter @secure-home/events --filter @secure-home/errors --filter @secure-home/logging --filter @secure-home/query-model run build && pnpm --filter @secure-home/api-contracts run build && pnpm --filter @secure-home/agent-sdk run build && pnpm --filter @secure-home/agent-home-status run build",
     "start": "node dist/main.js",
     "demo:garage-state": "node dist/household-state/garage-state-demo.js",
     "demo:garage-http": "node dist/garage-api/garage-http-demo.js"
@@ -41,6 +41,7 @@
     "zod": "catalog:"
   },
   "devDependencies": {
+    "@secure-home/agent-home-status": "workspace:*",
     "@secure-home/agent-sdk": "workspace:*",
     "@secure-home/lint-config": "workspace:*",
     "@secure-home/testing": "workspace:*",
