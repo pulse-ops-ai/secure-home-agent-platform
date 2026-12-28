@@ -300,7 +300,7 @@ if [ "$MODE" = "create" ]; then
     check_cipher_bin
   fi
 
-  SOURCE_ROOT="$(cd "$SOURCE_ROOT" && pwd)"
+  SOURCE_ROOT="$(cd "$SOURCE_ROOT" && pwd -P)"
   STAGE_DIR="${WORK_DIR}/stage"
   mkdir -p "$STAGE_DIR"
 
@@ -309,16 +309,42 @@ if [ "$MODE" = "create" ]; then
 import datetime
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
 import sys
 from pathlib import Path
 
-source_root = Path(sys.argv[1])
+source_root = Path(sys.argv[1]).resolve(strict=True)
 stage_dir = Path(sys.argv[2])
 cipher = sys.argv[3]
 dry_run = sys.argv[4] == "1"
+
+def assert_safe_source_path(rel_parts: tuple[str, ...]) -> Path:
+    cur = source_root
+    for idx, seg in enumerate(rel_parts):
+        cur = cur / seg
+        if cur.is_symlink():
+            if idx == len(rel_parts) - 1:
+                print(
+                    f"  [ERROR]   Refusing symlinked backup source directory: {cur}",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"  [ERROR]   Refusing to traverse symlinked ancestor '{cur}' under --root",
+                    file=sys.stderr,
+                )
+            sys.exit(1)
+    resolved = cur.resolve(strict=False)
+    if resolved != source_root and source_root not in resolved.parents:
+        print(
+            f"  [ERROR]   Refusing backup source escaping --root '{source_root}': {cur}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return cur
 
 FORBIDDEN_NAME_RE = re.compile(
     r"(^|/)\.env($|\.)|\.pem$|\.key$|\.p12$|\.pfx$|\.jks$"
@@ -336,12 +362,36 @@ def is_forbidden(rel_posix: str) -> bool:
 members = []
 sqlite_checks = []
 
-# 1. Non-secret config and provenance under opt/secure-home
-opt_root = source_root / "opt" / "secure-home"
+# 1. Non-secret config and provenance under opt/secure-home (no symlinked ancestors/subdirs)
+opt_root = assert_safe_source_path(("opt", "secure-home"))
 if opt_root.is_dir():
-    for path in sorted(opt_root.rglob("*")):
-        if not path.is_file() or path.is_symlink():
-            continue
+    collected_files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(opt_root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur_dir = Path(dirpath)
+        for dname in dirnames:
+            sub = cur_dir / dname
+            if sub.is_symlink():
+                print(
+                    f"  [ERROR]   Refusing to traverse symlinked subdirectory '{sub}' under --root",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+        for fname in filenames:
+            fpath = cur_dir / fname
+            if fpath.is_symlink():
+                continue
+            if fpath.is_file():
+                collected_files.append(fpath)
+    for path in sorted(collected_files):
+        resolved = path.resolve(strict=False)
+        if source_root not in resolved.parents:
+            print(
+                f"  [ERROR]   Refusing file escaping --root '{source_root}': {path}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         rel = path.relative_to(source_root).as_posix()
         if is_forbidden(rel):
             print(f"  [EXCLUDE] forbidden secret-shaped path skipped: {rel}")
@@ -363,7 +413,7 @@ if opt_root.is_dir():
         )
 
 # 2. SQLite databases under var/lib/secure-home/openfga/*.db (WAL-safe Online Backup API)
-openfga_dir = source_root / "var" / "lib" / "secure-home" / "openfga"
+openfga_dir = assert_safe_source_path(("var", "lib", "secure-home", "openfga"))
 if openfga_dir.is_dir():
     for db_path in sorted(openfga_dir.glob("*.db")):
         if not db_path.is_file() or db_path.is_symlink():
@@ -614,6 +664,15 @@ with tarfile.open(tar_path, "r:gz") as tf:
         if is_forbidden(norm_posix):
             print(f"  [ERROR]   Refusing forbidden secret-shaped tar member: {norm_posix}", file=sys.stderr)
             sys.exit(1)
+        cur_check = restore_dir
+        for seg in clean_path.parts:
+            cur_check = cur_check / seg
+            if cur_check.is_symlink():
+                print(
+                    f"  [ERROR]   Refusing to extract through pre-existing symlink '{cur_check}' in restore root",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
         target = (restore_dir / norm_posix).resolve(strict=False)
         if restore_dir not in target.parents:
             print(f"  [ERROR]   Tar member escapes restore root: {name}", file=sys.stderr)

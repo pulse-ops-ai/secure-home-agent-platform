@@ -433,7 +433,11 @@ sudo ss -tulnp
 
 Configure Debian 13 `trixie-security` unattended patches with automatic reboots
 disabled so kernel updates never cause an unexpected mid-day household outage
-(monitor `/var/run/reboot-required` during maintenance windows):
+(monitor `/var/run/reboot-required` during maintenance windows). Explicitly
+`#clear` both inherited `Unattended-Upgrade::Origins-Pattern` and
+`Unattended-Upgrade::Allowed-Origins` lists before declaring the security-only
+origin pattern so earlier APT fragments (such as `50unattended-upgrades`) cannot
+append non-security origins:
 
 ```sh
 sudo tee /etc/apt/apt.conf.d/20auto-upgrades >/dev/null <<'EOF'
@@ -443,6 +447,9 @@ APT::Periodic::AutocleanInterval "7";
 EOF
 
 sudo tee /etc/apt/apt.conf.d/51secure-home-unattended >/dev/null <<'EOF'
+#clear Unattended-Upgrade::Origins-Pattern;
+#clear Unattended-Upgrade::Allowed-Origins;
+
 Unattended-Upgrade::Origins-Pattern {
   "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
 };
@@ -450,6 +457,7 @@ Unattended-Upgrade::Remove-Unused-Dependencies "true";
 Unattended-Upgrade::Automatic-Reboot "false";
 EOF
 
+apt-config dump Unattended-Upgrade::Origins-Pattern Unattended-Upgrade::Allowed-Origins
 sudo unattended-upgrade --dry-run --debug | tail -n 30
 ```
 

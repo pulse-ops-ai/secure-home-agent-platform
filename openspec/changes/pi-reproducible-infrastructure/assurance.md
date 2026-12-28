@@ -77,16 +77,21 @@ ambiguous or unsafe condition fails closed with non-zero exit code.
 ## Proof obligations
 
 - **EX-01:** `bash deploy/pi/validate-config.sh` passes exit `0` on the real
-  repository (`test_validate_config_passes_and_all_scripts_parse`).
+  repository (`test_validate_config_passes_and_all_scripts_parse`,
+  `test_apt_unattended_clears_inherited_origins_empirically`).
 - **EX-02:** `prepare-host.sh --check` writes zero files, default `--apply`
   leaves SSH hardening deferred and is byte-for-byte idempotent, opt-in
-  `--harden-ssh` requires `--confirm-ssh-pubkey-verified`, interrupted apply
+  `--harden-ssh` requires `--confirm-ssh-pubkey-verified`, symlinked ancestors
+  under `--root` fail closed with zero external/rollback writes across
+  `prepare-host.sh`, `restore-remote-access.sh`, `check-drift.sh`,
+  `verify-host-readiness.sh`, and `backup-verify.sh`, interrupted apply
   automatically rolls back persistent `nftables`/`sshd` configs and writes
   `provenance.incomplete.json`, and `disable_and_verify_unit` fails closed if a
   service remains active
   (`test_prepare_host_check_writes_nothing_and_apply_is_idempotent`,
   `test_prepare_host_persistent_rollback_and_interruption_safety`,
-  `test_prepare_host_disable_and_verify_unit_post_check`).
+  `test_prepare_host_disable_and_verify_unit_post_check`,
+  `test_prepare_host_and_sibling_scripts_reject_symlinked_ancestors`).
 - **EX-03:** `check-drift.sh` passes when compliant and fails on exact mutation,
   parameterized mutation, chmod drift, deletion, and unreadable/corrupt inputs
   (`test_check_drift_compliant_and_detects_mutations_and_deletions`).

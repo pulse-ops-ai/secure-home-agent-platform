@@ -464,14 +464,28 @@ if 'APT::Periodic::Unattended-Upgrade "1";' in a20 and 'APT::Periodic::Update-Pa
 else:
     err("apt-20auto-upgrades missing required APT::Periodic settings")
 
+clear_origins_m = re.search(
+    r"^\s*#clear\s+Unattended-Upgrade::Origins-Pattern;\s*$", a51, flags=re.M
+)
+clear_allowed_m = re.search(
+    r"^\s*#clear\s+Unattended-Upgrade::Allowed-Origins;\s*$", a51, flags=re.M
+)
+origins_block_m = re.search(
+    r"^\s*Unattended-Upgrade::Origins-Pattern\s*\{", a51, flags=re.M
+)
 if (
-    "${distro_codename}-security" in a51
+    clear_origins_m
+    and clear_allowed_m
+    and origins_block_m
+    and clear_origins_m.start() < origins_block_m.start()
+    and clear_allowed_m.start() < origins_block_m.start()
+    and "${distro_codename}-security" in a51
     and 'Unattended-Upgrade::Automatic-Reboot "false";' in a51
     and a51.count("{") == a51.count("}")
 ):
-    ok("apt-51secure-home-unattended restricts updates to Debian-Security with Automatic-Reboot disabled")
+    ok("apt-51secure-home-unattended clears inherited origins before restricting updates to Debian-Security with Automatic-Reboot disabled")
 else:
-    err("apt-51secure-home-unattended missing security origin pattern or Automatic-Reboot false")
+    err("apt-51secure-home-unattended must #clear inherited Origins-Pattern/Allowed-Origins before declaring security-only Origins-Pattern and Automatic-Reboot false")
 
 # 4e. tmpfiles-secure-home.conf
 tf = (d / "tmpfiles-secure-home.conf").read_text(encoding="utf-8")

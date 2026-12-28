@@ -214,8 +214,8 @@
       "group": "root",
       "mode": "0644",
       "render_mode": "exact",
-      "template_sha256": "4e0a40db15878972f999b2725f2a9566c9c35a40ff7459d6447eaafb5c8c86fc",
-      "notes": "Restricts unattended-upgrades to Debian-Security (trixie-security) with Automatic-Reboot disabled."
+      "template_sha256": "80f77bb18741d43b85a137e564d7dcd63dc728107a5a3f5bb2f3e198054c51e1",
+      "notes": "Clears inherited Origins-Pattern/Allowed-Origins lists before restricting unattended-upgrades to Debian-Security (trixie-security) with Automatic-Reboot disabled."
     },
     {
       "id": "tmpfiles-secure-home",

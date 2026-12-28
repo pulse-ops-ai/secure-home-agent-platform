@@ -1099,6 +1099,27 @@ def test_verify_host_readiness_offline_fixtures_cover_empirical_gaps(tmp_path: P
     assert "SSH hardening is optional/deferred by default" in ok.stdout
     assert "HOST BASELINE READY" in ok.stdout
 
+    # 1b. Regression (Finding 2): stripping #clear directives from 51secure-home-unattended FAILS
+    apt51 = root / "etc" / "apt" / "apt.conf.d" / "51secure-home-unattended"
+    apt51_orig = apt51.read_bytes()
+    apt51.write_text(
+        "Unattended-Upgrade::Origins-Pattern {\n"
+        '  "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";\n'
+        "};\n"
+        'Unattended-Upgrade::Automatic-Reboot "false";\n',
+        encoding="utf-8",
+    )
+    no_clear = _run_bash(
+        DEPLOY_PI / "verify-host-readiness.sh",
+        "--root",
+        str(root),
+        "--fixture-env",
+        str(fixture_env),
+    )
+    assert no_clear.returncode == 1
+    assert "51secure-home-unattended" in no_clear.stdout
+    apt51.write_bytes(apt51_orig)
+
     # 2. Opt-in --require-ssh-hardening FAILS when PasswordAuthentication is yes
     req_ssh_fail = _run_bash(
         DEPLOY_PI / "verify-host-readiness.sh",
@@ -1822,3 +1843,254 @@ def test_pi_infrastructure_documentation_links_and_canonical_root() -> None:
                     missing.append(f"{doc.relative_to(REPO_ROOT)} -> {target}#{anchor}")
 
     assert missing == [], f"broken documentation links or anchors: {missing}"
+
+
+# ---------------------------------------------------------------------------
+# 7. PR #181 Security & Policy Regressions (Symlink Ancestors & APT #clear)
+# ---------------------------------------------------------------------------
+
+
+def test_prepare_host_and_sibling_scripts_reject_symlinked_ancestors(tmp_path: Path) -> None:
+    """Reject symlinked ancestors under --root with ZERO writes or reads outside --root."""
+    # 1. Top-level symlinked ancestor: <root>/etc -> <outside>
+    outside_etc = tmp_path / "outside-etc"
+    outside_etc.mkdir()
+    sentinel = outside_etc / "sentinel.txt"
+    sentinel.write_text("do-not-touch\n", encoding="utf-8")
+
+    root_etc = _seed_staging_root(tmp_path / "sym-etc-root", operator="piop")
+    (root_etc / "etc").symlink_to(outside_etc)
+
+    res_etc = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root_etc),
+        "--lan-subnet",
+        "198.51.100.0/24",
+    )
+    assert res_etc.returncode == 1
+    assert "symlinked ancestor" in res_etc.stderr
+    assert sorted(p.name for p in outside_etc.rglob("*")) == ["sentinel.txt"]
+    assert sentinel.read_text(encoding="utf-8") == "do-not-touch\n"
+    assert not (root_etc / "var" / "lib" / "secure-home" / "rollback").exists()
+    assert not (root_etc / "opt" / "secure-home" / "provenance.incomplete.json").exists()
+
+    # 2. Nested symlinked ancestor: <root>/etc/apt -> <outside>
+    outside_apt = tmp_path / "outside-apt"
+    outside_apt.mkdir()
+    root_apt = _seed_staging_root(tmp_path / "sym-apt-root", operator="piop")
+    (root_apt / "etc").mkdir()
+    (root_apt / "etc" / "apt").symlink_to(outside_apt)
+
+    res_apt = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root_apt),
+        "--lan-subnet",
+        "198.51.100.0/24",
+    )
+    assert res_apt.returncode == 1
+    assert "symlinked ancestor" in res_apt.stderr
+    assert list(outside_apt.rglob("*")) == []
+    assert not (root_apt / "var" / "lib" / "secure-home" / "rollback").exists()
+    assert not (root_apt / "etc" / "docker").exists()
+
+    # 3. Symlinked <root>/var -> <outside> (blocks directories & rollback snapshots)
+    outside_var = tmp_path / "outside-var"
+    outside_var.mkdir()
+    root_var = _seed_staging_root(tmp_path / "sym-var-root", operator="piop")
+    (root_var / "var").symlink_to(outside_var)
+
+    res_var = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root_var),
+        "--lan-subnet",
+        "198.51.100.0/24",
+    )
+    assert res_var.returncode == 1
+    assert "symlinked ancestor" in res_var.stderr
+    assert list(outside_var.rglob("*")) == []
+
+    # 4. Symlinked <root>/opt -> <outside> (blocks provenance & incomplete markers)
+    outside_opt = tmp_path / "outside-opt"
+    outside_opt.mkdir()
+    root_opt = _seed_staging_root(tmp_path / "sym-opt-root", operator="piop")
+    (root_opt / "opt").symlink_to(outside_opt)
+
+    res_opt = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root_opt),
+        "--lan-subnet",
+        "198.51.100.0/24",
+    )
+    assert res_opt.returncode == 1
+    assert "symlinked ancestor" in res_opt.stderr
+    assert list(outside_opt.rglob("*")) == []
+
+    # 5. Generated restore-remote-access.sh refuses symlinked ancestor <root>/etc -> <outside>
+    rb_root = _seed_staging_root(tmp_path / "rb-ancestor-root", operator="piop")
+    (rb_root / "etc").mkdir()
+    (rb_root / "etc" / "nftables.conf").write_text("# orig\n", encoding="utf-8")
+    snap = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'create_remote_access_rollback_snapshot "{rb_root}" 1 0',
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert snap.returncode == 0, snap.stderr
+    rb_dir = Path(snap.stdout.strip())
+    outside_rb_etc = tmp_path / "outside-rb-etc"
+    outside_rb_etc.mkdir()
+    shutil.rmtree(rb_root / "etc")
+    (rb_root / "etc").symlink_to(outside_rb_etc)
+
+    rb_exec = subprocess.run(
+        ["bash", str(rb_dir / "restore-remote-access.sh")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rb_exec.returncode != 0
+    assert "symlinked ancestor" in rb_exec.stderr
+    assert list(outside_rb_etc.rglob("*")) == []
+
+    # 6. check-drift.sh detects symlinked ancestor <root>/etc -> <outside> as DRIFTED
+    drift_res = _run_bash(DEPLOY_PI / "check-drift.sh", "--root", str(root_etc), "--json")
+    assert drift_res.returncode == 1
+    drift_report = json.loads(drift_res.stdout)
+    assert any(
+        item["path"] == "/etc/docker/daemon.json"
+        and item["status"] == "DRIFTED"
+        and "symlinked ancestor" in item["detail"]
+        for item in drift_report["items"]
+    )
+
+    # 7. verify-host-readiness.sh refuses symlinked path inside staging --root
+    ready_res = _run_bash(DEPLOY_PI / "verify-host-readiness.sh", "--root", str(root_etc))
+    assert ready_res.returncode == 1
+    assert "Refusing symlinked path" in ready_res.stderr
+
+    # 8. backup-verify.sh create refuses symlinked <root>/opt and <root>/opt/secure-home/config
+    outside_bkp = tmp_path / "outside-bkp"
+    outside_bkp.mkdir()
+    (outside_bkp / "escaped.json").write_text('{"escaped":true}\n', encoding="utf-8")
+
+    bkp_root_top = tmp_path / "bkp-sym-opt"
+    bkp_root_top.mkdir()
+    (bkp_root_top / "opt").symlink_to(outside_bkp)
+    bkp_out_top = tmp_path / "bkp-out-top"
+    bkp_res_top = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "create",
+        "--root",
+        str(bkp_root_top),
+        "--out-dir",
+        str(bkp_out_top),
+        "--dry-run",
+    )
+    assert bkp_res_top.returncode == 1
+    assert "symlinked ancestor" in bkp_res_top.stderr
+    assert not bkp_out_top.exists()
+
+    bkp_root_sub = tmp_path / "bkp-sym-sub"
+    (bkp_root_sub / "opt" / "secure-home").mkdir(parents=True)
+    (bkp_root_sub / "opt" / "secure-home" / "config").symlink_to(outside_bkp)
+    bkp_out_sub = tmp_path / "bkp-out-sub"
+    bkp_res_sub = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "create",
+        "--root",
+        str(bkp_root_sub),
+        "--out-dir",
+        str(bkp_out_sub),
+        "--dry-run",
+    )
+    assert bkp_res_sub.returncode == 1
+    assert "symlinked subdirectory" in bkp_res_sub.stderr
+    assert not bkp_out_sub.exists()
+
+
+def test_apt_unattended_clears_inherited_origins_empirically(tmp_path: Path) -> None:
+    """apt-51secure-home-unattended must #clear inherited origins before security-only policy."""
+    apt51_src = DEPLOY_PI / "apt-51secure-home-unattended"
+    text = apt51_src.read_text(encoding="utf-8")
+
+    clear_origins = re.search(
+        r"^\s*#clear\s+Unattended-Upgrade::Origins-Pattern;\s*$", text, flags=re.M
+    )
+    clear_allowed = re.search(
+        r"^\s*#clear\s+Unattended-Upgrade::Allowed-Origins;\s*$", text, flags=re.M
+    )
+    origins_block = re.search(r"^\s*Unattended-Upgrade::Origins-Pattern\s*\{", text, flags=re.M)
+    assert clear_origins is not None, "missing #clear Unattended-Upgrade::Origins-Pattern;"
+    assert clear_allowed is not None, "missing #clear Unattended-Upgrade::Allowed-Origins;"
+    assert origins_block is not None, "missing Unattended-Upgrade::Origins-Pattern block"
+    assert clear_origins.start() < origins_block.start()
+    assert clear_allowed.start() < origins_block.start()
+
+    apt_config_bin = shutil.which("apt-config")
+    if apt_config_bin is None:
+        pytest.skip("apt-config binary not installed on this host")
+
+    etc_dir = tmp_path / "etc"
+    parts_dir = etc_dir / "apt.conf.d"
+    parts_dir.mkdir(parents=True)
+    empty_main = tmp_path / "empty-apt.conf"
+    empty_main.write_text("", encoding="utf-8")
+    main_conf = tmp_path / "apt-main.conf"
+    main_conf.write_text(
+        f'Dir::Etc "{etc_dir}";\nDir::Etc::main "{empty_main}";\nDir::Etc::parts "{parts_dir}";\n',
+        encoding="utf-8",
+    )
+
+    # Seed earlier 50unattended-upgrades fragment with non-security origins.
+    (parts_dir / "50unattended-upgrades").write_text(
+        "Unattended-Upgrade::Origins-Pattern {\n"
+        '    "origin=Debian,codename=${distro_codename},label=Debian";\n'
+        '    "origin=Debian,codename=${distro_codename}-updates";\n'
+        "};\n"
+        "Unattended-Upgrade::Allowed-Origins {\n"
+        '    "${distro_id}:${distro_codename}";\n'
+        '    "${distro_id}:${distro_codename}-updates";\n'
+        "};\n",
+        encoding="utf-8",
+    )
+    shutil.copy2(apt51_src, parts_dir / "51secure-home-unattended")
+
+    dump = subprocess.run(
+        [apt_config_bin, "dump", "Unattended-Upgrade"],
+        env={**os.environ, "APT_CONFIG": str(main_conf)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dump.returncode == 0, dump.stderr
+
+    lines = [ln.strip() for ln in dump.stdout.splitlines() if ln.strip()]
+    origins_prefix = "Unattended-Upgrade::Origins-Pattern:: "
+    allowed_prefix = "Unattended-Upgrade::Allowed-Origins:: "
+    origins_entries = [
+        ln.removeprefix(origins_prefix) for ln in lines if ln.startswith(origins_prefix)
+    ]
+    allowed_entries = [
+        ln.removeprefix(allowed_prefix) for ln in lines if ln.startswith(allowed_prefix)
+    ]
+
+    assert origins_entries == [
+        '"origin=Debian,codename=${distro_codename}-security,label=Debian-Security";'
+    ], f"unexpected Origins-Pattern entries: {origins_entries}"
+    assert allowed_entries == [], f"inherited Allowed-Origins were not cleared: {allowed_entries}"
+    assert 'Unattended-Upgrade::Automatic-Reboot "false";' in lines

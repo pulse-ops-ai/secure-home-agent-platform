@@ -68,12 +68,11 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$TARGET_ROOT" != "/" ]; then
-  TARGET_ROOT="${TARGET_ROOT%/}"
-  if [ ! -d "$TARGET_ROOT" ]; then
+  if [ -z "$TARGET_ROOT" ] || [ ! -d "$TARGET_ROOT" ]; then
     printf 'Target --root directory does not exist: %s\n' "$TARGET_ROOT" >&2
     exit 2
   fi
-  TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd)"
+  TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd -P)"
 fi
 
 if [ -n "$FIXTURE_ENV" ] && [ ! -r "$FIXTURE_ENV" ]; then
@@ -134,6 +133,31 @@ MAX_DISK_USED_PCT=85
 
 if [ "$OFFLINE_MODE" -eq 1 ]; then
   printf '%s[OFFLINE FIXTURE MODE — NOT LIVE HOST EVIDENCE] root=%s%s\n' "$C_YELLOW" "$TARGET_ROOT" "$C_OFF"
+fi
+
+# In offline --root staging mode, refuse symlinked ancestors/targets under TARGET_ROOT
+# so read-only verification never escapes the staging root onto live host files.
+if [ "$TARGET_ROOT" != "/" ]; then
+  symlink_escape_found=0
+  for rel_seg in \
+    etc etc/apt etc/apt/apt.conf.d etc/docker etc/systemd etc/systemd/journald.conf.d \
+    etc/ssh etc/ssh/sshd_config.d etc/nftables.conf etc/os-release etc/resolv.conf \
+    opt opt/secure-home opt/secure-home/config opt/secure-home/provenance.json \
+    opt/secure-home/provenance.incomplete.json \
+    var var/lib var/lib/secure-home var/log var/log/journal \
+    run run/secure-home run/secure-home/secrets \
+    boot boot/firmware boot/firmware/cmdline.txt \
+    sys sys/fs sys/fs/cgroup sys/fs/cgroup/cgroup.controllers \
+    usr usr/lib usr/lib/systemd usr/lib/systemd/journald.conf.d; do
+    cand="${TARGET_ROOT}/${rel_seg}"
+    if [ -L "$cand" ]; then
+      printf '  %sFAIL%s  Refusing symlinked path inside staging --root: %s\n' "$C_RED" "$C_OFF" "$cand" >&2
+      symlink_escape_found=1
+    fi
+  done
+  if [ "$symlink_escape_found" -ne 0 ]; then
+    exit 1
+  fi
 fi
 
 unit_is_active() {
@@ -671,10 +695,13 @@ fi
 
 apt_20="$(host_path /etc/apt/apt.conf.d/20auto-upgrades)"
 apt_51="$(host_path /etc/apt/apt.conf.d/51secure-home-unattended)"
-if [ -r "$apt_20" ] && [ -r "$apt_51" ] && grep -q 'Automatic-Reboot "false"' "$apt_51" 2>/dev/null; then
-  pass "Security-only unattended-upgrades drop-ins installed (Automatic-Reboot disabled)"
+if [ -r "$apt_20" ] && [ -r "$apt_51" ] \
+   && grep -qE '^[[:space:]]*#clear[[:space:]]+Unattended-Upgrade::Origins-Pattern;' "$apt_51" 2>/dev/null \
+   && grep -qE '^[[:space:]]*#clear[[:space:]]+Unattended-Upgrade::Allowed-Origins;' "$apt_51" 2>/dev/null \
+   && grep -q 'Automatic-Reboot "false"' "$apt_51" 2>/dev/null; then
+  pass "Security-only unattended-upgrades drop-ins installed (#clear inherited origins, Automatic-Reboot disabled)"
 else
-  fail "Missing or incomplete /etc/apt/apt.conf.d/{20auto-upgrades,51secure-home-unattended}"
+  fail "Missing or incomplete /etc/apt/apt.conf.d/{20auto-upgrades,51secure-home-unattended} (must #clear inherited origins and set Automatic-Reboot false)"
 fi
 
 required_tools="$(fixture_get "PRESENT_TOOLS" 2>/dev/null || echo '')"

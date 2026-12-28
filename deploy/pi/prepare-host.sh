@@ -15,7 +15,8 @@
 #   - Validates LAN_SUBNET strictly (canonical IPv4 CIDR with strict=True) and
 #     refuses ANY subnet overlapping RFC 5737 TEST-NET-1/2/3 on live /.
 #   - Validates --uid and --gid separately as strict non-root integers (1..65534).
-#   - Refuses to write through symlinks at any managed target, directory, or cmdline.
+#   - Refuses to traverse symlinked ancestors or write through symlinks at any
+#     managed target, directory, rollback snapshot, provenance marker, or cmdline.
 #   - Snapshots prior persistent /etc/nftables.conf, live nft ruleset, and (when
 #     --harden-ssh) prior /etc/ssh/sshd_config.d/00-secure-home-hardening.conf into
 #     a protected rollback dir with a self-contained `restore-remote-access.sh`,
@@ -37,6 +38,80 @@ set -euo pipefail
 log_info() { printf '  [INFO]    %s\n' "$1"; }
 log_warn() { printf '  [WARN]    %s\n' "$1"; }
 log_err()  { printf '  [ERROR]   %s\n' "$1" >&2; }
+
+# ---------------------------------------------------------------------------
+# Strict rooted path safety guard (rejects symlinked ancestors & root escapes)
+# ---------------------------------------------------------------------------
+
+assert_safe_rooted_path() {
+  local root_canonical="$1"
+  local abs_target="$2"
+
+  if [ -z "$root_canonical" ] || [ ! -d "$root_canonical" ]; then
+    log_err "Invalid or missing canonical root directory: '${root_canonical}'"
+    return 1
+  fi
+  if [ -z "$abs_target" ] || [[ "$abs_target" != /* ]]; then
+    log_err "Target path must be absolute: '${abs_target}'"
+    return 1
+  fi
+
+  local rel="${abs_target#/}"
+  local -a raw_segs=()
+  local -a clean_segs=()
+  local IFS='/'
+  read -r -a raw_segs <<< "$rel"
+  local seg
+  for seg in "${raw_segs[@]}"; do
+    [ -n "$seg" ] || continue
+    if [ "$seg" = "." ]; then
+      continue
+    fi
+    if [ "$seg" = ".." ]; then
+      log_err "Refusing parent-traversal component '..' in rooted path: ${abs_target}"
+      return 1
+    fi
+    clean_segs+=("$seg")
+  done
+
+  local cur="$root_canonical"
+  local count="${#clean_segs[@]}"
+  local idx=0
+  while [ "$idx" -lt "$count" ]; do
+    seg="${clean_segs[$idx]}"
+    if [ "$cur" = "/" ]; then
+      cur="/${seg}"
+    else
+      cur="${cur}/${seg}"
+    fi
+    if [ -L "$cur" ]; then
+      if [ "$idx" -eq $((count - 1)) ]; then
+        log_err "Refusing to operate on symlink target at ${abs_target} (${cur})"
+      else
+        log_err "Refusing to traverse symlinked ancestor '${cur}' for ${abs_target}"
+      fi
+      return 1
+    fi
+    idx=$((idx + 1))
+  done
+
+  if [ "$root_canonical" != "/" ]; then
+    local resolved=""
+    if command -v realpath >/dev/null 2>&1; then
+      resolved="$(realpath -m -- "$cur")"
+    else
+      resolved="$(python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve(strict=False))' "$cur")"
+    fi
+    case "$resolved" in
+      "$root_canonical"|"$root_canonical"/*) ;;
+      *)
+        log_err "Refusing path escaping root '${root_canonical}': ${abs_target} (resolved=${resolved})"
+        return 1
+        ;;
+    esac
+  fi
+  return 0
+}
 
 # ---------------------------------------------------------------------------
 # Post-disable service helper (directly unit-testable via sourcing)
@@ -110,33 +185,44 @@ create_remote_access_rollback_snapshot() {
   local staging_mode="$2"
   local harden_ssh="$3"
 
-  local rollback_base
+  local root_canonical="/"
   if [ "$staging_mode" -eq 1 ]; then
-    rollback_base="${target_root}/var/lib/secure-home/rollback"
+    if [ -z "$target_root" ] || [ ! -d "$target_root" ]; then
+      log_err "Invalid staging target_root for rollback snapshot: '${target_root}'"
+      return 1
+    fi
+    root_canonical="$(cd "$target_root" && pwd -P)"
+  fi
+
+  local ts rollback_rel rollback_base rollback_dir
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  rollback_rel="/var/lib/secure-home/rollback/${ts}-$$"
+
+  # Reject symlinked ancestors or targets BEFORE creating any rollback directory or reading configs.
+  assert_safe_rooted_path "$root_canonical" "/var/lib/secure-home/rollback" || return 1
+  assert_safe_rooted_path "$root_canonical" "$rollback_rel" || return 1
+  assert_safe_rooted_path "$root_canonical" "/var/lib/secure-home/rollback/LATEST" || return 1
+  assert_safe_rooted_path "$root_canonical" "/etc/nftables.conf" || return 1
+  if [ "$harden_ssh" -eq 1 ]; then
+    assert_safe_rooted_path "$root_canonical" "/etc/ssh/sshd_config.d/00-secure-home-hardening.conf" || return 1
+  fi
+
+  if [ "$staging_mode" -eq 1 ]; then
+    rollback_base="${root_canonical}/var/lib/secure-home/rollback"
+    rollback_dir="${root_canonical}${rollback_rel}"
   else
     rollback_base="/var/lib/secure-home/rollback"
-  fi
-  if [ -L "$rollback_base" ] || [ -L "$(dirname "$rollback_base")" ]; then
-    log_err "Refusing to create rollback snapshot through symlink: ${rollback_base}"
-    return 1
+    rollback_dir="${rollback_rel}"
   fi
   mkdir -p "$rollback_base"
   chmod 0700 "$rollback_base"
-
-  local ts rollback_dir
-  ts="$(date -u +%Y%m%dT%H%M%SZ)"
-  rollback_dir="${rollback_base}/${ts}-$$"
-  if [ -L "$rollback_dir" ]; then
-    log_err "Refusing symlink at rollback dir: ${rollback_dir}"
-    return 1
-  fi
   mkdir -p "$rollback_dir"
   chmod 0700 "$rollback_dir"
 
   local nft_path sshd_path
   if [ "$staging_mode" -eq 1 ]; then
-    nft_path="${target_root}/etc/nftables.conf"
-    sshd_path="${target_root}/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
+    nft_path="${root_canonical}/etc/nftables.conf"
+    sshd_path="${root_canonical}/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
   else
     nft_path="/etc/nftables.conf"
     sshd_path="/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
@@ -179,7 +265,7 @@ create_remote_access_rollback_snapshot() {
   fi
 
   local restore_script="${rollback_dir}/restore-remote-access.sh"
-  python3 - "$restore_script" "$rollback_dir" "$target_root" "$staging_mode" "$harden_ssh" <<'PY'
+  python3 - "$restore_script" "$rollback_dir" "$root_canonical" "$rollback_rel" "$staging_mode" "$harden_ssh" <<'PY'
 import os
 import shlex
 import sys
@@ -187,9 +273,10 @@ from pathlib import Path
 
 script_path = Path(sys.argv[1])
 rollback_dir = sys.argv[2]
-target_root = sys.argv[3]
-staging_mode = sys.argv[4]
-harden_ssh = sys.argv[5]
+root_canonical = sys.argv[3]
+rollback_rel = sys.argv[4]
+staging_mode = sys.argv[5]
+harden_ssh = sys.argv[6]
 
 content = f"""#!/usr/bin/env bash
 # Auto-generated self-contained remote-access rollback script.
@@ -199,16 +286,88 @@ content = f"""#!/usr/bin/env bash
 set -euo pipefail
 
 ROLLBACK_DIR={shlex.quote(rollback_dir)}
-TARGET_ROOT={shlex.quote(target_root)}
+ROOT_CANONICAL={shlex.quote(root_canonical)}
+ROLLBACK_REL={shlex.quote(rollback_rel)}
 STAGING_MODE={shlex.quote(staging_mode)}
 HARDEN_SSH={shlex.quote(harden_ssh)}
 
+assert_safe_rooted_path() {{
+  local root_c="$1"
+  local abs_target="$2"
+  if [ -z "$root_c" ] || [ ! -d "$root_c" ]; then
+    printf '  [ERROR]   Invalid root directory for rollback: %s\\n' "$root_c" >&2
+    return 1
+  fi
+  if [ -z "$abs_target" ] || [[ "$abs_target" != /* ]]; then
+    printf '  [ERROR]   Target path must be absolute: %s\\n' "$abs_target" >&2
+    return 1
+  fi
+  local rel="${{abs_target#/}}"
+  local -a raw_segs=()
+  local -a clean_segs=()
+  local IFS='/'
+  read -r -a raw_segs <<< "$rel"
+  local seg
+  for seg in "${{raw_segs[@]}}"; do
+    [ -n "$seg" ] || continue
+    [ "$seg" = "." ] && continue
+    if [ "$seg" = ".." ]; then
+      printf '  [ERROR]   Refusing parent traversal in rollback path: %s\\n' "$abs_target" >&2
+      return 1
+    fi
+    clean_segs+=("$seg")
+  done
+  local cur="$root_c"
+  local count="${{#clean_segs[@]}}"
+  local idx=0
+  while [ "$idx" -lt "$count" ]; do
+    seg="${{clean_segs[$idx]}}"
+    if [ "$cur" = "/" ]; then
+      cur="/${{seg}}"
+    else
+      cur="${{cur}}/${{seg}}"
+    fi
+    if [ -L "$cur" ]; then
+      if [ "$idx" -eq $((count - 1)) ]; then
+        printf '  [ERROR]   Refusing rollback on symlink target at %s (%s)\\n' "$abs_target" "$cur" >&2
+      else
+        printf '  [ERROR]   Refusing rollback through symlinked ancestor %s for %s\\n' "$cur" "$abs_target" >&2
+      fi
+      return 1
+    fi
+    idx=$((idx + 1))
+  done
+  if [ "$root_c" != "/" ]; then
+    local resolved=""
+    if command -v realpath >/dev/null 2>&1; then
+      resolved="$(realpath -m -- "$cur")"
+    else
+      resolved="$(python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve(strict=False))' "$cur")"
+    fi
+    case "$resolved" in
+      "$root_c"|"$root_c"/*) ;;
+      *)
+        printf '  [ERROR]   Refusing rollback path escaping root %s: %s (resolved=%s)\\n' "$root_c" "$abs_target" "$resolved" >&2
+        return 1
+        ;;
+    esac
+  fi
+  return 0
+}}
+
 if [ "$STAGING_MODE" = "1" ]; then
-  NFT_PATH="${{TARGET_ROOT}}/etc/nftables.conf"
-  SSHD_PATH="${{TARGET_ROOT}}/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
+  NFT_PATH="${{ROOT_CANONICAL}}/etc/nftables.conf"
+  SSHD_PATH="${{ROOT_CANONICAL}}/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
 else
   NFT_PATH="/etc/nftables.conf"
   SSHD_PATH="/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
+fi
+
+# Verify rollback directory and every target path have zero symlinked ancestors before any write.
+assert_safe_rooted_path "$ROOT_CANONICAL" "${{ROLLBACK_REL}}/rollback-status.json"
+assert_safe_rooted_path "$ROOT_CANONICAL" "/etc/nftables.conf"
+if [ "$HARDEN_SSH" = "1" ]; then
+  assert_safe_rooted_path "$ROOT_CANONICAL" "/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
 fi
 
 nft_action="untouched"
@@ -312,15 +471,22 @@ write_incomplete_provenance_marker() {
   local rollback_rc="$5"
   local explicit_status="${6:-}"
 
+  local root_canonical="/"
+  if [ "$staging_mode" -eq 1 ]; then
+    if [ -z "$target_root" ] || [ ! -d "$target_root" ]; then
+      log_err "Invalid staging target_root for incomplete provenance marker: '${target_root}'"
+      return 1
+    fi
+    root_canonical="$(cd "$target_root" && pwd -P)"
+  fi
+
+  assert_safe_rooted_path "$root_canonical" "/opt/secure-home/provenance.incomplete.json" || return 1
+
   local marker_path
   if [ "$staging_mode" -eq 1 ]; then
-    marker_path="${target_root}/opt/secure-home/provenance.incomplete.json"
+    marker_path="${root_canonical}/opt/secure-home/provenance.incomplete.json"
   else
     marker_path="/opt/secure-home/provenance.incomplete.json"
-  fi
-  if [ -L "$marker_path" ] || [ -L "$(dirname "$marker_path")" ]; then
-    log_err "Refusing to write incomplete provenance marker through symlink: ${marker_path}"
-    return 1
   fi
   mkdir -p "$(dirname "$marker_path")"
   python3 - "$marker_path" "$reason" "$rollback_dir" "$rollback_rc" "$staging_mode" "$explicit_status" <<'PY'
@@ -530,7 +696,7 @@ EOF
   fi
 
   # Normalize TARGET_ROOT (canonicalize symlinks/slashes so /// or /tmp/.. resolve cleanly).
-  if [ ! -d "$target_root" ]; then
+  if [ -z "$target_root" ] || [ ! -d "$target_root" ]; then
     printf 'Target --root directory does not exist: %s\n' "$target_root" >&2
     exit 2
   fi
@@ -638,6 +804,7 @@ PY
 
     local auth_keys_path
     if [ "$staging_mode" -eq 1 ]; then
+      assert_safe_rooted_path "$target_root" "/home/${operator_user}/.ssh/authorized_keys" || exit 1
       auth_keys_path="${target_root}/home/${operator_user}/.ssh/authorized_keys"
     else
       local op_home
@@ -737,7 +904,8 @@ PY
 
   trap cleanup_temp_files EXIT
 
-  # Plan remote-access mutations read-only first (zero writes).
+  # Plan remote-access mutations AND validate EVERY rooted path for symlinked
+  # ancestors read-only first (BEFORE creating rollback snapshots or writing a byte!).
   python3 - \
     "$repo_root" \
     "$manifest_path" \
@@ -747,6 +915,7 @@ PY
     "$resolved_uid" \
     "$resolved_gid" \
     "$harden_ssh" \
+    "$disable_autologin" \
     "$plan_remote_file" <<'PY'
 import hashlib, json, os, re, sys
 from pathlib import Path
@@ -759,11 +928,66 @@ lan_subnet = sys.argv[5]
 uid_str = sys.argv[6]
 gid_str = sys.argv[7]
 harden_ssh = sys.argv[8] == "1"
-plan_out = Path(sys.argv[9])
+disable_autologin = sys.argv[9] == "1"
+plan_out = Path(sys.argv[10])
 
-def map_path(abs_target: str) -> Path:
-    rel = abs_target.lstrip("/")
-    return Path("/") / rel if not is_staging else target_root / rel
+root_canonical = Path("/") if not is_staging else target_root.resolve(strict=True)
+
+def assert_safe_rooted_path(abs_target: str) -> Path:
+    if not abs_target or not abs_target.startswith("/"):
+        print(f"  [ERROR]   Target path must be absolute: {abs_target!r}", file=sys.stderr)
+        sys.exit(1)
+    raw_parts = [p for p in abs_target.lstrip("/").split("/") if p and p != "."]
+    if any(p == ".." for p in raw_parts):
+        print(f"  [ERROR]   Refusing parent-traversal component '..' in {abs_target}", file=sys.stderr)
+        sys.exit(1)
+    cur = root_canonical
+    for idx, seg in enumerate(raw_parts):
+        cur = cur / seg
+        if cur.is_symlink():
+            if idx == len(raw_parts) - 1:
+                print(
+                    f"  [ERROR]   Refusing to operate on symlink target at {abs_target} ({cur})",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"  [ERROR]   Refusing to traverse symlinked ancestor '{cur}' for {abs_target}",
+                    file=sys.stderr,
+                )
+            sys.exit(1)
+    if is_staging:
+        resolved = cur.resolve(strict=False)
+        if resolved != root_canonical and root_canonical not in resolved.parents:
+            print(
+                f"  [ERROR]   Refusing path escaping staging root '{root_canonical}': {abs_target} (resolved={resolved})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    return cur
+
+# Pre-validate ALL directories, active managed files, cmdline, optional autologin,
+# provenance, and rollback paths BEFORE creating any rollback snapshot or writing anything.
+for dspec in manifest["directories"]:
+    assert_safe_rooted_path(dspec["path"])
+
+for entry in manifest["managed_files"]:
+    if entry.get("optional") and entry.get("feature") == "ssh_hardening" and not harden_ssh:
+        continue
+    assert_safe_rooted_path(entry["target_path"])
+
+cmdline_rel = manifest["kernel_requirements"]["cmdline_path"]
+assert_safe_rooted_path(cmdline_rel)
+assert_safe_rooted_path(f"{cmdline_rel}.bak")
+
+if disable_autologin:
+    assert_safe_rooted_path("/etc/systemd/system/getty@tty1.service.d/autologin.conf")
+    assert_safe_rooted_path("/etc/lightdm/lightdm.conf")
+
+assert_safe_rooted_path("/opt/secure-home/provenance.json")
+assert_safe_rooted_path("/opt/secure-home/provenance.incomplete.json")
+assert_safe_rooted_path("/var/lib/secure-home/rollback")
+assert_safe_rooted_path("/var/lib/secure-home/rollback/LATEST")
 
 remote_changes = []
 for entry in manifest["managed_files"]:
@@ -789,10 +1013,7 @@ for entry in manifest["managed_files"]:
         if count != 1:
             print("  [ERROR]   Failed to substitute LAN_SUBNET in nftables template", file=sys.stderr)
             sys.exit(1)
-    dst = map_path(entry["target_path"])
-    if dst.is_symlink():
-        print(f"  [ERROR]   Refusing to operate on symlink at {entry['target_path']} ({dst})", file=sys.stderr)
-        sys.exit(1)
+    dst = assert_safe_rooted_path(entry["target_path"])
     want_sha = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
     changed = True
     if dst.is_file():
@@ -906,14 +1127,40 @@ manifest_bytes = manifest_path.read_bytes()
 manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
 manifest = json.loads(manifest_bytes.decode("utf-8"))
 
-def map_path(abs_target: str) -> Path:
-    rel = abs_target.lstrip("/")
-    return Path("/") / rel if not is_staging else target_root / rel
+root_canonical = Path("/") if not is_staging else target_root.resolve(strict=True)
 
-def refuse_symlink(path: Path, label: str) -> None:
-    if path.is_symlink():
-        print(f"  [ERROR]   Refusing to operate on symlink at {label} ({path})", file=sys.stderr)
+def assert_safe_rooted_path(abs_target: str) -> Path:
+    if not abs_target or not abs_target.startswith("/"):
+        print(f"  [ERROR]   Target path must be absolute: {abs_target!r}", file=sys.stderr)
         sys.exit(1)
+    raw_parts = [p for p in abs_target.lstrip("/").split("/") if p and p != "."]
+    if any(p == ".." for p in raw_parts):
+        print(f"  [ERROR]   Refusing parent-traversal component '..' in {abs_target}", file=sys.stderr)
+        sys.exit(1)
+    cur = root_canonical
+    for idx, seg in enumerate(raw_parts):
+        cur = cur / seg
+        if cur.is_symlink():
+            if idx == len(raw_parts) - 1:
+                print(
+                    f"  [ERROR]   Refusing to operate on symlink target at {abs_target} ({cur})",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"  [ERROR]   Refusing to traverse symlinked ancestor '{cur}' for {abs_target}",
+                    file=sys.stderr,
+                )
+            sys.exit(1)
+    if is_staging:
+        resolved = cur.resolve(strict=False)
+        if resolved != root_canonical and root_canonical not in resolved.parents:
+            print(
+                f"  [ERROR]   Refusing path escaping staging root '{root_canonical}': {abs_target} (resolved={resolved})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    return cur
 
 def chown_if_live(path: Path, owner: str, group: str) -> None:
     if is_staging or not is_root_uid:
@@ -940,8 +1187,7 @@ for entry in manifest["managed_files"]:
 
 # 2. Directories
 for dspec in manifest["directories"]:
-    dpath = map_path(dspec["path"])
-    refuse_symlink(dpath, dspec["path"])
+    dpath = assert_safe_rooted_path(dspec["path"])
     mode_int = int(dspec["mode"], 8)
     if not dpath.exists():
         if is_apply:
@@ -1003,8 +1249,7 @@ for entry in managed_ordered:
 
     rendered_bytes = rendered_text.encode("utf-8")
     rendered_sha = hashlib.sha256(rendered_bytes).hexdigest()
-    dst_path = map_path(entry["target_path"])
-    refuse_symlink(dst_path, entry["target_path"])
+    dst_path = assert_safe_rooted_path(entry["target_path"])
     mode_int = int(entry["mode"], 8)
 
     needs_write = True
@@ -1083,8 +1328,7 @@ for entry in managed_ordered:
 
 # 4. Optional autologin disable (owner-selected Track 4 host planning default, opt-in)
 if disable_autologin:
-    getty_autologin = map_path("/etc/systemd/system/getty@tty1.service.d/autologin.conf")
-    refuse_symlink(getty_autologin, "/etc/systemd/system/getty@tty1.service.d/autologin.conf")
+    getty_autologin = assert_safe_rooted_path("/etc/systemd/system/getty@tty1.service.d/autologin.conf")
     if getty_autologin.is_file():
         if is_apply:
             getty_autologin.unlink()
@@ -1092,8 +1336,7 @@ if disable_autologin:
             print("  [REMOVED]   /etc/systemd/system/getty@tty1.service.d/autologin.conf")
         else:
             print("  [PLAN]      remove /etc/systemd/system/getty@tty1.service.d/autologin.conf")
-    lightdm_conf = map_path("/etc/lightdm/lightdm.conf")
-    refuse_symlink(lightdm_conf, "/etc/lightdm/lightdm.conf")
+    lightdm_conf = assert_safe_rooted_path("/etc/lightdm/lightdm.conf")
     if lightdm_conf.is_file():
         raw_ldm = lightdm_conf.read_text(encoding="utf-8")
         new_ldm, n_sub = re.subn(
@@ -1120,8 +1363,7 @@ if disable_autologin:
 
 # 5. Kernel memory cgroup cmdline check / optional safe atomic update
 cmdline_rel = manifest["kernel_requirements"]["cmdline_path"]
-cmdline_path = map_path(cmdline_rel)
-refuse_symlink(cmdline_path, cmdline_rel)
+cmdline_path = assert_safe_rooted_path(cmdline_rel)
 req_params = manifest["kernel_requirements"]["required_cmdline_params"]
 if cmdline_path.is_file():
     cmdline_raw = cmdline_path.read_text(encoding="utf-8").strip()
@@ -1135,8 +1377,7 @@ if cmdline_path.is_file():
     elif enable_mem_cgroup:
         new_cmdline_bytes = (" ".join(tokens + missing_params) + "\n").encode("utf-8")
         if is_apply:
-            backup_path = Path(f"{cmdline_path}.bak")
-            refuse_symlink(backup_path, f"{cmdline_rel}.bak")
+            backup_path = assert_safe_rooted_path(f"{cmdline_rel}.bak")
             if not backup_path.exists():
                 shutil.copy2(cmdline_path, backup_path)
             orig_mode = os.stat(cmdline_path).st_mode & 0o7777
@@ -1175,8 +1416,7 @@ if is_apply and is_staging:
         sys.exit(0)
 
 # 6. Non-secret provenance manifest (/opt/secure-home/provenance.json)
-prov_path = map_path("/opt/secure-home/provenance.json")
-refuse_symlink(prov_path, "/opt/secure-home/provenance.json")
+prov_path = assert_safe_rooted_path("/opt/secure-home/provenance.json")
 enabled_features = ["ssh_hardening"] if harden_ssh else []
 stable_payload = {
     "schema_version": "1.0.0",
@@ -1225,8 +1465,8 @@ else:
 
 # Clear any prior incomplete marker upon successful staging/apply write.
 if is_apply:
-    inc_path = map_path("/opt/secure-home/provenance.incomplete.json")
-    if inc_path.is_file() and not inc_path.is_symlink():
+    inc_path = assert_safe_rooted_path("/opt/secure-home/provenance.incomplete.json")
+    if inc_path.is_file():
         inc_path.unlink()
 
 changed_track_path.write_text("\n".join(changed_ids) + ("\n" if changed_ids else ""), encoding="utf-8")

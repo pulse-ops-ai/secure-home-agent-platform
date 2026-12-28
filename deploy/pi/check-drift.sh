@@ -88,12 +88,11 @@ if [ ! -f "$MANIFEST_PATH" ]; then
 fi
 
 if [ "$TARGET_ROOT" != "/" ]; then
-  TARGET_ROOT="${TARGET_ROOT%/}"
-  if [ ! -d "$TARGET_ROOT" ]; then
+  if [ -z "$TARGET_ROOT" ] || [ ! -d "$TARGET_ROOT" ]; then
     printf 'Target --root directory does not exist: %s\n' "$TARGET_ROOT" >&2
     exit 2
   fi
-  TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd)"
+  TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd -P)"
 fi
 
 python3 - "$MANIFEST_PATH" "$TARGET_ROOT" "$JSON_OUTPUT" "$REQUIRE_SSH_HARDENING" <<'PY'
@@ -110,6 +109,7 @@ target_root = Path(sys.argv[2])
 json_mode = sys.argv[3] == "1"
 require_ssh = sys.argv[4] == "1"
 is_staging = str(target_root) != "/"
+root_canonical = Path("/") if not is_staging else target_root.resolve(strict=True)
 # os.stat() exposes uid/gid even for non-root users on live /.
 check_owner = not is_staging
 
@@ -125,9 +125,22 @@ except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(msg, file=sys.stderr)
     sys.exit(2)
 
-def map_path(abs_target: str) -> Path:
-    rel = abs_target.lstrip("/")
-    return Path("/") / rel if not is_staging else target_root / rel
+def inspect_rooted_path(abs_target: str) -> tuple[Path, str | None]:
+    raw_parts = [p for p in abs_target.lstrip("/").split("/") if p and p != "."]
+    if any(p == ".." for p in raw_parts):
+        return root_canonical, f"unsafe parent traversal in path {abs_target}"
+    cur = root_canonical
+    for idx, seg in enumerate(raw_parts):
+        cur = cur / seg
+        if cur.is_symlink():
+            if idx == len(raw_parts) - 1:
+                return cur, f"symlink target '{cur}' violates baseline"
+            return cur, f"symlinked ancestor '{cur}' violates baseline"
+    if is_staging:
+        resolved = cur.resolve(strict=False)
+        if resolved != root_canonical and root_canonical not in resolved.parents:
+            return cur, f"resolved path '{resolved}' escapes staging root '{root_canonical}'"
+    return cur, None
 
 def owner_group_str(st: os.stat_result) -> str:
     try:
@@ -143,8 +156,18 @@ def owner_group_str(st: os.stat_result) -> str:
 results = []
 
 # 0. Fail closed if an interrupted/failed apply left an incomplete marker.
-inc_path = map_path("/opt/secure-home/provenance.incomplete.json")
-if inc_path.exists():
+inc_path, inc_err = inspect_rooted_path("/opt/secure-home/provenance.incomplete.json")
+if inc_err:
+    results.append(
+        {
+            "kind": "provenance",
+            "id": "provenance-incomplete",
+            "path": "/opt/secure-home/provenance.incomplete.json",
+            "status": "DRIFTED",
+            "detail": inc_err,
+        }
+    )
+elif inc_path.exists():
     results.append(
         {
             "kind": "provenance",
@@ -156,11 +179,21 @@ if inc_path.exists():
     )
 
 # 1. Check provenance.json
-prov_path = map_path("/opt/secure-home/provenance.json")
+prov_path, prov_err = inspect_rooted_path("/opt/secure-home/provenance.json")
 prov_by_id = {}
 enabled_features: set[str] = set()
 prov_obj = None
-if not prov_path.is_file():
+if prov_err:
+    results.append(
+        {
+            "kind": "provenance",
+            "id": "provenance",
+            "path": "/opt/secure-home/provenance.json",
+            "status": "DRIFTED",
+            "detail": prov_err,
+        }
+    )
+elif not prov_path.is_file():
     results.append(
         {
             "kind": "provenance",
@@ -235,7 +268,18 @@ else:
 
 # 2. Check canonical directories
 for dspec in manifest.get("directories", []):
-    dpath = map_path(dspec["path"])
+    dpath, derr = inspect_rooted_path(dspec["path"])
+    if derr:
+        results.append(
+            {
+                "kind": "directory",
+                "id": dspec["path"],
+                "path": dspec["path"],
+                "status": "DRIFTED",
+                "detail": derr,
+            }
+        )
+        continue
     if not dpath.is_dir():
         results.append(
             {
@@ -281,9 +325,21 @@ for dspec in manifest.get("directories", []):
 # 3. Check managed host files
 for entry in manifest.get("managed_files", []):
     fid = entry["id"]
-    fpath = map_path(entry["target_path"])
+    fpath, ferr = inspect_rooted_path(entry["target_path"])
     is_optional = bool(entry.get("optional"))
     feature = entry.get("feature", "")
+
+    if ferr:
+        results.append(
+            {
+                "kind": "file",
+                "id": fid,
+                "path": entry["target_path"],
+                "status": "DRIFTED",
+                "detail": ferr,
+            }
+        )
+        continue
 
     if is_optional:
         feature_required = (feature == "ssh_hardening" and require_ssh) or (feature in enabled_features)
