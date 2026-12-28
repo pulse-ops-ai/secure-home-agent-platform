@@ -207,6 +207,7 @@ action in its own change.
 | [ADR-0025](ADR-0025-select-home-assistant-credential-strategy.md) | Select Home Assistant credential strategy | **Proposed** | [`services/control-plane/`](../../services/control-plane/), [`deploy/`](../../deploy/) | [U10](../architecture/unresolved-decisions.md#u10) — Home Assistant credential strategy (issue #15) |
 | [ADR-0026](ADR-0026-choose-household-openfga-topology.md) | Choose a dedicated local-first Pi OpenFGA runtime and store for household authorization | **Proposed** | [`services/control-plane/`](../../services/control-plane/), [`deploy/`](../../deploy/) | [U8](../architecture/unresolved-decisions.md#u8) — household OpenFGA runtime and store topology (issue #13) |
 | [ADR-0027](ADR-0027-select-agent-run-workload-identity.md) | Select short-lived, run-scoped workload identity for agent runs | **Proposed** | [`services/control-plane/`](../../services/control-plane/), [`services/runner-control/`](../../services/runner-control/), [`profiles/`](../../profiles/), [`deploy/`](../../deploy/) | [U2](../architecture/unresolved-decisions.md#u2) — workload-identity mechanism for runner credentials (issue #7) |
+| [ADR-0028](ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md) | Manage Home Assistant Container lifecycle on `home-agent-pi` under a two-stage governance boundary | **Proposed** | [`deploy/`](../../deploy/), [`docs/operations/`](../operations/INDEX.md) | Home Assistant Container hosting, narrow `deploy/` governance boundary, and Stage A vs. Stage B authorization separation (resolves no item in U1–U11) |
 
 > **ADR-0020 is `Proposed`.** [U4](../architecture/unresolved-decisions.md#u4) is
 > **still open**, and L9 (#57) remains gated. It selects a deployment topology
@@ -241,6 +242,24 @@ action in its own change.
 > [ADR-0008](ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md),
 > and [ADR-0009](ADR-0009-define-degraded-mode-and-offline-authorization.md)
 > already define — it changes no accepted ADR and no contract.
+>
+> **ADR-0028 is `Proposed`.** It resolves no item in
+> [`unresolved-decisions.md`](../architecture/unresolved-decisions.md)
+> (U1–U11), alters neither [`deploy/AGENTS.md`](../../deploy/AGENTS.md) nor
+> [`deploy/README.md`](../../deploy/README.md), authors no Home Assistant
+> deployment file under [`deploy/`](../../deploy/), and authorizes no live
+> launch on `home-agent-pi`. It proposes retaining Debian 13 + Docker Compose
+> (rejecting Home Assistant OS), distinguishing inert digest-pinned container
+> deployment descriptors (`deploy/home-assistant/`, Path 1B) from non-Git
+> household HA configuration/state, enforcing a two-phase Stage A onboarding
+> firewall (SSH local-forward loopback-only onboarding before Phase 2 LAN/tailnet
+> discovery rules), and separating Stage A standalone Home Assistant Container
+> setup (zero coupling to OpenFGA, agent runners, workload identity, Gridwise,
+> or Bitwarden) from Stage B Secure Home control-plane read-only integration
+> (which stays gated on Proposed
+> [ADR-0025](ADR-0025-select-home-assistant-credential-strategy.md), Proposed
+> [ADR-0026](ADR-0026-choose-household-openfga-topology.md), and `#131`
+> readiness).
 
 ### ADR-0023 acceptance record
 
@@ -757,6 +776,7 @@ GATE-U4 was not satisfied, and PR #113 remains frozen and untouched.
 | the one-shot pre-registry acceptance bridge | **ADR-0021 §§7–7a/12** and Accepted [ADR-0024](ADR-0024-permit-one-atomic-pre-registry-governance-acceptance-bridge.md); selected and consumed by its atomic pair, no future manual acceptance |
 | a provider instruction file or provider-native skill | **ADR-0014**, ADR-0011 |
 | deployment assets | ADR-0002, ADR-0011 |
+| Home Assistant Container hosting, lifecycle, or `deploy/home-assistant/` boundary | ADR-0002, ADR-0004, ADR-0009 + **ADR-0028** (`Proposed` — decides nothing yet; Stage B control-plane integration also governed by Proposed ADR-0025 and Proposed ADR-0026) |
 | a TypeScript package, app, or API contract | **ADR-0012** + [`../architecture/api-contract-model.md`](../architecture/api-contract-model.md) |
 | the TypeScript compiler, lint policy/engine, formatting authority, compiler-API compatibility seam, or tooling vulnerability response | **ADR-0012** + **ADR-0022** (`Accepted` — architecture decided; both implementation scopes remain separately unauthorized) |
 | an OpenAPI, MCP, or metadata surface | **ADR-0012**, ADR-0004 |
