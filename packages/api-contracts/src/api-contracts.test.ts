@@ -15,10 +15,12 @@ import {
   GarageDoorProjectionConfig,
   GarageDoorStateParams,
   GetGarageDoorState,
+  GetSolarGeneration,
   HOUSEHOLD_OPERATION_CATALOG,
   OpenApiProjectionError,
   OperationCatalogError,
   OperationContractError,
+  SolarMeterParams,
   defineOperation,
   defineOperationCatalog,
   projectOpenApiDocument,
@@ -638,6 +640,45 @@ describe('deterministic single-source OpenAPI 3.1.0 projection (EX-HH-006, PROP-
       'application/json' in (getOp?.responses.default.content as Record<string, unknown>),
     ).toBe(false)
 
+    // Solar generation operation projection (`GET /v1/energy/solar/{meterId}/state`).
+    const getSolarOp = first.paths['/v1/energy/solar/{meterId}/state']?.['get']
+    expect(getSolarOp).toBeDefined()
+    expect(getSolarOp?.operationId).toBe('energy.getSolarGeneration')
+    expect(getSolarOp?.requestBody).toBeUndefined()
+    expect(getSolarOp?.parameters).toEqual([
+      expect.objectContaining({ name: 'meterId', in: 'path', required: true }),
+    ])
+    expect(getSolarOp?.['x-capability']).toBe('household.energy.solar.read')
+    expect(getSolarOp?.['x-sensitivity']).toBe('non-sensitive')
+    expect(getSolarOp?.['x-side-effect']).toBe('read-only')
+    expect(getSolarOp?.['x-confirmation']).toBe('none')
+    expect(getSolarOp?.['x-idempotency']).toBe('inherent')
+    expect(getSolarOp?.['x-mcp']).toEqual(GetSolarGeneration.mcp)
+    expect(getSolarOp?.responses['200']).toEqual({
+      description: GetSolarGeneration.summary,
+      content: {
+        'application/json': {
+          schema: { $ref: '#/components/schemas/SolarGenerationStateResourceResponse' },
+        },
+      },
+    })
+    expect(getSolarOp?.responses.default).toEqual({
+      description: 'RFC 9457 ProblemDetails error response.',
+      content: {
+        'application/problem+json': {
+          schema: { $ref: '#/components/schemas/ProblemDetails' },
+        },
+      },
+    })
+    expect(first.components.schemas['SolarGenerationStateOutcome']).toBeDefined()
+    expect(first.components.schemas['SolarGenerationKnownValue']).toBeDefined()
+    expect(SolarMeterParams.parse({ meterId: 'energy:solar-main' }).meterId).toBe(
+      'energy:solar-main',
+    )
+    const serializedOpenApi = JSON.stringify(first).toLowerCase()
+    expect(serializedOpenApi).not.toContain('gridwise')
+    expect(serializedOpenApi).not.toContain('tesla')
+
     // Single-source proof: core schemas live in components.schemas and no unimplemented
     // collection query schemas leak onto the single-door OpenAPI document.
     expect(first.components.schemas['GarageDoorStateOutcome']).toBeDefined()
@@ -759,5 +800,146 @@ describe('deterministic single-source OpenAPI 3.1.0 projection (EX-HH-006, PROP-
       OpenApiProjectionError,
     )
     expect(Object.hasOwn(Object.prototype, 'type')).toBe(false)
+  })
+})
+
+describe('GetSolarGeneration operation contract and runtime validation', () => {
+  const validSolarResource = {
+    kind: 'device' as const,
+    id: 'energy:solar-main',
+    sensitivity: 'non-sensitive' as const,
+    home_id: 'home:primary',
+    capability_class: 'capability:energy_telemetry',
+  }
+
+  const validSolarMeta = {
+    operation_id: 'energy.getSolarGeneration',
+    request_id: 'req-01j0000000000000000000009',
+    correlation_id: 'corr-01j0000000000000000000009',
+    generated_at: '2026-08-06T12:00:01Z',
+    schema_version: '2.0.0',
+    warnings: [],
+  }
+
+  it('validates meterId path params, rejects query/body fail-closed, and validates all four solar state outcomes', () => {
+    const validIn = validateOperationInput(GetSolarGeneration, {
+      params: { meterId: 'energy:solar-main' },
+    })
+    expect(validIn.ok).toBe(true)
+    if (validIn.ok) {
+      expect(validIn.value.params.meterId).toBe('energy:solar-main')
+      expect(validIn.value.query).toBeUndefined()
+    }
+
+    expect(
+      validateOperationInput(GetSolarGeneration, {
+        params: { meterId: 'energy:solar-main' },
+        query: { fields: ['generation_w'] },
+      }).ok,
+    ).toBe(false)
+
+    expect(
+      validateOperationInput(GetSolarGeneration, {
+        params: { meterId: 'energy:solar-main' },
+        body: { reserve_pct: 50 },
+      }).ok,
+    ).toBe(false)
+
+    expect(GetSolarGeneration.sensitivity).toBe('non-sensitive')
+    expect(GetSolarGeneration.capability).toBe('household.energy.solar.read')
+    expect(GetSolarGeneration.mcp.eligible).toBe(false)
+    expect(GetSolarGeneration.degradedMode.class).toBe('FAIL_CLOSED')
+    expect(GetSolarGeneration.degradedMode.byRequester).toEqual({
+      predeclared_local_automation: 'CONTINUE',
+      interactive_human: 'FAIL_CLOSED',
+      agent: 'FAIL_CLOSED',
+    })
+
+    const validResponses = [
+      {
+        kind: 'resource',
+        data: {
+          outcome: 'known',
+          resource: validSolarResource,
+          value: { generation_w: 4250, generation_kw: 4.25, raw_reading_w: 4250 },
+          freshness: {
+            status: 'fresh',
+            observed_at: '2026-08-06T12:00:00Z',
+            received_at: '2026-08-06T12:00:01Z',
+            max_age_seconds: 60,
+          },
+        },
+        meta: validSolarMeta,
+      },
+      {
+        kind: 'resource',
+        data: {
+          outcome: 'known',
+          resource: validSolarResource,
+          value: { generation_w: 0, generation_kw: 0, raw_reading_w: -12 },
+          freshness: {
+            status: 'stale',
+            observed_at: '2026-08-06T11:30:00Z',
+            received_at: '2026-08-06T12:00:01Z',
+            max_age_seconds: 60,
+          },
+        },
+        meta: {
+          ...validSolarMeta,
+          warnings: [
+            {
+              code: 'freshness.stale',
+              message: 'Observation exceeded freshness budget.',
+              resource_id: 'energy:solar-main',
+            },
+          ],
+        },
+      },
+      {
+        kind: 'resource',
+        data: {
+          outcome: 'unknown',
+          resource: validSolarResource,
+          reason_code: 'sensor_indeterminate',
+          detail: 'Solar generation telemetry missing or null.',
+          evaluated_at: '2026-08-06T12:00:01Z',
+        },
+        meta: validSolarMeta,
+      },
+      {
+        kind: 'resource',
+        data: {
+          outcome: 'unavailable',
+          resource: validSolarResource,
+          unavailable_dependency: 'energy-telemetry-provider',
+          reason_code: 'dependency_unreachable',
+          detail: 'Energy telemetry provider unreachable.',
+          evaluated_at: '2026-08-06T12:00:01Z',
+        },
+        meta: validSolarMeta,
+      },
+    ]
+
+    for (const response of validResponses) {
+      expect(validateOperationResponse(GetSolarGeneration, response).ok).toBe(true)
+    }
+
+    // Extra household load / battery fields must fail closed.
+    expect(
+      validateOperationResponse(GetSolarGeneration, {
+        kind: 'resource',
+        data: {
+          outcome: 'known',
+          resource: validSolarResource,
+          value: { generation_w: 4250, generation_kw: 4.25, raw_reading_w: 4250, home_w: 1800 },
+          freshness: {
+            status: 'fresh',
+            observed_at: '2026-08-06T12:00:00Z',
+            received_at: '2026-08-06T12:00:01Z',
+          },
+        },
+        meta: validSolarMeta,
+      }).ok,
+    ).toBe(false)
   })
 })

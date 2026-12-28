@@ -6,7 +6,10 @@
  * `sdkResult.kind === 'ok'`, `outcome === 'known'`, `position === 'closed'`,
  * and `freshness.status === 'fresh'`.
  */
-import { type GetGarageDoorStateResult } from '@secure-home/agent-sdk'
+import {
+  type GetGarageDoorStateResult,
+  type GetSolarGenerationResult,
+} from '@secure-home/agent-sdk'
 import { type PlatformResourceIdT, type ResponseWarningT } from '@secure-home/contracts'
 import {
   isAuthorizationDeniedProblem,
@@ -22,7 +25,9 @@ import {
   type HomeStatusQuestionPolarity,
   type HomeStatusRefusalReason,
   type HomeStatusResolvedDoor,
+  type HomeStatusResolvedSolarMeter,
   type HomeStatusRunEvidence,
+  type HomeStatusSolarMeterCatalogEntry,
 } from './types.js'
 
 const EMPTY_WARNINGS: readonly ResponseWarningT[] = Object.freeze([])
@@ -87,23 +92,26 @@ export function buildRefusedUngrantedResult(
   switch (refusalReason) {
     case 'actuation_not_granted':
       message =
-        'Refused: this read-only home-status agent does not have actuation capability and cannot open, close, unlock, disarm, or modify household devices.'
+        'Refused: this read-only home-status agent does not have actuation capability and cannot open, close, unlock, disarm, export or discharge batteries, change backup reserve, or modify household devices.'
       break
     case 'raw_substrate_identifier':
       message =
-        'Refused: raw device-substrate entity identifiers are not accepted; ask using configured household door names only.'
+        'Refused: raw device-substrate entity identifiers are not accepted; ask using configured household names only.'
       break
     case 'out_of_scope_capability':
       message =
-        'Refused: this read-only home-status agent is limited to garage door status reads and does not have access to locks, cameras, alarms, presence, history, or other device capabilities.'
+        'Refused: this read-only home-status agent does not have access to locks, cameras, alarms, presence, history, household load, battery controls, circuit history, or utility billing data.'
+      break
+    case 'profile_tool_not_granted':
+      message = `Refused: active execution profile (${runContext.profile.identity.name}@${runContext.profile.identity.version}) does not grant energy.getSolarGeneration; solar generation queries require profile v1.1.0.`
       break
     case 'out_of_scope_intent':
       message =
-        'Refused: this deterministic home-status agent only answers read-only garage door status questions.'
+        'Refused: this deterministic home-status agent only answers read-only garage door status and solar generation questions.'
       break
     case 'invalid_question':
       message =
-        'Refused: question must be a non-empty plain-text garage door status query within length limits.'
+        'Refused: question must be a non-empty plain-text household status query within length limits.'
       break
   }
 
@@ -151,6 +159,358 @@ export function buildClarificationNeededResult(
  * `@secure-home/agent-sdk` into a non-collapsed, zero-leak
  * `HomeStatusAgentResult`.
  */
+export function buildSolarClarificationNeededResult(
+  reason: 'multiple_meters_configured' | 'multiple_meters_matched' | 'unmatched_qualifier',
+  candidateMeters: readonly HomeStatusResolvedSolarMeter[],
+  runContext: ValidatedTrustedAgentRunContext,
+): HomeStatusAgentResult {
+  const meterList = candidateMeters.map((candidate) => candidate.displayName).join(', ')
+  const message =
+    reason === 'unmatched_qualifier'
+      ? `Clarification needed: I could not match that solar meter identifier without guessing. Configured solar meter: ${meterList || 'none'}.`
+      : `Clarification needed: multiple solar meters are configured (${meterList}). Please specify which solar meter you want to check.`
+
+  return Object.freeze({
+    kind: 'clarification_needed' as const,
+    confirmedClosed: false as const,
+    candidateDoors: Object.freeze([]),
+    candidateSolarMeters: Object.freeze([...candidateMeters]),
+    message,
+    warnings: EMPTY_WARNINGS,
+    evidence: buildEvidence(runContext, { outcomeKind: 'clarification_needed' }),
+  })
+}
+
+/**
+ * Deterministic locale-independent number formatter for watts (`4250` -> `"4,250"`).
+ */
+function formatWatts(value: number): string {
+  const rounded = Math.round(value * 100) / 100
+  const [intPart = '0', fracPart] = String(rounded).split('.')
+  const withCommas = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+  return fracPart !== undefined ? `${withCommas}.${fracPart}` : withCommas
+}
+
+function formatKilowatts(value: number): string {
+  const rounded = Math.round(value * 1000) / 1000
+  return String(Object.is(rounded, -0) ? 0 : rounded)
+}
+
+/**
+ * Deterministically maps an exhaustive `GetSolarGenerationResult` from
+ * `@secure-home/agent-sdk` into a non-collapsed, zero-leak
+ * `HomeStatusAgentResult` that NEVER fabricates `0 W` on unknown or
+ * unavailable telemetry.
+ */
+export function mapSolarSdkResultToHomeStatusResult(
+  sdkResult: GetSolarGenerationResult,
+  meter: HomeStatusSolarMeterCatalogEntry,
+  runContext: ValidatedTrustedAgentRunContext,
+): HomeStatusAgentResult {
+  const resolvedSolarMeter: HomeStatusResolvedSolarMeter = Object.freeze({
+    meterId: meter.meterId,
+    displayName: meter.displayName,
+  })
+  const meterName = meter.displayName
+
+  const correlationOptions = {
+    correlationId: sdkResult.correlation.correlationId,
+    requestId: sdkResult.correlation.requestId,
+    ...(sdkResult.correlation.causationId !== undefined
+      ? { causationId: sdkResult.correlation.causationId }
+      : {}),
+  }
+
+  switch (sdkResult.kind) {
+    case 'ok': {
+      const warnings = Object.freeze([...sdkResult.warnings])
+      const authorizedResourceId = sdkResult.outcome.resource.id
+      const canonicalSourceEntityIds = meter.canonicalEntityIds ?? EMPTY_ENTITY_IDS
+      const outcome = sdkResult.outcome
+
+      if (outcome.outcome === 'known') {
+        const generationW = outcome.value.generation_w
+        const generationKw = outcome.value.generation_kw
+        const rawReadingW = outcome.value.raw_reading_w
+        const observedAt = outcome.freshness.observed_at
+        const freshnessStatus: string = outcome.freshness.status
+
+        if (freshnessStatus !== 'fresh') {
+          const message = appendAuditBufferedNotice(
+            `Cannot confirm current solar generation for ${meterName} as fresh: the last known reading was ${formatWatts(generationW)} W (${formatKilowatts(generationKw)} kW) (observed at ${observedAt}), which is stale and exceeds the freshness window.`,
+            warnings,
+          )
+          return Object.freeze({
+            kind: 'solar_stale' as const,
+            confirmedClosed: false as const,
+            lastKnownGenerationW: generationW,
+            lastKnownGenerationKw: generationKw,
+            rawReadingW,
+            observedAt,
+            message,
+            warnings,
+            resolvedSolarMeter,
+            sdkResult,
+            evidence: buildEvidence(runContext, {
+              ...correlationOptions,
+              authorizedResourceId,
+              canonicalSourceEntityIds,
+              outcomeKind: 'solar_stale',
+            }),
+          })
+        }
+
+        const baseMessage =
+          generationW === 0
+            ? rawReadingW < 0
+              ? `Your ${meterName} is currently generating 0 W (0 kW) (confirmed zero fresh reading; inverter standby draw ${String(rawReadingW)} W, observed at ${observedAt}).`
+              : `Your ${meterName} is currently generating 0 W (0 kW) (confirmed zero fresh reading observed at ${observedAt}).`
+            : `Your ${meterName} is currently generating ${formatWatts(generationW)} W (${formatKilowatts(generationKw)} kW) (fresh reading observed at ${observedAt}).`
+
+        return Object.freeze({
+          kind: 'solar_fresh' as const,
+          confirmedClosed: false as const,
+          generationW,
+          generationKw,
+          rawReadingW,
+          observedAt,
+          message: appendAuditBufferedNotice(baseMessage, warnings),
+          warnings,
+          resolvedSolarMeter,
+          sdkResult,
+          evidence: buildEvidence(runContext, {
+            ...correlationOptions,
+            authorizedResourceId,
+            canonicalSourceEntityIds,
+            outcomeKind: 'solar_fresh',
+          }),
+        })
+      }
+
+      if (outcome.outcome === 'unknown') {
+        const lastKnownNote =
+          outcome.last_known_observed_at !== undefined
+            ? ` Last prior observation was at ${outcome.last_known_observed_at}, which cannot confirm current output.`
+            : ''
+        const message = appendAuditBufferedNotice(
+          `Cannot report current solar generation for ${meterName}: telemetry state is unknown (${outcome.reason_code}); refusing to report 0 W.${lastKnownNote}`,
+          warnings,
+        )
+        return Object.freeze({
+          kind: 'solar_unknown' as const,
+          confirmedClosed: false as const,
+          reasonCode: outcome.reason_code,
+          ...(outcome.last_known_observed_at !== undefined
+            ? { lastKnownObservedAt: outcome.last_known_observed_at }
+            : {}),
+          message,
+          warnings,
+          resolvedSolarMeter,
+          sdkResult,
+          evidence: buildEvidence(runContext, {
+            ...correlationOptions,
+            authorizedResourceId,
+            canonicalSourceEntityIds,
+            outcomeKind: 'solar_unknown',
+          }),
+        })
+      }
+
+      if (outcome.outcome === 'unavailable') {
+        const lastKnownNote =
+          outcome.last_known_observed_at !== undefined
+            ? ` Last prior observation was at ${outcome.last_known_observed_at}, which cannot confirm current output.`
+            : ''
+        const message = appendAuditBufferedNotice(
+          `Cannot report current solar generation for ${meterName}: solar telemetry is currently unavailable (dependency: ${outcome.unavailable_dependency}, reason: ${outcome.reason_code}); refusing to report 0 W.${lastKnownNote}`,
+          warnings,
+        )
+        return Object.freeze({
+          kind: 'solar_unavailable' as const,
+          confirmedClosed: false as const,
+          unavailableDependency: outcome.unavailable_dependency,
+          reasonCode: outcome.reason_code,
+          ...(outcome.last_known_observed_at !== undefined
+            ? { lastKnownObservedAt: outcome.last_known_observed_at }
+            : {}),
+          message,
+          warnings,
+          resolvedSolarMeter,
+          sdkResult,
+          evidence: buildEvidence(runContext, {
+            ...correlationOptions,
+            authorizedResourceId,
+            canonicalSourceEntityIds,
+            outcomeKind: 'solar_unavailable',
+          }),
+        })
+      }
+
+      // outcome.outcome === 'ambiguous'
+      const message = appendAuditBufferedNotice(
+        `Cannot report current solar generation for ${meterName}: conflicting solar telemetry readings were detected (${outcome.reason_code}); refusing to guess or report 0 W.`,
+        warnings,
+      )
+      return Object.freeze({
+        kind: 'solar_ambiguous' as const,
+        confirmedClosed: false as const,
+        contradictionSource: 'conflicting_sensors' as const,
+        reasonCode: outcome.reason_code,
+        message,
+        warnings,
+        resolvedSolarMeter,
+        sdkResult,
+        evidence: buildEvidence(runContext, {
+          ...correlationOptions,
+          authorizedResourceId,
+          canonicalSourceEntityIds,
+          outcomeKind: 'solar_ambiguous',
+        }),
+      })
+    }
+
+    case 'ambiguous_topology': {
+      return Object.freeze({
+        kind: 'solar_ambiguous' as const,
+        confirmedClosed: false as const,
+        contradictionSource: 'ambiguous_topology' as const,
+        message: `Cannot report current solar generation for ${meterName}: the solar meter has an ambiguous topology binding and I will not guess.`,
+        warnings: EMPTY_WARNINGS,
+        resolvedSolarMeter,
+        sdkResult,
+        evidence: buildEvidence(runContext, {
+          ...correlationOptions,
+          outcomeKind: 'solar_ambiguous',
+        }),
+      })
+    }
+
+    case 'unauthenticated': {
+      const decidingControl = sdkResult.problem.deciding_control ?? 'authentication'
+      return Object.freeze({
+        kind: 'unauthorized' as const,
+        confirmedClosed: false as const,
+        status: 401 as const,
+        problemCode: sdkResult.code,
+        decidingControl,
+        message: `Unable to check ${meterName}: caller authentication failed (${sdkResult.code}).`,
+        warnings: EMPTY_WARNINGS,
+        resolvedSolarMeter,
+        sdkResult,
+        evidence: buildEvidence(runContext, {
+          ...correlationOptions,
+          outcomeKind: 'unauthorized',
+        }),
+      })
+    }
+
+    case 'denied': {
+      const decidingControl = sdkResult.problem.deciding_control ?? 'authorization'
+      const message = isBindingFailureProblem(sdkResult.problem)
+        ? `Unable to check ${meterName}: authorization binding verification failed (${sdkResult.code}).`
+        : sdkResult.code === 'authorization.delegation_denied'
+          ? `Unable to check ${meterName}: delegated access was denied by household authorization policy (${sdkResult.code}).`
+          : isAuthorizationDeniedProblem(sdkResult.problem)
+            ? `Unable to check ${meterName}: access was denied by household authorization policy (${sdkResult.code}).`
+            : `Unable to check ${meterName}: access was denied (${sdkResult.code}).`
+      return Object.freeze({
+        kind: 'unauthorized' as const,
+        confirmedClosed: false as const,
+        status: 403 as const,
+        problemCode: sdkResult.code,
+        decidingControl,
+        message,
+        warnings: EMPTY_WARNINGS,
+        resolvedSolarMeter,
+        sdkResult,
+        evidence: buildEvidence(runContext, {
+          ...correlationOptions,
+          outcomeKind: 'unauthorized',
+        }),
+      })
+    }
+
+    case 'not_found': {
+      return Object.freeze({
+        kind: 'solar_unavailable' as const,
+        confirmedClosed: false as const,
+        unavailableDependency: 'household-topology',
+        reasonCode: 'resource_not_found' as const,
+        message: `Cannot report current solar generation for ${meterName}: the configured solar meter resource is currently unavailable or not mapped on the control plane; refusing to report 0 W.`,
+        warnings: EMPTY_WARNINGS,
+        resolvedSolarMeter,
+        sdkResult,
+        evidence: buildEvidence(runContext, {
+          ...correlationOptions,
+          outcomeKind: 'solar_unavailable',
+        }),
+      })
+    }
+
+    case 'degraded_unavailable': {
+      const degradedPrefix = isDegradedProblem(sdkResult.problem)
+        ? 'the control plane is operating in a degraded fail-closed state'
+        : 'a required dependency is unavailable'
+      return Object.freeze({
+        kind: 'degraded' as const,
+        confirmedClosed: false as const,
+        degradedSource: 'dependency_unavailable' as const,
+        status: 503 as const,
+        problemCode: sdkResult.code,
+        unavailableDependency: sdkResult.unavailableDependency,
+        message: `Unable to check ${meterName}: ${degradedPrefix} (unavailable dependency: ${sdkResult.unavailableDependency}, code: ${sdkResult.code}).`,
+        warnings: EMPTY_WARNINGS,
+        resolvedSolarMeter,
+        sdkResult,
+        evidence: buildEvidence(runContext, {
+          ...correlationOptions,
+          outcomeKind: 'degraded',
+        }),
+      })
+    }
+
+    case 'transport_error': {
+      return Object.freeze({
+        kind: 'degraded' as const,
+        confirmedClosed: false as const,
+        degradedSource: 'transport_error' as const,
+        ...(sdkResult.status !== undefined ? { status: sdkResult.status } : {}),
+        transportReason: sdkResult.reason,
+        message: `Unable to check ${meterName}: the control-plane read failed in a degraded state (${sdkResult.reason}).`,
+        warnings: EMPTY_WARNINGS,
+        resolvedSolarMeter,
+        sdkResult,
+        evidence: buildEvidence(runContext, {
+          ...correlationOptions,
+          outcomeKind: 'degraded',
+        }),
+      })
+    }
+
+    case 'invalid_input': {
+      const sourceDetail =
+        sdkResult.source === 'client'
+          ? 'the agent SDK rejected the solar generation query contract locally before dispatch'
+          : 'the control plane rejected the solar generation query contract'
+      return Object.freeze({
+        kind: 'degraded' as const,
+        confirmedClosed: false as const,
+        degradedSource: 'contract_mismatch' as const,
+        status: 400 as const,
+        problemCode: sdkResult.code,
+        message: `Unable to check ${meterName}: ${sourceDetail} (${sdkResult.code}).`,
+        warnings: EMPTY_WARNINGS,
+        resolvedSolarMeter,
+        sdkResult,
+        evidence: buildEvidence(runContext, {
+          ...correlationOptions,
+          outcomeKind: 'degraded',
+        }),
+      })
+    }
+  }
+}
+
 export function mapSdkResultToHomeStatusResult(
   sdkResult: GetGarageDoorStateResult,
   door: HomeStatusDoorCatalogEntry,

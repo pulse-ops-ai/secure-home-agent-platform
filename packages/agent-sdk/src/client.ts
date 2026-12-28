@@ -17,7 +17,11 @@
  *   failing closed on any contract, media-type, or resource-ID mismatch.
  * - Never leaks credential material in returned objects, errors, or serialization.
  */
-import { GetGarageDoorState, validateOperationResponse } from '@secure-home/api-contracts'
+import {
+  GetGarageDoorState,
+  GetSolarGeneration,
+  validateOperationResponse,
+} from '@secure-home/api-contracts'
 import {
   CorrelationId,
   ProblemDetails,
@@ -39,12 +43,15 @@ import {
   type AgentSdkUnauthenticatedCode,
   type GetGarageDoorStateInput,
   type GetGarageDoorStateResult,
+  type GetSolarGenerationInput,
+  type GetSolarGenerationResult,
   type HouseholdAgentSdk,
   type HouseholdAgentSdkOptions,
 } from './types.js'
 import {
   AgentSdkConfigurationError,
   buildGarageDoorStateUrl,
+  buildSolarGenerationUrl,
   DEFAULT_AGENT_SDK_TIMEOUT_MS,
   extractMediaType,
   normalizeControlPlaneBaseUrl,
@@ -53,6 +60,7 @@ import {
   validateBearerToken,
   validateGarageDoorStateInput,
   validateRunAttribution,
+  validateSolarGenerationInput,
   validateTimeoutMs,
 } from './validation.js'
 
@@ -409,9 +417,152 @@ function mapTransportResponse(
   })
 }
 
+function mapSolarTransportResponse(
+  response: AgentSdkTransportResponse,
+  requestedMeterId: PlatformResourceIdT,
+  sentCorrelation: AgentSdkCorrelation,
+  runAttribution: AgentSdkRunAttribution | undefined,
+): GetSolarGenerationResult {
+  const responseCorrelationId = readResponseHeader(response.headers, 'x-correlation-id')
+  const responseRequestId = readResponseHeader(response.headers, 'x-request-id')
+  const headerCorrelation = resolveEffectiveCorrelation(sentCorrelation, {
+    ...(responseCorrelationId !== undefined ? { correlationId: responseCorrelationId } : {}),
+    ...(responseRequestId !== undefined ? { requestId: responseRequestId } : {}),
+  })
+  const mediaType = extractMediaType(readResponseHeader(response.headers, 'content-type'))
+
+  if (response.status === 200) {
+    if (mediaType !== 'application/json') {
+      return Object.freeze({
+        kind: 'transport_error' as const,
+        reason: 'invalid_response' as const,
+        status: 200,
+        message: 'Expected application/json content type for 200 solar generation response.',
+        ...buildResultMeta(headerCorrelation, runAttribution),
+      })
+    }
+
+    const parsedJson = parseJsonSafely(response.bodyText)
+    if (!parsedJson.ok) {
+      return Object.freeze({
+        kind: 'transport_error' as const,
+        reason: 'invalid_response' as const,
+        status: 200,
+        message: 'Control plane returned malformed JSON for 200 solar generation response.',
+        ...buildResultMeta(headerCorrelation, runAttribution),
+      })
+    }
+
+    const validated = validateOperationResponse(GetSolarGeneration, parsedJson.value, {
+      requestId: headerCorrelation.requestId,
+      correlationId: headerCorrelation.correlationId,
+      instance: GetSolarGeneration.path,
+    })
+    if (!validated.ok) {
+      return Object.freeze({
+        kind: 'transport_error' as const,
+        reason: 'invalid_response' as const,
+        status: 200,
+        message: 'Control plane 200 response failed GetSolarGeneration contract validation.',
+        ...buildResultMeta(headerCorrelation, runAttribution),
+      })
+    }
+
+    const payload = validated.value
+    if (payload.meta.operation_id !== GetSolarGeneration.operationId) {
+      return Object.freeze({
+        kind: 'transport_error' as const,
+        reason: 'invalid_response' as const,
+        status: 200,
+        message: 'Control plane 200 response operation_id did not match energy.getSolarGeneration.',
+        ...buildResultMeta(headerCorrelation, runAttribution),
+      })
+    }
+
+    if (payload.data.resource.id !== requestedMeterId) {
+      return Object.freeze({
+        kind: 'transport_error' as const,
+        reason: 'invalid_response' as const,
+        status: 200,
+        message:
+          'Control plane 200 response resource identifier did not match the requested solar meter.',
+        ...buildResultMeta(headerCorrelation, runAttribution),
+      })
+    }
+
+    const responseCorrelation = resolveEffectiveCorrelation(headerCorrelation, {
+      correlationId: payload.meta.correlation_id,
+      requestId: payload.meta.request_id,
+      ...(payload.meta.causation_id !== undefined
+        ? { causationId: payload.meta.causation_id }
+        : {}),
+    })
+
+    const outcome = payload.data
+    return Object.freeze({
+      kind: 'ok' as const,
+      status: 200 as const,
+      response: payload,
+      outcome,
+      ...(outcome.outcome === 'known' ? { freshness: outcome.freshness } : {}),
+      warnings: Object.freeze([...payload.meta.warnings]),
+      ...buildResultMeta(responseCorrelation, runAttribution),
+    })
+  }
+
+  if (PROBLEM_HANDLED_STATUSES.has(response.status)) {
+    if (mediaType !== 'application/problem+json') {
+      return Object.freeze({
+        kind: 'transport_error' as const,
+        reason: 'invalid_response' as const,
+        status: response.status,
+        message: `Expected application/problem+json content type for HTTP ${String(response.status)} error response.`,
+        ...buildResultMeta(headerCorrelation, runAttribution),
+      })
+    }
+
+    const parsedJson = parseJsonSafely(response.bodyText)
+    if (!parsedJson.ok) {
+      return Object.freeze({
+        kind: 'transport_error' as const,
+        reason: 'invalid_response' as const,
+        status: response.status,
+        message: `Control plane returned malformed JSON for HTTP ${String(response.status)} error response.`,
+        ...buildResultMeta(headerCorrelation, runAttribution),
+      })
+    }
+
+    const parsedProblem = ProblemDetails.safeParse(parsedJson.value)
+    if (!parsedProblem.success || parsedProblem.data.status !== response.status) {
+      return Object.freeze({
+        kind: 'transport_error' as const,
+        reason: 'invalid_response' as const,
+        status: response.status,
+        message: `Control plane HTTP ${String(response.status)} body failed RFC 9457 ProblemDetails contract validation.`,
+        ...buildResultMeta(headerCorrelation, runAttribution),
+      })
+    }
+
+    return mapProblemResponse(
+      response.status,
+      parsedProblem.data,
+      headerCorrelation,
+      runAttribution,
+    ) as GetSolarGenerationResult
+  }
+
+  return Object.freeze({
+    kind: 'transport_error' as const,
+    reason: 'unexpected_status' as const,
+    status: response.status,
+    message: `Control plane returned unexpected HTTP status ${String(response.status)}.`,
+    ...buildResultMeta(headerCorrelation, runAttribution),
+  })
+}
+
 /**
  * Creates a narrow, capability-scoped household agent SDK exposing ONLY
- * `getGarageDoorState` and its frozen capability catalog.
+ * `getGarageDoorState`, `getSolarGeneration`, and their frozen capability catalog.
  */
 export function createHouseholdAgentSdk(options: HouseholdAgentSdkOptions): HouseholdAgentSdk {
   if (typeof options !== 'object' || options === null) {
@@ -615,8 +766,164 @@ export function createHouseholdAgentSdk(options: HouseholdAgentSdkOptions): Hous
     return mapTransportResponse(response, doorId, correlation, runAttribution)
   }
 
+  const getSolarGeneration = async (
+    input: GetSolarGenerationInput,
+    context?: AgentSdkCallContext,
+  ): Promise<GetSolarGenerationResult> => {
+    const resolvedContext = resolveCallContext(context, {
+      defaultTimeoutMs,
+      ...(defaultRunAttribution !== undefined ? { defaultRunAttribution } : {}),
+      idGenerator,
+      operationId: GetSolarGeneration.operationId,
+      operationPath: GetSolarGeneration.path,
+    })
+
+    if (!resolvedContext.ok) {
+      return Object.freeze({
+        kind: 'invalid_input' as const,
+        status: 400 as const,
+        problem: resolvedContext.problem,
+        code: 'validation.invalid_input' as const,
+        source: 'client' as const,
+        ...buildResultMeta(resolvedContext.correlation, resolvedContext.runAttribution),
+      })
+    }
+
+    const { correlation, runAttribution, timeoutMs, signal: callerSignal } = resolvedContext
+
+    const validatedInput = validateSolarGenerationInput(input, correlation)
+    if (!validatedInput.ok) {
+      return Object.freeze({
+        kind: 'invalid_input' as const,
+        status: 400 as const,
+        problem: validatedInput.problem,
+        code: 'validation.invalid_input' as const,
+        source: 'client' as const,
+        ...buildResultMeta(correlation, runAttribution),
+      })
+    }
+
+    const meterId = validatedInput.meterId
+    const meta = buildResultMeta(correlation, runAttribution)
+
+    let rawToken: unknown
+    try {
+      rawToken = await tokenProvider()
+    } catch {
+      return Object.freeze({
+        kind: 'transport_error' as const,
+        reason: 'network_error' as const,
+        message: 'Credential provider failed to supply an authorization token.',
+        ...meta,
+      })
+    }
+
+    const tokenValidation = validateBearerToken(rawToken)
+    if (!tokenValidation.ok) {
+      return Object.freeze({
+        kind: 'transport_error' as const,
+        reason: 'network_error' as const,
+        message: tokenValidation.message,
+        ...meta,
+      })
+    }
+    const bearerToken = tokenValidation.token
+
+    const headers = Object.create(null) as Record<string, string>
+    headers['accept'] = 'application/json, application/problem+json'
+    headers['x-correlation-id'] = correlation.correlationId
+    headers['x-request-id'] = correlation.requestId
+    if (correlation.causationId !== undefined) {
+      headers['x-causation-id'] = correlation.causationId
+    }
+    if (bearerToken !== undefined) {
+      headers['authorization'] = `Bearer ${bearerToken}`
+    }
+
+    const url = buildSolarGenerationUrl(normalizedBaseUrl, meterId)
+
+    const controller = new AbortController()
+    let timedOut = false
+    let callerAborted = false
+
+    const onCallerAbort = (): void => {
+      callerAborted = true
+      controller.abort()
+    }
+
+    if (callerSignal !== undefined) {
+      if (callerSignal.aborted) {
+        return Object.freeze({
+          kind: 'transport_error' as const,
+          reason: 'network_error' as const,
+          message: 'Request was aborted before dispatch.',
+          ...meta,
+        })
+      }
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+
+    let response: AgentSdkTransportResponse
+    try {
+      response = await transport.send(
+        Object.freeze({
+          method: 'GET' as const,
+          url,
+          headers: Object.freeze(headers),
+          signal: controller.signal,
+        }),
+      )
+    } catch (error: unknown) {
+      if (timedOut) {
+        return Object.freeze({
+          kind: 'transport_error' as const,
+          reason: 'timeout' as const,
+          message: `Request timed out after ${String(timeoutMs)}ms.`,
+          ...meta,
+        })
+      }
+      if (callerAborted) {
+        return Object.freeze({
+          kind: 'transport_error' as const,
+          reason: 'network_error' as const,
+          message: 'Request was aborted by caller signal.',
+          ...meta,
+        })
+      }
+      if (error instanceof AgentSdkResponseSizeLimitError) {
+        return Object.freeze({
+          kind: 'transport_error' as const,
+          reason: 'invalid_response' as const,
+          message: error.message,
+          ...meta,
+        })
+      }
+      const rawMessage = error instanceof Error ? error.message : String(error)
+      const sensitive = bearerToken !== undefined ? [bearerToken] : []
+      return Object.freeze({
+        kind: 'transport_error' as const,
+        reason: 'network_error' as const,
+        message: redactSensitiveMessage(rawMessage, sensitive),
+        ...meta,
+      })
+    } finally {
+      clearTimeout(timer)
+      if (callerSignal !== undefined) {
+        callerSignal.removeEventListener('abort', onCallerAbort)
+      }
+    }
+
+    return mapSolarTransportResponse(response, meterId, correlation, runAttribution)
+  }
+
   return Object.freeze({
     capabilities: AGENT_SDK_CAPABILITY_CATALOG,
     getGarageDoorState,
+    getSolarGeneration,
   })
 }

@@ -5,6 +5,7 @@ import { type RequestContextStore, type StructuredLogger } from '@secure-home/lo
 import { AuditModule } from './audit/index.js'
 import { AuthorizationModule } from './authorization/index.js'
 import { ConfigModule, type ControlPlaneConfig } from './config/index.js'
+import { EnergyApiModule } from './energy-api/index.js'
 import { GarageApiModule } from './garage-api/index.js'
 import { HealthModule } from './health/index.js'
 import { HouseholdStateModule } from './household-state/index.js'
@@ -41,6 +42,7 @@ export class ControlPlaneModule {
         HouseholdStateModule,
         HealthModule,
         GarageApiModule,
+        EnergyApiModule,
       ],
     }
   }

@@ -1,0 +1,565 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:secure-home:contract:solar-generation-response:1.0.0",
+  "type": "object",
+  "properties": {
+    "kind": { "$ref": "#/$defs/__schema0" },
+    "data": { "$ref": "#/$defs/SolarGenerationStateOutcome" },
+    "meta": { "$ref": "#/$defs/ResponseMeta" }
+  },
+  "required": ["kind", "data", "meta"],
+  "additionalProperties": false,
+  "title": "Solar generation state resource response",
+  "description": "Single-resource response envelope carrying a SolarGenerationStateOutcome.",
+  "examples": [
+    {
+      "kind": "resource",
+      "data": {
+        "outcome": "known",
+        "resource": {
+          "kind": "device",
+          "id": "energy:solar-main",
+          "sensitivity": "non-sensitive",
+          "home_id": "home:primary",
+          "capability_class": "capability:energy_telemetry"
+        },
+        "value": { "generation_w": 4250, "generation_kw": 4.25, "raw_reading_w": 4250 },
+        "freshness": {
+          "status": "fresh",
+          "observed_at": "2026-08-06T12:00:00Z",
+          "received_at": "2026-08-06T12:00:01Z",
+          "max_age_seconds": 60
+        }
+      },
+      "meta": {
+        "operation_id": "energy.getSolarGeneration",
+        "request_id": "req-01j0000000000000000000001",
+        "correlation_id": "corr-01j0000000000000000000001",
+        "generated_at": "2026-08-06T12:00:01Z",
+        "schema_version": "2.0.0",
+        "warnings": []
+      }
+    }
+  ],
+  "$defs": {
+    "__schema0": {
+      "type": "string",
+      "const": "resource",
+      "description": "Response envelope discriminator for a single resource.",
+      "examples": ["resource"]
+    },
+    "SolarGenerationStateOutcome": {
+      "oneOf": [
+        { "$ref": "#/$defs/__schema1" },
+        { "$ref": "#/$defs/__schema13" },
+        { "$ref": "#/$defs/__schema19" },
+        { "$ref": "#/$defs/__schema26" }
+      ],
+      "title": "Solar generation state outcome",
+      "description": "Deterministic, read-only solar photovoltaic generation outcome keeping known (fresh/stale), unknown, unavailable, and ambiguous strictly distinct.",
+      "x-sensitivity": "non-sensitive",
+      "x-agent-guidance": "Never report 0 W unless outcome is \"known\" and value.generation_w is 0. If freshness.status is \"stale\", disclose staleness and observed_at. If outcome is \"unknown\", \"unavailable\", or \"ambiguous\", state so explicitly and never fabricate 0 W.",
+      "examples": [
+        {
+          "outcome": "known",
+          "resource": {
+            "kind": "device",
+            "id": "energy:solar-main",
+            "sensitivity": "non-sensitive",
+            "home_id": "home:primary",
+            "capability_class": "capability:energy_telemetry"
+          },
+          "value": { "generation_w": 4250, "generation_kw": 4.25, "raw_reading_w": 4250 },
+          "freshness": {
+            "status": "fresh",
+            "observed_at": "2026-08-06T12:00:00Z",
+            "received_at": "2026-08-06T12:00:01Z",
+            "max_age_seconds": 60
+          }
+        },
+        {
+          "outcome": "unavailable",
+          "resource": {
+            "kind": "device",
+            "id": "energy:solar-main",
+            "sensitivity": "non-sensitive",
+            "home_id": "home:primary",
+            "capability_class": "capability:energy_telemetry"
+          },
+          "unavailable_dependency": "energy-telemetry-provider",
+          "reason_code": "dependency_unreachable",
+          "detail": "Energy telemetry provider did not respond within the read timeout.",
+          "evaluated_at": "2026-08-06T12:00:05Z"
+        }
+      ]
+    },
+    "__schema1": {
+      "type": "object",
+      "properties": {
+        "outcome": { "$ref": "#/$defs/__schema2" },
+        "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
+        "value": { "$ref": "#/$defs/SolarGenerationKnownValue" },
+        "freshness": { "$ref": "#/$defs/StateFreshness" }
+      },
+      "required": ["outcome", "resource", "value", "freshness"],
+      "additionalProperties": false,
+      "title": "Known household state outcome",
+      "description": "Established state observation carrying the typed value and orthogonal freshness metadata (`fresh` or `stale`)."
+    },
+    "__schema2": {
+      "type": "string",
+      "const": "known",
+      "description": "Physical state is established and carries orthogonal freshness metadata.",
+      "examples": ["known"]
+    },
+    "HouseholdResourceRef": {
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "#/$defs/HouseholdResourceKind" },
+        "id": { "$ref": "#/$defs/PlatformResourceId" },
+        "sensitivity": { "$ref": "#/$defs/ResourceSensitivity" },
+        "home_id": { "$ref": "#/$defs/__schema3" },
+        "area_id": { "$ref": "#/$defs/__schema4" },
+        "capability_class": { "$ref": "#/$defs/__schema5" }
+      },
+      "required": ["kind", "id", "sensitivity"],
+      "additionalProperties": false,
+      "title": "Household resource reference",
+      "description": "Canonical provider-neutral reference to a household resource with explicit sensitivity classification.",
+      "examples": [
+        {
+          "kind": "device",
+          "id": "door:garage-main",
+          "sensitivity": "household-sensitive",
+          "home_id": "home:primary",
+          "area_id": "area:garage",
+          "capability_class": "capability:garage_door"
+        }
+      ]
+    },
+    "HouseholdResourceKind": {
+      "type": "string",
+      "enum": ["home", "area", "device", "entity", "capability_class"],
+      "title": "Household resource kind",
+      "description": "Canonical household resource classification used in authorization, state reads, and audit (ADR-0008).",
+      "examples": ["device", "area", "home"]
+    },
+    "PlatformResourceId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._:-]{0,127}$",
+      "title": "Platform resource identifier",
+      "description": "Stable, provider-neutral platform resource identifier. Never requires or exposes a downstream device-substrate entity ID.",
+      "examples": ["door:garage-main", "area:garage", "home:primary"]
+    },
+    "ResourceSensitivity": {
+      "type": "string",
+      "enum": ["non-sensitive", "household-sensitive", "high-risk"],
+      "title": "Resource sensitivity",
+      "description": "Declared sensitivity tier of a household resource or operation; sensitivity is declared explicitly, never inferred.",
+      "examples": ["non-sensitive", "household-sensitive", "high-risk"]
+    },
+    "__schema3": {
+      "description": "Optional enclosing home identifier for relationship inheritance.",
+      "examples": ["home:primary"],
+      "$ref": "#/$defs/PlatformResourceId"
+    },
+    "__schema4": {
+      "description": "Optional enclosing area identifier for relationship inheritance.",
+      "examples": ["area:garage"],
+      "$ref": "#/$defs/PlatformResourceId"
+    },
+    "__schema5": {
+      "description": "Optional capability class identifier associated with this resource.",
+      "examples": ["capability:garage_door"],
+      "$ref": "#/$defs/PlatformResourceId"
+    },
+    "SolarGenerationKnownValue": {
+      "type": "object",
+      "properties": {
+        "generation_w": { "$ref": "#/$defs/__schema6" },
+        "generation_kw": { "$ref": "#/$defs/__schema7" },
+        "raw_reading_w": { "$ref": "#/$defs/__schema8" }
+      },
+      "required": ["generation_w", "generation_kw", "raw_reading_w"],
+      "additionalProperties": false,
+      "title": "Solar generation known value",
+      "description": "Established instantaneous solar photovoltaic generation power in watts and kilowatts alongside the signed raw watt reading.",
+      "x-agent-guidance": "Never report 0 W unless outcome is \"known\" and value.generation_w is 0. Missing, null, unparseable, future-skewed, or unavailable telemetry must never be represented as 0 W.",
+      "examples": [
+        { "generation_w": 4250, "generation_kw": 4.25, "raw_reading_w": 4250 },
+        { "generation_w": 0, "generation_kw": 0, "raw_reading_w": 0 },
+        { "generation_w": 0, "generation_kw": 0, "raw_reading_w": -12 }
+      ]
+    },
+    "__schema6": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Established instantaneous solar photovoltaic generation in watts (>= 0). Bounded small negative inverter standby draw is clamped to 0 while raw_reading_w preserves the signed sensor value.",
+      "examples": [4250, 0]
+    },
+    "__schema7": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Established instantaneous solar photovoltaic generation in kilowatts (>= 0).",
+      "examples": [4.25, 0]
+    },
+    "__schema8": {
+      "type": "number",
+      "description": "Signed instantaneous watt reading reported by the energy telemetry provider before inverter standby clamping.",
+      "examples": [4250, 0, -12]
+    },
+    "StateFreshness": {
+      "type": "object",
+      "properties": {
+        "status": { "$ref": "#/$defs/StateFreshnessStatus" },
+        "observed_at": { "$ref": "#/$defs/__schema9" },
+        "received_at": { "$ref": "#/$defs/__schema10" },
+        "max_age_seconds": { "$ref": "#/$defs/__schema11" }
+      },
+      "required": ["status", "observed_at", "received_at"],
+      "additionalProperties": false,
+      "title": "State freshness metadata",
+      "description": "Orthogonal timing and freshness metadata attached to a known household state observation.",
+      "examples": [
+        {
+          "status": "fresh",
+          "observed_at": "2026-08-06T12:00:00Z",
+          "received_at": "2026-08-06T12:00:01Z",
+          "max_age_seconds": 60
+        }
+      ]
+    },
+    "StateFreshnessStatus": {
+      "type": "string",
+      "enum": ["fresh", "stale"],
+      "title": "State freshness status",
+      "description": "Orthogonal freshness of a known observation. `stale` means a real value older than the freshness budget — never collapsed into `unknown` or `unavailable`.",
+      "examples": ["fresh", "stale"]
+    },
+    "__schema9": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when the state was physically observed.",
+      "examples": ["2026-08-06T12:00:00Z"]
+    },
+    "__schema10": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when the platform received or normalized the reading.",
+      "examples": ["2026-08-06T12:00:01Z"]
+    },
+    "__schema11": {
+      "description": "Optional freshness budget in seconds against which staleness was evaluated.",
+      "examples": [60],
+      "$ref": "#/$defs/__schema12"
+    },
+    "__schema12": { "type": "integer", "exclusiveMinimum": 0, "maximum": 9007199254740991 },
+    "__schema13": {
+      "type": "object",
+      "properties": {
+        "outcome": { "$ref": "#/$defs/__schema14" },
+        "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
+        "reason_code": { "$ref": "#/$defs/UnknownStateReason" },
+        "detail": { "$ref": "#/$defs/__schema15" },
+        "evaluated_at": { "$ref": "#/$defs/__schema16" },
+        "last_known_observed_at": { "$ref": "#/$defs/__schema17" }
+      },
+      "required": ["outcome", "resource", "reason_code", "detail", "evaluated_at"],
+      "additionalProperties": false,
+      "title": "Unknown household state outcome",
+      "description": "Honest answer when the platform cannot establish the physical state without guessing."
+    },
+    "__schema14": {
+      "type": "string",
+      "const": "unknown",
+      "description": "State could not be established; distinct from unavailable and stale.",
+      "examples": ["unknown"]
+    },
+    "UnknownStateReason": {
+      "type": "string",
+      "enum": [
+        "never_observed",
+        "unmapped_source_state",
+        "sensor_indeterminate",
+        "state_unestablished"
+      ],
+      "title": "Unknown state reason",
+      "description": "Machine-readable reason why a resource state could not be established.",
+      "examples": ["never_observed", "sensor_indeterminate"]
+    },
+    "__schema15": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Explanation of why the state could not be established.",
+      "examples": ["No position observation has been recorded since startup."]
+    },
+    "__schema16": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when the platform evaluated this outcome.",
+      "examples": ["2026-08-06T12:00:05Z"]
+    },
+    "__schema17": {
+      "description": "Optional UTC timestamp of a historical observation; never treated as current state.",
+      "examples": ["2026-08-06T10:00:00Z"],
+      "$ref": "#/$defs/__schema18"
+    },
+    "__schema18": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+    },
+    "__schema19": {
+      "type": "object",
+      "properties": {
+        "outcome": { "$ref": "#/$defs/__schema20" },
+        "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
+        "unavailable_dependency": { "$ref": "#/$defs/__schema21" },
+        "reason_code": { "$ref": "#/$defs/UnavailableStateReason" },
+        "detail": { "$ref": "#/$defs/__schema22" },
+        "evaluated_at": { "$ref": "#/$defs/__schema23" },
+        "last_known_observed_at": { "$ref": "#/$defs/__schema24" }
+      },
+      "required": [
+        "outcome",
+        "resource",
+        "unavailable_dependency",
+        "reason_code",
+        "detail",
+        "evaluated_at"
+      ],
+      "additionalProperties": false,
+      "title": "Unavailable household state outcome",
+      "description": "Explicit unavailability naming the failed dependency rather than collapsing into unknown or stale."
+    },
+    "__schema20": {
+      "type": "string",
+      "const": "unavailable",
+      "description": "State source or device was unreachable or unhealthy; names the unavailable dependency.",
+      "examples": ["unavailable"]
+    },
+    "__schema21": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Named dependency or substrate boundary that was unreachable or unhealthy (ADR-0009).",
+      "examples": ["device-state-adapter"]
+    },
+    "UnavailableStateReason": {
+      "type": "string",
+      "enum": ["dependency_unreachable", "device_offline", "source_timeout", "adapter_unavailable"],
+      "title": "Unavailable state reason",
+      "description": "Machine-readable reason why a state source or device was unavailable.",
+      "examples": ["dependency_unreachable", "device_offline"]
+    },
+    "__schema22": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Explanation of the unavailability without leaking internal secrets.",
+      "examples": ["Device state adapter timed out before returning a reading."]
+    },
+    "__schema23": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when unavailability was observed.",
+      "examples": ["2026-08-06T12:00:05Z"]
+    },
+    "__schema24": {
+      "description": "Optional UTC timestamp of the last prior observation before unavailability.",
+      "examples": ["2026-08-06T11:30:00Z"],
+      "$ref": "#/$defs/__schema25"
+    },
+    "__schema25": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+    },
+    "__schema26": {
+      "type": "object",
+      "properties": {
+        "outcome": { "$ref": "#/$defs/__schema27" },
+        "resource": { "$ref": "#/$defs/HouseholdResourceRef" },
+        "reason_code": { "$ref": "#/$defs/AmbiguousStateReason" },
+        "candidate_states": { "$ref": "#/$defs/__schema28" },
+        "detail": { "$ref": "#/$defs/__schema29" },
+        "evaluated_at": { "$ref": "#/$defs/__schema30" }
+      },
+      "required": [
+        "outcome",
+        "resource",
+        "reason_code",
+        "candidate_states",
+        "detail",
+        "evaluated_at"
+      ],
+      "additionalProperties": false,
+      "title": "Ambiguous household state outcome",
+      "description": "Explicit representation of conflicting physical observations rather than picking an arbitrary winner."
+    },
+    "__schema27": {
+      "type": "string",
+      "const": "ambiguous",
+      "description": "Multiple sources or sensors reported conflicting states with no trustworthy winner.",
+      "examples": ["ambiguous"]
+    },
+    "AmbiguousStateReason": {
+      "type": "string",
+      "enum": ["conflicting_sensors", "conflicting_sources", "partial_transition_conflict"],
+      "title": "Ambiguous state reason",
+      "description": "Machine-readable reason why state sources disagreed without a trustworthy winner.",
+      "examples": ["conflicting_sensors", "conflicting_sources"]
+    },
+    "__schema28": {
+      "minItems": 2,
+      "type": "array",
+      "items": { "$ref": "#/$defs/SolarGenerationKnownValue" },
+      "uniqueItems": true,
+      "description": "At least two distinct conflicting candidate observations reported by independent sources."
+    },
+    "__schema29": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Explanation of the conflicting readings.",
+      "examples": ["Reed switch reports closed while tilt sensor reports open."]
+    },
+    "__schema30": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when the conflict was detected.",
+      "examples": ["2026-08-06T12:00:05Z"]
+    },
+    "ResponseMeta": {
+      "type": "object",
+      "properties": {
+        "operation_id": { "$ref": "#/$defs/__schema31" },
+        "request_id": { "$ref": "#/$defs/CorrelationId" },
+        "correlation_id": { "$ref": "#/$defs/CorrelationId" },
+        "causation_id": { "$ref": "#/$defs/__schema32" },
+        "generated_at": { "$ref": "#/$defs/__schema33" },
+        "schema_version": { "$ref": "#/$defs/__schema34" },
+        "query_model_version": { "$ref": "#/$defs/__schema36" },
+        "warnings": { "$ref": "#/$defs/__schema37" }
+      },
+      "required": [
+        "operation_id",
+        "request_id",
+        "correlation_id",
+        "generated_at",
+        "schema_version",
+        "warnings"
+      ],
+      "additionalProperties": false,
+      "title": "Response envelope metadata",
+      "description": "Correlation, versioning, and typed warning metadata carried on every response.",
+      "examples": [
+        {
+          "operation_id": "garage.getDoorState",
+          "request_id": "req-01j0000000000000000000001",
+          "correlation_id": "corr-01j0000000000000000000001",
+          "generated_at": "2026-08-06T12:00:01Z",
+          "schema_version": "1.0.0",
+          "warnings": []
+        }
+      ]
+    },
+    "__schema31": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable operation catalog identifier that produced this response.",
+      "examples": ["garage.getDoorState"]
+    },
+    "CorrelationId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "title": "Correlation identifier",
+      "description": "Opaque, safe identifier used to join requests, authorization decisions, and durable audit records across trust boundaries.",
+      "examples": ["corr-01j0000000000000000000001"]
+    },
+    "__schema32": {
+      "description": "Optional causation identifier propagated from the request context.",
+      "examples": ["evt-01j0000000000000000000001"],
+      "$ref": "#/$defs/CorrelationId"
+    },
+    "__schema33": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+      "description": "UTC ISO-8601 timestamp when the response envelope was produced.",
+      "examples": ["2026-08-06T12:00:01Z"]
+    },
+    "__schema34": {
+      "description": "Exact semantic version of the response contract schema.",
+      "examples": ["1.0.0"],
+      "$ref": "#/$defs/__schema35"
+    },
+    "__schema35": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$"
+    },
+    "__schema36": {
+      "description": "Exact semantic version of the query model when a collection query ran.",
+      "examples": ["1.0.0"],
+      "$ref": "#/$defs/__schema35"
+    },
+    "__schema37": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ResponseWarning" },
+      "description": "Typed warnings surfaced to the caller; empty array when no degradation or staleness occurred."
+    },
+    "ResponseWarning": {
+      "type": "object",
+      "properties": {
+        "code": { "$ref": "#/$defs/WarningCode" },
+        "message": { "$ref": "#/$defs/__schema38" },
+        "resource_id": { "$ref": "#/$defs/__schema39" },
+        "dependency": { "$ref": "#/$defs/__schema40" }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false,
+      "title": "Response warning item",
+      "description": "Typed warning carried in response envelope metadata to prohibit silent degradation.",
+      "examples": [
+        {
+          "code": "freshness.stale",
+          "message": "Observation is older than the configured freshness budget.",
+          "resource_id": "door:garage-main"
+        }
+      ]
+    },
+    "WarningCode": {
+      "type": "string",
+      "enum": [
+        "freshness.stale",
+        "state.unavailable",
+        "state.unknown",
+        "state.ambiguous",
+        "degraded.mode_active",
+        "audit.buffered"
+      ],
+      "title": "Response warning code",
+      "description": "Machine-readable warning code surfacing non-silent staleness, unavailability, or degraded state (ADR-0009, ADR-0012 §14).",
+      "examples": ["freshness.stale", "state.unavailable"]
+    },
+    "__schema38": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable warning message.",
+      "examples": ["Observation is older than the configured freshness budget."]
+    },
+    "__schema39": {
+      "description": "Optional platform resource identifier affected by this warning.",
+      "examples": ["door:garage-main"],
+      "$ref": "#/$defs/PlatformResourceId"
+    },
+    "__schema40": {
+      "description": "Optional named dependency associated with this warning.",
+      "examples": ["device-state-adapter"],
+      "$ref": "#/$defs/__schema41"
+    },
+    "__schema41": { "type": "string", "minLength": 1 }
+  }
+}

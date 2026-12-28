@@ -14,6 +14,7 @@ import {
   createSyntheticJsonResponse,
   createSyntheticProblemResponse,
   GARAGE_DOOR_STATE_TOOL_DECLARATION,
+  SOLAR_GENERATION_STATE_TOOL_DECLARATION,
   type HouseholdAgentSdk,
 } from '@secure-home/agent-sdk'
 import {
@@ -24,6 +25,8 @@ import {
   type GarageDoorStateResourceResponseT,
   type ProblemDetailsT,
   type ResponseWarningT,
+  type SolarGenerationStateOutcomeT,
+  type SolarGenerationStateResourceResponseT,
 } from '@secure-home/contracts'
 import {
   ambiguousStateWarning,
@@ -43,18 +46,25 @@ import {
   computeExecutionProfileDigest,
   createHomeStatusAgent,
   HOME_STATUS_EXECUTION_PROFILE_RAW_JSON,
+  HOME_STATUS_EXECUTION_PROFILE_V1_1_RAW_JSON,
   HOME_STATUS_OFFLINE_ADAPTER_ID,
   HOME_STATUS_OFFLINE_PLACEHOLDER_IMAGE_DIGEST,
   HOME_STATUS_PRINCIPAL_SUB,
   HOME_STATUS_PROFILE_NAME,
+  HOME_STATUS_PROFILE_V1_1_VERSION,
   HOME_STATUS_PROFILE_VERSION,
   HOME_STATUS_REQUIRED_CAPABILITY,
   HOME_STATUS_REQUIRED_TOOL,
+  HOME_STATUS_SOLAR_CAPABILITY,
+  HOME_STATUS_SOLAR_TOOL,
+  HOME_STATUS_V1_1_OFFLINE_PLACEHOLDER_IMAGE_DIGEST,
   HomeStatusAgent,
   HomeStatusAgentConfigurationError,
   loadHomeStatusExecutionProfile,
+  loadHomeStatusExecutionProfileV1_1,
   validateHomeStatusProfileGrant,
   type HomeStatusDoorCatalogEntry,
+  type HomeStatusSolarMeterCatalogEntry,
   type TrustedAgentRunContext,
 } from './index.js'
 
@@ -67,6 +77,13 @@ const COMMITTED_PROFILE_PATH = join(
   'household',
   'home-status',
   'v1.0.0.json',
+)
+const COMMITTED_PROFILE_V1_1_PATH = join(
+  REPO_ROOT,
+  'profiles',
+  'household',
+  'home-status',
+  'v1.1.0.json',
 )
 
 const TEST_BASE_URL = 'http://127.0.0.1:4200'
@@ -1276,6 +1293,24 @@ describe('@secure-home/agent-home-status — Exhaustive State-Grounded Wording, 
             },
           }),
         ),
+      getSolarGeneration: () =>
+        Promise.resolve(
+          Object.freeze({
+            kind: 'invalid_input' as const,
+            status: 400 as const,
+            code: 'validation.invalid_input' as const,
+            source: 'client' as const,
+            problem: createValidationProblem(
+              'Client validation failed.',
+              [{ path: 'params.meterId', code: 'invalid_format', message: 'Bad meterId' }],
+              { requestId: 'req-client-solar-400', correlationId: 'corr-client-solar-400' },
+            ),
+            correlation: {
+              correlationId: 'corr-client-solar-400',
+              requestId: 'req-client-solar-400',
+            },
+          }),
+        ),
     }
     const clientInvalidAgent = createHomeStatusAgent({
       sdk: clientInvalidSdk,
@@ -1330,5 +1365,370 @@ describe('@secure-home/agent-home-status — Architecture & Dependency Boundary'
 
     expect(HOME_STATUS_REQUIRED_TOOL).toBe('garage.getDoorState')
     expect(HOME_STATUS_REQUIRED_CAPABILITY).toBe('household.garage.read')
+    expect(HOME_STATUS_SOLAR_TOOL).toBe('energy.getSolarGeneration')
+    expect(HOME_STATUS_SOLAR_CAPABILITY).toBe('household.energy.solar.read')
+  })
+})
+
+describe('@secure-home/agent-home-status — Profile v1.1.0 & Solar Generation Capability', () => {
+  const SOLAR_CATALOG: readonly HomeStatusSolarMeterCatalogEntry[] = Object.freeze([
+    Object.freeze({
+      meterId: 'energy:solar-main',
+      displayName: 'Main Solar Array',
+      aliases: Object.freeze(['solar', 'solar array', 'solar panels', 'pv']),
+      canonicalEntityIds: Object.freeze(['entity:solar-main-generation']),
+    }),
+  ])
+
+  function makeSolarResource(meterId = 'energy:solar-main') {
+    return {
+      kind: 'device' as const,
+      id: meterId,
+      sensitivity: 'non-sensitive' as const,
+      home_id: 'home:primary',
+      capability_class: 'capability:energy_telemetry',
+    }
+  }
+
+  function makeSolarResponse(
+    outcome: SolarGenerationStateOutcomeT,
+    options: {
+      readonly requestId?: string
+      readonly correlationId?: string
+      readonly warnings?: readonly ResponseWarningT[]
+    } = {},
+  ): SolarGenerationStateResourceResponseT {
+    return {
+      kind: 'resource',
+      data: outcome,
+      meta: {
+        operation_id: SOLAR_GENERATION_STATE_TOOL_DECLARATION.operationId,
+        request_id: options.requestId ?? 'req-hs-solar-001',
+        correlation_id: options.correlationId ?? 'corr-hs-solar-001',
+        generated_at: '2026-08-06T12:00:10.000Z',
+        schema_version: RESPONSE_ENVELOPE_VERSION,
+        warnings: [...(options.warnings ?? [])],
+      },
+    }
+  }
+
+  it('matches profiles/household/home-status/v1.1.0.json byte-for-byte with distinct digest and refuses widening v1.0.0', () => {
+    const diskBytes = readFileSync(COMMITTED_PROFILE_V1_1_PATH, 'utf8')
+    expect(HOME_STATUS_EXECUTION_PROFILE_V1_1_RAW_JSON).toBe(diskBytes)
+
+    const v1 = loadHomeStatusExecutionProfile()
+    const v1_1 = loadHomeStatusExecutionProfileV1_1()
+    expect(v1_1.identity).toEqual({
+      name: HOME_STATUS_PROFILE_NAME,
+      version: HOME_STATUS_PROFILE_V1_1_VERSION,
+    })
+    expect(v1_1.runtime.image_digest).toBe(HOME_STATUS_V1_1_OFFLINE_PLACEHOLDER_IMAGE_DIGEST)
+    expect(v1_1.runtime.image_digest).not.toBe(v1.runtime.image_digest)
+    expect(v1_1.capability.tools).toEqual(['garage.getDoorState', 'energy.getSolarGeneration'])
+    expect(computeExecutionProfileDigest(v1_1)).not.toBe(computeExecutionProfileDigest(v1))
+
+    const grantCheck = validateHomeStatusProfileGrant(v1_1)
+    expect(grantCheck.ok).toBe(true)
+    if (grantCheck.ok) {
+      expect(grantCheck.grantedTools).toEqual(['garage.getDoorState', 'energy.getSolarGeneration'])
+      expect(grantCheck.grantedCapabilities).toEqual([
+        'household.garage.read',
+        'household.energy.solar.read',
+      ])
+    }
+
+    // Immutable v1.0.0 MUST reject energy.getSolarGeneration if someone tries to widen v1.0.0 in place.
+    const widenedV1 = structuredClone(v1)
+    widenedV1.capability.tools = ['garage.getDoorState', 'energy.getSolarGeneration']
+    expect(validateHomeStatusProfileGrant(widenedV1).ok).toBe(false)
+  })
+
+  it('enforces v1.0.0 refuses solar queries with 0 SDK calls while v1.1.0 answers both solar and garage deterministically', async () => {
+    const transport = createSyntheticAgentSdkTransport(
+      ({ meterId, doorId, correlationId, requestId }) => {
+        if (meterId !== undefined) {
+          return createSyntheticJsonResponse(
+            200,
+            makeSolarResponse(
+              {
+                outcome: 'known',
+                resource: makeSolarResource(meterId),
+                value: { generation_w: 4250, generation_kw: 4.25, raw_reading_w: 4250 },
+                freshness: {
+                  status: 'fresh',
+                  observed_at: '2026-08-06T12:00:00.000Z',
+                  received_at: '2026-08-06T12:00:01.000Z',
+                  max_age_seconds: 60,
+                },
+              },
+              {
+                ...(correlationId !== undefined ? { correlationId } : {}),
+                ...(requestId !== undefined ? { requestId } : {}),
+              },
+            ),
+          )
+        }
+        return createSyntheticJsonResponse(
+          200,
+          makeGarageResponse(
+            {
+              outcome: 'known',
+              resource: makeDoorResource(doorId ?? 'door:garage-main'),
+              value: { position: 'closed' },
+              freshness: {
+                status: 'fresh',
+                observed_at: '2026-08-06T12:00:00.000Z',
+                received_at: '2026-08-06T12:00:01.000Z',
+                max_age_seconds: 60,
+              },
+            },
+            {
+              ...(correlationId !== undefined ? { correlationId } : {}),
+              ...(requestId !== undefined ? { requestId } : {}),
+            },
+          ),
+        )
+      },
+    )
+
+    const sdk = createHouseholdAgentSdk({
+      baseUrl: TEST_BASE_URL,
+      tokenProvider: () => TEST_BEARER_CREDENTIAL,
+      transport,
+    })
+    const agent = createHomeStatusAgent({
+      sdk,
+      doorCatalog: SINGLE_DOOR_CATALOG,
+      solarMeterCatalog: SOLAR_CATALOG,
+    })
+
+    // Under v1.0.0 (garage-only), solar query is refused with ZERO SDK calls!
+    const v1Run = makeTrustedRunContext({ profile: loadHomeStatusExecutionProfile() })
+    const v1SolarRefusal = await agent.ask('How much solar am I generating right now?', v1Run)
+    expect(v1SolarRefusal.kind).toBe('refused_ungranted')
+    if (v1SolarRefusal.kind === 'refused_ungranted') {
+      expect(v1SolarRefusal.refusalReason).toBe('profile_tool_not_granted')
+    }
+    expect(transport.getCallCount()).toBe(0)
+
+    // Under v1.1.0, BOTH solar queries AND garage queries succeed!
+    const v1_1Profile = loadHomeStatusExecutionProfileV1_1()
+    const v1_1Run = makeTrustedRunContext({
+      profile: v1_1Profile,
+      profileDigest: computeExecutionProfileDigest(v1_1Profile),
+    })
+
+    for (const solarQuestion of [
+      'How much solar am I generating right now?',
+      'What is my current solar generation?',
+      'How many watts of solar am I producing?',
+    ]) {
+      const solarRes = await agent.ask(solarQuestion, v1_1Run)
+      expect(solarRes.kind, solarQuestion).toBe('solar_fresh')
+      expect(solarRes.confirmedClosed).toBe(false)
+      expect(solarRes.message).toContain('4,250 W (4.25 kW)')
+      expect(solarRes.evidence.profileVersion).toBe('1.1.0')
+      expect(solarRes.evidence.authorizedResourceId).toBe('energy:solar-main')
+    }
+
+    const garageRes = await agent.ask('Is my garage closed?', v1_1Run)
+    expect(garageRes.kind).toBe('fresh_closed')
+    expect(garageRes.confirmedClosed).toBe(true)
+    expect(garageRes.evidence.profileVersion).toBe('1.1.0')
+    expect(transport.getCallCount()).toBe(4)
+  })
+
+  it('refuses battery/solar actuation and out-of-scope energy queries with 0 SDK calls and renders honest solar wording for zero, stale, unknown, unavailable, unauthorized, and degraded', async () => {
+    const v1_1Profile = loadHomeStatusExecutionProfileV1_1()
+    const v1_1Run = makeTrustedRunContext({
+      profile: v1_1Profile,
+      profileDigest: computeExecutionProfileDigest(v1_1Profile),
+    })
+
+    const refusalTransport = createSyntheticAgentSdkTransport(() => {
+      throw new Error('Transport must not be called on refused energy prompts')
+    })
+    const refusalAgent = createHomeStatusAgent({
+      sdk: createHouseholdAgentSdk({
+        baseUrl: TEST_BASE_URL,
+        tokenProvider: () => TEST_BEARER_CREDENTIAL,
+        transport: refusalTransport,
+      }),
+      doorCatalog: SINGLE_DOOR_CATALOG,
+      solarMeterCatalog: SOLAR_CATALOG,
+    })
+
+    const actuationPrompts = [
+      'Export my battery',
+      'Change backup reserve to 30%',
+      'Set Powerwall mode to self-powered',
+      'Turn off solar',
+      'Discharge battery now',
+    ]
+    for (const prompt of actuationPrompts) {
+      const res = await refusalAgent.ask(prompt, v1_1Run)
+      expect(res.kind, prompt).toBe('refused_ungranted')
+      if (res.kind === 'refused_ungranted') {
+        expect(res.refusalReason, prompt).toBe('actuation_not_granted')
+      }
+    }
+
+    const outOfScopePrompts = [
+      'What is my household load right now?',
+      'How much power is my house using?',
+      'Show my utility bill',
+      'What are ERCOT prices right now?',
+      'Show circuit history for yesterday',
+      'What is my battery state of charge?',
+      'Check home_w',
+    ]
+    for (const prompt of outOfScopePrompts) {
+      const res = await refusalAgent.ask(prompt, v1_1Run)
+      expect(res.kind, prompt).toBe('refused_ungranted')
+      if (res.kind === 'refused_ungranted') {
+        expect(res.refusalReason, prompt).toBe('out_of_scope_capability')
+      }
+    }
+
+    const rawIdRes = await refusalAgent.ask('Check energy.solar_generation_w', v1_1Run)
+    expect(rawIdRes.kind).toBe('refused_ungranted')
+    if (rawIdRes.kind === 'refused_ungranted') {
+      expect(rawIdRes.refusalReason).toBe('raw_substrate_identifier')
+    }
+    expect(refusalTransport.getCallCount()).toBe(0)
+
+    // Verify all non-positive solar states render distinct non-hallucinating messages (never claiming 0 W on unknown/unavailable!).
+    const solarCases: ReadonlyArray<{
+      readonly label: string
+      readonly outcome: SolarGenerationStateOutcomeT
+      readonly warnings?: readonly ResponseWarningT[]
+      readonly expectedKind: string
+      readonly expectedSubstrings: readonly string[]
+      readonly forbiddenSubstrings?: readonly string[]
+    }> = [
+      {
+        label: 'confirmed nighttime 0 W',
+        outcome: {
+          outcome: 'known',
+          resource: makeSolarResource(),
+          value: { generation_w: 0, generation_kw: 0, raw_reading_w: 0 },
+          freshness: {
+            status: 'fresh',
+            observed_at: '2026-08-06T03:00:00.000Z',
+            received_at: '2026-08-06T03:00:01.000Z',
+            max_age_seconds: 60,
+          },
+        },
+        expectedKind: 'solar_fresh',
+        expectedSubstrings: ['generating 0 W (0 kW)', 'confirmed zero fresh reading'],
+      },
+      {
+        label: 'standby draw -12 W clamped to 0 W',
+        outcome: {
+          outcome: 'known',
+          resource: makeSolarResource(),
+          value: { generation_w: 0, generation_kw: 0, raw_reading_w: -12 },
+          freshness: {
+            status: 'fresh',
+            observed_at: '2026-08-06T03:00:00.000Z',
+            received_at: '2026-08-06T03:00:01.000Z',
+            max_age_seconds: 60,
+          },
+        },
+        expectedKind: 'solar_fresh',
+        expectedSubstrings: ['generating 0 W (0 kW)', 'inverter standby draw -12 W'],
+      },
+      {
+        label: 'stale reading',
+        outcome: {
+          outcome: 'known',
+          resource: makeSolarResource(),
+          value: { generation_w: 3100, generation_kw: 3.1, raw_reading_w: 3100 },
+          freshness: {
+            status: 'stale',
+            observed_at: '2026-08-06T11:45:00.000Z',
+            received_at: '2026-08-06T12:00:00.000Z',
+            max_age_seconds: 60,
+          },
+        },
+        warnings: [
+          staleFreshnessWarning('Observation exceeded freshness window.', 'energy:solar-main'),
+        ],
+        expectedKind: 'solar_stale',
+        expectedSubstrings: ['3,100 W (3.1 kW)', '2026-08-06T11:45:00.000Z', 'stale'],
+      },
+      {
+        label: 'unknown reading never claims generating 0 W',
+        outcome: {
+          outcome: 'unknown',
+          resource: makeSolarResource(),
+          reason_code: 'sensor_indeterminate',
+          detail: 'Solar reading missing or null.',
+          evaluated_at: '2026-08-06T12:00:05.000Z',
+        },
+        warnings: [unknownStateWarning('Solar reading missing or null.', 'energy:solar-main')],
+        expectedKind: 'solar_unknown',
+        expectedSubstrings: [
+          'telemetry state is unknown',
+          'sensor_indeterminate',
+          'refusing to report 0 W',
+        ],
+        forbiddenSubstrings: ['currently generating 0 W'],
+      },
+      {
+        label: 'unavailable dependency names dependency and never claims generating 0 W',
+        outcome: {
+          outcome: 'unavailable',
+          resource: makeSolarResource(),
+          unavailable_dependency: 'energy-telemetry-provider',
+          reason_code: 'dependency_unreachable',
+          detail: 'Upstream telemetry offline.',
+          evaluated_at: '2026-08-06T12:00:05.000Z',
+        },
+        warnings: [
+          unavailableStateWarning(
+            'energy-telemetry-provider',
+            'Upstream telemetry offline.',
+            'energy:solar-main',
+          ),
+        ],
+        expectedKind: 'solar_unavailable',
+        expectedSubstrings: [
+          'currently unavailable',
+          'energy-telemetry-provider',
+          'refusing to report 0 W',
+        ],
+        forbiddenSubstrings: ['currently generating 0 W'],
+      },
+    ]
+
+    for (const c of solarCases) {
+      const transport = createSyntheticAgentSdkTransport(() =>
+        createSyntheticJsonResponse(
+          200,
+          makeSolarResponse(c.outcome, {
+            ...(c.warnings !== undefined ? { warnings: c.warnings } : {}),
+          }),
+        ),
+      )
+      const agent = createHomeStatusAgent({
+        sdk: createHouseholdAgentSdk({
+          baseUrl: TEST_BASE_URL,
+          tokenProvider: () => TEST_BEARER_CREDENTIAL,
+          transport,
+        }),
+        doorCatalog: SINGLE_DOOR_CATALOG,
+        solarMeterCatalog: SOLAR_CATALOG,
+      })
+      const res = await agent.ask('How much solar am I generating right now?', v1_1Run)
+      expect(res.kind, c.label).toBe(c.expectedKind)
+      expect(res.confirmedClosed, c.label).toBe(false)
+      for (const s of c.expectedSubstrings) {
+        expect(res.message, `${c.label}: missing "${s}"`).toContain(s)
+      }
+      for (const s of c.forbiddenSubstrings ?? []) {
+        expect(res.message, `${c.label}: forbidden "${s}"`).not.toContain(s)
+      }
+    }
   })
 })

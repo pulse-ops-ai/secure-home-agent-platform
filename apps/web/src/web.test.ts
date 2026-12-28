@@ -5,7 +5,10 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { type HomeStatusDoorCatalogEntry } from '@secure-home/agent-home-status'
+import {
+  type HomeStatusDoorCatalogEntry,
+  type HomeStatusSolarMeterCatalogEntry,
+} from '@secure-home/agent-home-status'
 import {
   createSyntheticAgentSdkTransport,
   createSyntheticJsonResponse,
@@ -56,6 +59,15 @@ const MULTI_DOORS: readonly HomeStatusDoorCatalogEntry[] = Object.freeze([
   }),
 ])
 
+const DEMO_SOLAR_METERS: readonly HomeStatusSolarMeterCatalogEntry[] = Object.freeze([
+  Object.freeze({
+    meterId: 'energy:solar-main',
+    displayName: 'Main Solar Array',
+    aliases: Object.freeze(['solar', 'solar array', 'solar panels', 'solar generation']),
+    canonicalEntityIds: Object.freeze(['entity:solar-main-generation']),
+  }),
+])
+
 const RAW_SUBSTRATE_SENTINELS: readonly string[] = Object.freeze([
   'cover.main_garage_door',
   'binary_sensor.main_garage_door_contact',
@@ -65,6 +77,12 @@ const RAW_SUBSTRATE_SENTINELS: readonly string[] = Object.freeze([
   'binary_sensor.right_garage_door_contact',
   'lock.front_door',
   'camera.front_porch',
+  'energy.solar_generation_w',
+  'home_w',
+  'battery_w',
+  'soc_pct',
+  'reserve_pct',
+  'grid_export',
 ])
 
 function buildSyntheticCredential(tag: string): string {
@@ -89,11 +107,33 @@ function makeDoorResource(doorId: string): {
   }
 }
 
-function makeScenarioSnapshot(scenarioId: string): ScenarioStateSnapshot {
+function makeSolarResource(meterId: string): {
+  readonly kind: 'device'
+  readonly id: string
+  readonly sensitivity: 'non-sensitive'
+  readonly home_id: 'home:primary'
+  readonly area_id: 'area:energy'
+  readonly capability_class: 'capability:energy_telemetry'
+} {
+  return {
+    kind: 'device',
+    id: meterId,
+    sensitivity: 'non-sensitive',
+    home_id: 'home:primary',
+    area_id: 'area:energy',
+    capability_class: 'capability:energy_telemetry',
+  }
+}
+
+function makeScenarioSnapshot(
+  scenarioId: string,
+  includeSolarMeters = false,
+): ScenarioStateSnapshot {
   const descriptor = INTERACTIVE_SCENARIO_CATALOG.find((s) => s.id === scenarioId)
   if (descriptor === undefined) {
     throw new Error(`Unknown synthetic scenario "${scenarioId}"`)
   }
+  const solarField = includeSolarMeters ? { solarMeters: DEMO_SOLAR_METERS } : {}
   if (scenarioId === 'multi-door') {
     return Object.freeze({
       scenarioId,
@@ -102,9 +142,10 @@ function makeScenarioSnapshot(scenarioId: string): ScenarioStateSnapshot {
       delegatedActorSub: 'user:homeowner',
       sessionMode: 'delegated_homeowner',
       doors: MULTI_DOORS,
+      ...solarField,
     })
   }
-  if (scenarioId === 'authz-denied') {
+  if (scenarioId === 'authz-denied' || scenarioId === 'solar-authz-denied') {
     return Object.freeze({
       scenarioId,
       title: descriptor.title,
@@ -112,6 +153,7 @@ function makeScenarioSnapshot(scenarioId: string): ScenarioStateSnapshot {
       delegatedActorSub: 'user:neighbor',
       sessionMode: 'delegated_unauthorized_neighbor',
       doors: SINGLE_DOOR,
+      ...solarField,
     })
   }
   if (scenarioId === 'authz-undelegated') {
@@ -122,6 +164,7 @@ function makeScenarioSnapshot(scenarioId: string): ScenarioStateSnapshot {
       delegatedActorSub: 'user:homeowner',
       sessionMode: 'autonomous_undelegated_agent',
       doors: SINGLE_DOOR,
+      ...solarField,
     })
   }
   return Object.freeze({
@@ -131,11 +174,16 @@ function makeScenarioSnapshot(scenarioId: string): ScenarioStateSnapshot {
     delegatedActorSub: 'user:homeowner',
     sessionMode: 'delegated_homeowner',
     doors: SINGLE_DOOR,
+    ...solarField,
   })
 }
 
-function createSyntheticScenarioRig(initialScenarioId = 'closed') {
-  let currentScenario = makeScenarioSnapshot(initialScenarioId)
+function createSyntheticScenarioRig(
+  initialScenarioId = 'closed',
+  options?: { readonly includeSolarMeters?: boolean },
+) {
+  const includeSolarMeters = options?.includeSolarMeters ?? false
+  let currentScenario = makeScenarioSnapshot(initialScenarioId, includeSolarMeters)
   let currentCredential = buildSyntheticCredential('homeowner')
   const issuedCredentials = new Set<string>([currentCredential])
   const auditByCorrelation = new Map<string, TurnAuditSummary>()
@@ -144,12 +192,160 @@ function createSyntheticScenarioRig(initialScenarioId = 'closed') {
     const corrId = ctx.correlationId ?? 'corr-missing'
     const reqId = ctx.requestId ?? 'req-missing'
     const doorId = ctx.doorId ?? 'door:garage-main'
+    const meterId = ctx.meterId ?? 'energy:solar-main'
     const observedAt = '2026-08-06T12:00:00.000Z'
     const receivedAt = '2026-08-06T12:00:01.000Z'
     const evaluatedAt = '2026-08-06T12:00:05.000Z'
 
     const recordAudit = (summary: TurnAuditSummary): void => {
       auditByCorrelation.set(corrId, summary)
+    }
+
+    const okSolarEnvelope = (
+      data: Record<string, unknown>,
+      warnings: readonly Record<string, unknown>[] = [],
+    ) => {
+      recordAudit({
+        correlationId: corrId,
+        eventTypes: [
+          'household.authn.succeeded',
+          'household.authz.decided',
+          'household.state.read',
+        ],
+        substrateReadCount: 1,
+        authorizationOutcome: 'permitted',
+        authorizationReasonCode: 'relationship_permitted',
+        decisionId: `dec-${corrId}`,
+        auditBuffered: false,
+      })
+      return createSyntheticJsonResponse(200, {
+        kind: 'resource',
+        data,
+        meta: {
+          operation_id: 'energy.getSolarGeneration',
+          request_id: reqId,
+          correlation_id: corrId,
+          generated_at: evaluatedAt,
+          schema_version: '1.0.0',
+          warnings,
+        },
+      })
+    }
+
+    if (ctx.meterId !== undefined) {
+      switch (currentScenario.scenarioId) {
+        case 'solar-zero':
+          return okSolarEnvelope({
+            outcome: 'known',
+            resource: makeSolarResource(meterId),
+            value: { generation_w: 0, generation_kw: 0, raw_reading_w: 0 },
+            freshness: {
+              status: 'fresh',
+              observed_at: observedAt,
+              received_at: receivedAt,
+              max_age_seconds: 60,
+            },
+          })
+
+        case 'solar-missing':
+        case 'solar-future-skew':
+          return okSolarEnvelope(
+            {
+              outcome: 'unknown',
+              resource: makeSolarResource(meterId),
+              reason_code: 'sensor_indeterminate',
+              detail: 'Solar generation telemetry could not be established.',
+              evaluated_at: evaluatedAt,
+            },
+            [
+              {
+                code: 'state.unknown',
+                message: 'Solar generation telemetry could not be established.',
+                resource_id: meterId,
+              },
+            ],
+          )
+
+        case 'solar-stale':
+          return okSolarEnvelope(
+            {
+              outcome: 'known',
+              resource: makeSolarResource(meterId),
+              value: { generation_w: 3100, generation_kw: 3.1, raw_reading_w: 3100 },
+              freshness: {
+                status: 'stale',
+                observed_at: observedAt,
+                received_at: receivedAt,
+                max_age_seconds: 60,
+              },
+            },
+            [
+              {
+                code: 'freshness.stale',
+                message: 'Solar generation observation exceeded freshness budget.',
+                resource_id: meterId,
+              },
+            ],
+          )
+
+        case 'solar-unavailable':
+        case 'solar-malformed':
+          return okSolarEnvelope(
+            {
+              outcome: 'unavailable',
+              resource: makeSolarResource(meterId),
+              reason_code: 'dependency_unreachable',
+              unavailable_dependency: 'energy-telemetry-provider',
+              detail: 'Energy telemetry provider is unavailable.',
+              evaluated_at: evaluatedAt,
+            },
+            [
+              {
+                code: 'state.unavailable',
+                dependency: 'energy-telemetry-provider',
+                message: 'Energy telemetry provider is unavailable.',
+                resource_id: meterId,
+              },
+            ],
+          )
+
+        case 'solar-authz-denied':
+        case 'authz-denied':
+          recordAudit({
+            correlationId: corrId,
+            eventTypes: ['household.authn.succeeded', 'household.authz.decided'],
+            substrateReadCount: 0,
+            authorizationOutcome: 'denied',
+            authorizationReasonCode: 'relationship_denied',
+            decisionId: `dec-${corrId}`,
+            auditBuffered: false,
+          })
+          return createSyntheticProblemResponse({
+            contract_id: 'problem-details',
+            contract_version: '2.0.0',
+            type: 'urn:secure-home:problem:authorization:denied',
+            title: 'Authorization Denied',
+            status: 403,
+            code: 'authorization.denied',
+            detail: 'Caller is not authorized to read this household resource.',
+            request_id: reqId,
+            correlation_id: corrId,
+            deciding_control: 'authorization',
+          })
+
+        default:
+          return okSolarEnvelope({
+            outcome: 'known',
+            resource: makeSolarResource(meterId),
+            value: { generation_w: 4250, generation_kw: 4.25, raw_reading_w: 4250 },
+            freshness: {
+              status: 'fresh',
+              observed_at: observedAt,
+              received_at: receivedAt,
+              max_age_seconds: 60,
+            },
+          })
+      }
     }
 
     const okEnvelope = (
@@ -436,7 +632,7 @@ function createSyntheticScenarioRig(initialScenarioId = 'closed') {
       return currentScenario
     },
     selectScenario(scenarioId: string): Promise<ScenarioStateSnapshot> {
-      currentScenario = makeScenarioSnapshot(scenarioId)
+      currentScenario = makeScenarioSnapshot(scenarioId, includeSolarMeters)
       currentCredential = buildSyntheticCredential(scenarioId)
       issuedCredentials.add(currentCredential)
       return Promise.resolve(currentScenario)
@@ -515,7 +711,18 @@ describe('@secure-home/web interactive Home Status session & REPL (Issue #38)', 
       expect(asked.turn.evidence.profileVersion).toBe('1.0.0')
     }
 
-    assertZeroLeakage([session.getStatus(), session.getHistory()], getIssuedCredentials())
+    assertZeroLeakage(
+      [
+        session.getStatus(),
+        session.getHistory().map((t) => ({
+          message: t.message,
+          warnings: t.warnings,
+          evidence: t.evidence,
+          auditSummary: t.auditSummary,
+        })),
+      ],
+      getIssuedCredentials(),
+    )
   })
 
   it('supports repeated interactive questions with distinct runId/correlationId/requestId and structured history', async () => {
@@ -855,6 +1062,107 @@ describe('@secure-home/web interactive Home Status session & REPL (Issue #38)', 
     )
 
     assertZeroLeakage([switched, status, answer, audit], getIssuedCredentials())
+  })
+
+  it('supports solar generation queries alongside garage door queries under v1.1.0 and refuses solar under legacy v1.0.0', async () => {
+    expect(INTERACTIVE_SCENARIO_CATALOG).toHaveLength(23)
+    expect(resolveInteractiveScenarioId('solar')).toBe('solar-generating')
+    expect(resolveInteractiveScenarioId('solar-null')).toBe('solar-missing')
+
+    // v1.0.0 (no solarMeters configured) refuses solar queries with zero SDK calls
+    const legacy = createSyntheticScenarioRig('closed', { includeSolarMeters: false })
+    expect(legacy.session.selectAgent('home-status').ok).toBe(true)
+    expect(legacy.session.getSelectedAgent()?.profileVersion).toBe('1.0.0')
+    const legacySolar = await legacy.session.ask('How much solar am I generating right now?')
+    expect(legacySolar.ok).toBe(true)
+    if (legacySolar.ok) {
+      expect(legacySolar.turn.outcomeKind).toBe('refused_ungranted')
+    }
+    expect(legacy.transport.getCallCount()).toBe(0)
+
+    // v1.1.0 (solarMeters configured) answers both garage + solar in one session
+    const { session, transport, getIssuedCredentials } = createSyntheticScenarioRig('closed', {
+      includeSolarMeters: true,
+    })
+    expect(session.selectAgent('home-status').ok).toBe(true)
+    expect(session.getSelectedAgent()?.profileVersion).toBe('1.1.0')
+
+    const garage = await session.ask('Is my garage closed?')
+    expect(garage.ok).toBe(true)
+    if (garage.ok) {
+      expect(garage.turn.outcomeKind).toBe('fresh_closed')
+      expect(garage.turn.confirmedClosed).toBe(true)
+    }
+
+    const solarFresh = await session.ask('How much solar am I generating right now?')
+    expect(solarFresh.ok).toBe(true)
+    if (solarFresh.ok) {
+      expect(solarFresh.turn.outcomeKind).toBe('solar_fresh')
+      expect(solarFresh.turn.message).toContain('4,250 W')
+      expect(solarFresh.turn.evidence.authorizedResourceId).toBe('energy:solar-main')
+    }
+
+    expect((await session.selectScenario('solar-zero')).ok).toBe(true)
+    const solarZero = await session.ask('How much solar am I generating right now?')
+    expect(solarZero.ok && solarZero.turn.outcomeKind === 'solar_fresh').toBe(true)
+    if (solarZero.ok) {
+      expect(solarZero.turn.message).toContain('0 W')
+    }
+
+    expect((await session.selectScenario('solar-missing')).ok).toBe(true)
+    const solarMissing = await session.ask('How much solar am I generating right now?')
+    expect(solarMissing.ok && solarMissing.turn.outcomeKind === 'solar_unknown').toBe(true)
+    if (solarMissing.ok) {
+      expect(solarMissing.turn.message).toContain('refusing to report 0 W')
+      expect(solarMissing.turn.message).not.toContain('currently generating 0 W')
+    }
+
+    expect((await session.selectScenario('solar-stale')).ok).toBe(true)
+    const solarStale = await session.ask('How much solar am I generating right now?')
+    expect(solarStale.ok && solarStale.turn.outcomeKind === 'solar_stale').toBe(true)
+    if (solarStale.ok) {
+      expect(solarStale.turn.warnings.map((w) => w.code)).toContain('freshness.stale')
+    }
+
+    expect((await session.selectScenario('solar-unavailable')).ok).toBe(true)
+    const solarUnavail = await session.ask('How much solar am I generating right now?')
+    expect(solarUnavail.ok && solarUnavail.turn.outcomeKind === 'solar_unavailable').toBe(true)
+    if (solarUnavail.ok) {
+      expect(solarUnavail.turn.message).toContain('refusing to report 0 W')
+      expect(solarUnavail.turn.message).not.toContain('currently generating 0 W')
+    }
+
+    expect((await session.selectScenario('solar-authz-denied')).ok).toBe(true)
+    const solarDenied = await session.ask('How much solar am I generating right now?')
+    expect(solarDenied.ok && solarDenied.turn.outcomeKind === 'unauthorized').toBe(true)
+
+    // Battery/solar actuation and household load queries refused with ZERO SDK calls
+    const callsBeforeRefusal = transport.getCallCount()
+    for (const refusedPrompt of [
+      'Export my battery',
+      'Change backup reserve to 30%',
+      'What is my household load right now?',
+      'Check energy.solar_generation_w',
+    ]) {
+      const refused = await session.ask(refusedPrompt)
+      expect(refused.ok && refused.turn.outcomeKind === 'refused_ungranted', refusedPrompt).toBe(
+        true,
+      )
+    }
+    expect(transport.getCallCount()).toBe(callsBeforeRefusal)
+
+    assertZeroLeakage(
+      [
+        session.getStatus(),
+        session.getHistory().map((t) => ({
+          message: t.message,
+          warnings: t.warnings,
+          evidence: t.evidence,
+          auditSummary: t.auditSummary,
+        })),
+      ],
+      getIssuedCredentials(),
+    )
   })
 
   it('enforces Layer 99 pure client boundaries: zero control-plane, HA, OpenFGA, contracts, console.*, or process usage', () => {

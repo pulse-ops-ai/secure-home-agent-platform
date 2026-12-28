@@ -41,6 +41,7 @@ export const CAPABILITY_CLASSES = [
   'capability:climate',
   'capability:lighting',
   'capability:sensor',
+  'capability:energy_telemetry',
 ] as const
 
 export const CapabilityClassSchema = z.enum(CAPABILITY_CLASSES)
@@ -77,6 +78,7 @@ export const CAPABILITY_MINIMUM_SENSITIVITY: Readonly<
   'capability:climate': 'non-sensitive',
   'capability:lighting': 'non-sensitive',
   'capability:sensor': 'non-sensitive',
+  'capability:energy_telemetry': 'non-sensitive',
 })
 
 export const SENSITIVE_SUBSTRATE_DOMAINS = [

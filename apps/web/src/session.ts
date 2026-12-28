@@ -17,12 +17,15 @@ import {
   createHomeStatusAgent,
   HOME_STATUS_PRINCIPAL_SUB,
   HOME_STATUS_PROFILE_NAME,
+  HOME_STATUS_PROFILE_V1_1_VERSION,
   HOME_STATUS_PROFILE_VERSION,
-  loadHomeStatusExecutionProfile,
+  loadHomeStatusExecutionProfileByVersion,
   type HomeStatusAgent,
   type HomeStatusAgentResult,
   type HomeStatusDoorCatalogEntry,
   type HomeStatusRunEvidence,
+  type HomeStatusSolarMeterCatalogEntry,
+  type HomeStatusSupportedProfileVersion,
   type TrustedAgentRunContext,
 } from '@secure-home/agent-home-status'
 import {
@@ -203,6 +206,66 @@ export const INTERACTIVE_SCENARIO_CATALOG: readonly InteractiveScenarioDescripto
       primary: false,
       aliases: Object.freeze(['buffered-audit']),
     }),
+    Object.freeze({
+      id: 'solar-generating',
+      title: 'Solar generating (fresh 4,250 W)',
+      description: 'Main Solar Array generating 4,250 W (4.25 kW) with fresh observation.',
+      primary: false,
+      aliases: Object.freeze(['solar-fresh', 'solar']),
+    }),
+    Object.freeze({
+      id: 'solar-zero',
+      title: 'Solar confirmed zero (nighttime 0 W)',
+      description: 'Main Solar Array confirmed at 0 W (0 kW) with fresh nighttime observation.',
+      primary: false,
+      aliases: Object.freeze(['solar-night', 'solar-standby']),
+    }),
+    Object.freeze({
+      id: 'solar-missing',
+      title: 'Solar telemetry missing or null',
+      description: 'Energy telemetry provider omits solar_w (unknown; never fabricated as 0 W).',
+      primary: false,
+      aliases: Object.freeze(['solar-null', 'solar-unknown']),
+    }),
+    Object.freeze({
+      id: 'solar-stale',
+      title: 'Solar reading stale',
+      description:
+        'Main Solar Array last observed 3,100 W 15 minutes ago (known + stale + freshness.stale).',
+      primary: false,
+      aliases: Object.freeze(['solar-old']),
+    }),
+    Object.freeze({
+      id: 'solar-future-skew',
+      title: 'Solar future timestamp skew',
+      description:
+        'Solar observation timestamp skewed 30 seconds into the future (unknown; never fresh).',
+      primary: false,
+      aliases: Object.freeze(['solar-skew']),
+    }),
+    Object.freeze({
+      id: 'solar-unavailable',
+      title: 'Solar telemetry provider unavailable',
+      description:
+        'Energy telemetry provider returning HTTP 500 TelemetryUnavailable (unavailable; never 0 W).',
+      primary: false,
+      aliases: Object.freeze(['solar-offline', 'solar-500']),
+    }),
+    Object.freeze({
+      id: 'solar-authz-denied',
+      title: 'Solar authorization denied',
+      description:
+        'Session delegated to unauthorized caller (user:neighbor) — control plane enforces HTTP 403 with zero upstream telemetry reads.',
+      primary: false,
+      aliases: Object.freeze(['solar-denied']),
+    }),
+    Object.freeze({
+      id: 'solar-malformed',
+      title: 'Solar malformed upstream response',
+      description: 'Energy telemetry provider returning malformed JSON (unavailable; never 0 W).',
+      primary: false,
+      aliases: Object.freeze(['solar-bad-json']),
+    }),
   ],
 )
 
@@ -238,6 +301,7 @@ export interface ScenarioStateSnapshot {
   readonly delegatedActorSub: TrustedAgentRunContext['delegatedActorSub']
   readonly sessionMode: InteractiveSessionMode
   readonly doors: readonly HomeStatusDoorCatalogEntry[]
+  readonly solarMeters?: readonly HomeStatusSolarMeterCatalogEntry[]
 }
 
 /**
@@ -289,6 +353,10 @@ export interface InteractiveTurnRecord {
   readonly evidence: HomeStatusRunEvidence
   readonly resolvedDoor?: {
     readonly doorId: HomeStatusDoorCatalogEntry['doorId']
+    readonly displayName: string
+  }
+  readonly resolvedSolarMeter?: {
+    readonly meterId: HomeStatusSolarMeterCatalogEntry['meterId']
     readonly displayName: string
   }
   readonly result: HomeStatusAgentResult
@@ -343,6 +411,7 @@ export interface InteractiveHomeStatusSessionOptions {
   readonly defaultTimeoutMs?: number
   readonly idGenerator?: (kind: SessionIdKind, sequence: number) => string
   readonly initialAgentId?: string
+  readonly profileVersion?: HomeStatusSupportedProfileVersion
 }
 
 const SAFE_CORRELATION_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/
@@ -352,13 +421,23 @@ function formatDefaultId(kind: SessionIdKind, sequence: number): string {
   return `${kind}-local-cli-${padded}`
 }
 
-function doorsSignature(doors: readonly HomeStatusDoorCatalogEntry[]): string {
-  return doors
+function catalogSignature(
+  doors: readonly HomeStatusDoorCatalogEntry[],
+  solarMeters: readonly HomeStatusSolarMeterCatalogEntry[],
+): string {
+  const doorSig = doors
     .map(
       (door) =>
         `${door.doorId}|${door.displayName}|${door.aliases.join(',')}|${(door.canonicalEntityIds ?? []).join(',')}`,
     )
     .join(';')
+  const solarSig = solarMeters
+    .map(
+      (meter) =>
+        `${meter.meterId}|${meter.displayName}|${meter.aliases.join(',')}|${(meter.canonicalEntityIds ?? []).join(',')}`,
+    )
+    .join(';')
+  return `${doorSig}##${solarSig}`
 }
 
 function freezeDoors(
@@ -378,6 +457,23 @@ function freezeDoors(
   )
 }
 
+function freezeSolarMeters(
+  solarMeters: readonly HomeStatusSolarMeterCatalogEntry[],
+): readonly HomeStatusSolarMeterCatalogEntry[] {
+  return Object.freeze(
+    solarMeters.map((meter) =>
+      Object.freeze({
+        meterId: meter.meterId,
+        displayName: meter.displayName,
+        aliases: Object.freeze([...meter.aliases]),
+        ...(meter.canonicalEntityIds !== undefined
+          ? { canonicalEntityIds: Object.freeze([...meter.canonicalEntityIds]) }
+          : {}),
+      }),
+    ),
+  )
+}
+
 function freezeSnapshot(snapshot: ScenarioStateSnapshot): ScenarioStateSnapshot {
   return Object.freeze({
     scenarioId: snapshot.scenarioId,
@@ -386,6 +482,9 @@ function freezeSnapshot(snapshot: ScenarioStateSnapshot): ScenarioStateSnapshot 
     delegatedActorSub: snapshot.delegatedActorSub,
     sessionMode: snapshot.sessionMode,
     doors: freezeDoors(snapshot.doors),
+    ...(snapshot.solarMeters !== undefined
+      ? { solarMeters: freezeSolarMeters(snapshot.solarMeters) }
+      : {}),
   })
 }
 
@@ -414,13 +513,15 @@ export class InteractiveHomeStatusSession {
   readonly #sdk: HouseholdAgentSdk
   readonly #scenarioController: ScenarioController
   readonly #idGenerator: (kind: SessionIdKind, sequence: number) => string
-  readonly #profile = loadHomeStatusExecutionProfile()
-  readonly #profileDigest = computeExecutionProfileDigest(this.#profile)
+  readonly #profileVersion: HomeStatusSupportedProfileVersion
+  readonly #profile: ReturnType<typeof loadHomeStatusExecutionProfileByVersion>
+  readonly #profileDigest: ReturnType<typeof computeExecutionProfileDigest>
+  readonly #agentDescriptor: InteractiveAgentDescriptor
   readonly #history: InteractiveTurnRecord[] = []
 
   #selectedAgent: InteractiveAgentDescriptor | undefined
   #cachedAgent: HomeStatusAgent | undefined
-  #cachedDoorsSig: string | undefined
+  #cachedCatalogSig: string | undefined
   #sequence = 0
 
   public constructor(options: InteractiveHomeStatusSessionOptions) {
@@ -449,6 +550,28 @@ export class InteractiveHomeStatusSession {
     this.#scenarioController = options.scenarioController
     this.#idGenerator = options.idGenerator ?? formatDefaultId
 
+    const initialScenario = options.scenarioController.getCurrentScenario()
+    const resolvedVersion: HomeStatusSupportedProfileVersion =
+      options.profileVersion ??
+      ((initialScenario.solarMeters?.length ?? 0) > 0
+        ? HOME_STATUS_PROFILE_V1_1_VERSION
+        : HOME_STATUS_PROFILE_VERSION)
+    this.#profileVersion = resolvedVersion
+    this.#profile = loadHomeStatusExecutionProfileByVersion(resolvedVersion)
+    this.#profileDigest = computeExecutionProfileDigest(this.#profile)
+    this.#agentDescriptor = Object.freeze({
+      id: HOME_STATUS_AGENT_ID,
+      displayName: 'Home Status Agent',
+      profileName: HOME_STATUS_PROFILE_NAME,
+      profileVersion: this.#profileVersion,
+      routingClass: 'R0' as const,
+      principalSub: HOME_STATUS_PRINCIPAL_SUB,
+      description:
+        resolvedVersion === HOME_STATUS_PROFILE_V1_1_VERSION
+          ? 'Deterministic zero-LLM read-only garage door and solar generation status agent governed by R0 execution profile v1.1.0.'
+          : HOME_STATUS_AGENT_DESCRIPTOR.description,
+    })
+
     if (options.initialAgentId !== undefined) {
       const selected = this.selectAgent(options.initialAgentId)
       if (!selected.ok) {
@@ -458,7 +581,7 @@ export class InteractiveHomeStatusSession {
   }
 
   public listAgents(): readonly InteractiveAgentDescriptor[] {
-    return AVAILABLE_INTERACTIVE_AGENTS
+    return Object.freeze([this.#agentDescriptor])
   }
 
   public getSelectedAgent(): InteractiveAgentDescriptor | undefined {
@@ -470,20 +593,19 @@ export class InteractiveHomeStatusSession {
     if (normalized.length === 0) {
       return Object.freeze({
         ok: false as const,
-        error: `Agent identifier is required. Available agents: ${AVAILABLE_INTERACTIVE_AGENTS.map((a) => a.id).join(', ')}.`,
+        error: `Agent identifier is required. Available agents: ${this.#agentDescriptor.id}.`,
       })
     }
-    const matched = AVAILABLE_INTERACTIVE_AGENTS.find((agent) => agent.id === normalized)
-    if (matched === undefined) {
+    if (normalized !== this.#agentDescriptor.id) {
       return Object.freeze({
         ok: false as const,
-        error: `Unknown agent "${agentId.trim()}". Available agents: ${AVAILABLE_INTERACTIVE_AGENTS.map((a) => a.id).join(', ')}.`,
+        error: `Unknown agent "${agentId.trim()}". Available agents: ${this.#agentDescriptor.id}.`,
       })
     }
-    this.#selectedAgent = matched
+    this.#selectedAgent = this.#agentDescriptor
     return Object.freeze({
       ok: true as const,
-      agent: matched,
+      agent: this.#agentDescriptor,
     })
   }
 
@@ -560,7 +682,7 @@ export class InteractiveHomeStatusSession {
     }
 
     const scenario = this.getCurrentScenario()
-    const agent = this.#getOrCreateAgent(scenario.doors)
+    const agent = this.#getOrCreateAgent(scenario.doors, scenario.solarMeters ?? [])
 
     this.#sequence += 1
     const seq = this.#sequence
@@ -622,6 +744,14 @@ export class InteractiveHomeStatusSession {
             }),
           }
         : {}),
+      ...(result.resolvedSolarMeter !== undefined
+        ? {
+            resolvedSolarMeter: Object.freeze({
+              meterId: result.resolvedSolarMeter.meterId,
+              displayName: result.resolvedSolarMeter.displayName,
+            }),
+          }
+        : {}),
       result,
       ...(auditSummary !== undefined ? { auditSummary } : {}),
     })
@@ -633,17 +763,21 @@ export class InteractiveHomeStatusSession {
     })
   }
 
-  #getOrCreateAgent(doors: readonly HomeStatusDoorCatalogEntry[]): HomeStatusAgent {
-    const signature = doorsSignature(doors)
-    if (this.#cachedAgent !== undefined && this.#cachedDoorsSig === signature) {
+  #getOrCreateAgent(
+    doors: readonly HomeStatusDoorCatalogEntry[],
+    solarMeters: readonly HomeStatusSolarMeterCatalogEntry[],
+  ): HomeStatusAgent {
+    const signature = catalogSignature(doors, solarMeters)
+    if (this.#cachedAgent !== undefined && this.#cachedCatalogSig === signature) {
       return this.#cachedAgent
     }
     const created = createHomeStatusAgent({
       sdk: this.#sdk,
       doorCatalog: doors,
+      ...(solarMeters.length > 0 ? { solarMeterCatalog: solarMeters } : {}),
     })
     this.#cachedAgent = created
-    this.#cachedDoorsSig = signature
+    this.#cachedCatalogSig = signature
     return created
   }
 

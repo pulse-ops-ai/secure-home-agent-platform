@@ -42,6 +42,7 @@ export {
   type OfflineScenarioServerOptions,
   type OfflineScenarioSessionMode,
   type OfflineScenarioSnapshot,
+  type OfflineScenarioSolarMeterSummary,
   type OfflineScenarioSwitchResult,
   type RunningOfflineScenarioServer,
 } from './offline-scenario-server.js'

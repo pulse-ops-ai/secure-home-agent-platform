@@ -5,14 +5,22 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { GarageDoorStateParams, GetGarageDoorState } from '@secure-home/api-contracts'
+import {
+  GarageDoorStateParams,
+  GetGarageDoorState,
+  GetSolarGeneration,
+  SolarMeterParams,
+} from '@secure-home/api-contracts'
 import {
   GarageDoorStateResourceResponse,
   RESPONSE_ENVELOPE_VERSION,
+  SolarGenerationStateResourceResponse,
   type GarageDoorStateOutcomeT,
   type GarageDoorStateResourceResponseT,
   type ProblemDetailsT,
   type ResponseWarningT,
+  type SolarGenerationStateOutcomeT,
+  type SolarGenerationStateResourceResponseT,
 } from '@secure-home/contracts'
 import {
   createBindingFailureProblem,
@@ -36,8 +44,10 @@ import {
   createSyntheticJsonResponse,
   createSyntheticProblemResponse,
   GARAGE_DOOR_STATE_TOOL_DECLARATION,
+  SOLAR_GENERATION_STATE_TOOL_DECLARATION,
   type AgentSdkTransportRequest,
   type GetGarageDoorStateInput,
+  type GetSolarGenerationInput,
 } from './index.js'
 import { normalizeControlPlaneBaseUrl, redactSensitiveMessage } from './validation.js'
 
@@ -128,13 +138,44 @@ describe('@secure-home/agent-sdk — Capability Declarations & Execution-Profile
     expect(GARAGE_DOOR_STATE_TOOL_DECLARATION.inputSchema).toBe(GarageDoorStateParams)
     expect(GARAGE_DOOR_STATE_TOOL_DECLARATION.outputSchema).toBe(GarageDoorStateResourceResponse)
 
-    expect(AGENT_SDK_APPROVED_TOOLS).toHaveLength(1)
+    expect(AGENT_SDK_APPROVED_TOOLS).toHaveLength(2)
     expect(AGENT_SDK_APPROVED_TOOLS[0]).toBe(GARAGE_DOOR_STATE_TOOL_DECLARATION)
+    expect(AGENT_SDK_APPROVED_TOOLS[1]).toBe(SOLAR_GENERATION_STATE_TOOL_DECLARATION)
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.operationId).toBe('energy.getSolarGeneration')
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.method).toBe('GET')
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.path).toBe('/v1/energy/solar/{meterId}/state')
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.capability).toBe('household.energy.solar.read')
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.sensitivity).toBe('non-sensitive')
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.sideEffect).toBe('read-only')
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.confirmation).toBe('none')
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.idempotency).toBe('inherent')
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.degradedMode).toEqual(
+      GetSolarGeneration.degradedMode,
+    )
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.mcp).toEqual(GetSolarGeneration.mcp)
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.mcp.eligible).toBe(false)
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.errorResponses).toEqual(
+      GetSolarGeneration.errorResponses,
+    )
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.inputSchema).toBe(SolarMeterParams)
+    expect(SOLAR_GENERATION_STATE_TOOL_DECLARATION.outputSchema).toBe(
+      SolarGenerationStateResourceResponse,
+    )
     expect(AGENT_SDK_CAPABILITY_CATALOG.sdkName).toBe('@secure-home/agent-sdk')
-    expect(AGENT_SDK_CAPABILITY_CATALOG.capabilities).toEqual(['household.garage.read'])
-    expect(AGENT_SDK_CAPABILITY_CATALOG.operations).toEqual(['garage.getDoorState'])
-    expect(AGENT_SDK_CAPABILITY_CATALOG.allowlistedToolNames).toEqual(['garage.getDoorState'])
+    expect(AGENT_SDK_CAPABILITY_CATALOG.capabilities).toEqual([
+      'household.garage.read',
+      'household.energy.solar.read',
+    ])
+    expect(AGENT_SDK_CAPABILITY_CATALOG.operations).toEqual([
+      'garage.getDoorState',
+      'energy.getSolarGeneration',
+    ])
+    expect(AGENT_SDK_CAPABILITY_CATALOG.allowlistedToolNames).toEqual([
+      'garage.getDoorState',
+      'energy.getSolarGeneration',
+    ])
     expect(Object.isFrozen(GARAGE_DOOR_STATE_TOOL_DECLARATION)).toBe(true)
+    expect(Object.isFrozen(SOLAR_GENERATION_STATE_TOOL_DECLARATION)).toBe(true)
     expect(Object.isFrozen(AGENT_SDK_APPROVED_TOOLS)).toBe(true)
     expect(Object.isFrozen(AGENT_SDK_CAPABILITY_CATALOG)).toBe(true)
   })
@@ -1316,7 +1357,7 @@ describe('@secure-home/agent-sdk — Architecture & Public Export Surface Bounda
     }
   })
 
-  it('exposes ONLY approved read-only garage-state symbols (ZERO generic HTTP client or actuation methods)', () => {
+  it('exposes ONLY approved read-only garage and solar symbols (ZERO generic HTTP client or actuation methods)', () => {
     const exportedValueKeys = Object.keys(AgentSdkPublicSurface).sort()
     expect(exportedValueKeys).toEqual([
       'AGENT_SDK_APPROVED_TOOLS',
@@ -1327,6 +1368,7 @@ describe('@secure-home/agent-sdk — Architecture & Public Export Surface Bounda
       'GARAGE_DOOR_STATE_TOOL_DECLARATION',
       'MAX_AGENT_SDK_RESPONSE_BYTES',
       'MAX_AGENT_SDK_TIMEOUT_MS',
+      'SOLAR_GENERATION_STATE_TOOL_DECLARATION',
       'SyntheticAgentSdkTransport',
       'createFetchAgentSdkTransport',
       'createHouseholdAgentSdk',
@@ -1347,6 +1389,10 @@ describe('@secure-home/agent-sdk — Architecture & Public Export Surface Bounda
       'closeGarageDoor',
       'toggleGarageDoor',
       'actuate',
+      'exportBattery',
+      'setReserve',
+      'setBatteryMode',
+      'getHomeLoad',
       'getCamera',
       'getLockState',
       'getAlarmState',
@@ -1359,13 +1405,155 @@ describe('@secure-home/agent-sdk — Architecture & Public Export Surface Bounda
       tokenProvider: () => TEST_BEARER_CREDENTIAL,
     })
     const instanceKeys = Object.keys(sdk).sort()
-    expect(instanceKeys).toEqual(['capabilities', 'getGarageDoorState'])
+    expect(instanceKeys).toEqual(['capabilities', 'getGarageDoorState', 'getSolarGeneration'])
     expect(Object.isFrozen(sdk)).toBe(true)
 
     for (const forbidden of forbiddenSurfaceNames) {
       expect(exportedValueKeys).not.toContain(forbidden)
       expect(instanceKeys).not.toContain(forbidden)
       expect((sdk as unknown as Record<string, unknown>)[forbidden]).toBeUndefined()
+    }
+  })
+})
+
+describe('@secure-home/agent-sdk — Narrow Read-Only getSolarGeneration Operation', () => {
+  function makeSolarResource(meterId = 'energy:solar-main') {
+    return {
+      kind: 'device' as const,
+      id: meterId,
+      sensitivity: 'non-sensitive' as const,
+      home_id: 'home:primary',
+      capability_class: 'capability:energy_telemetry',
+    }
+  }
+
+  function makeSolarResponse(
+    outcome: SolarGenerationStateOutcomeT,
+    options: {
+      readonly requestId?: string
+      readonly correlationId?: string
+      readonly warnings?: readonly ResponseWarningT[]
+      readonly operationId?: string
+    } = {},
+  ): SolarGenerationStateResourceResponseT {
+    return {
+      kind: 'resource',
+      data: outcome,
+      meta: {
+        operation_id: options.operationId ?? GetSolarGeneration.operationId,
+        request_id: options.requestId ?? 'req-solar-001',
+        correlation_id: options.correlationId ?? 'corr-solar-001',
+        generated_at: '2026-08-06T12:00:10.000Z',
+        schema_version: RESPONSE_ENVELOPE_VERSION,
+        warnings: [...(options.warnings ?? [])],
+      },
+    }
+  }
+
+  it('validates meterId locally, enforces GET /v1/energy/solar/{meterId}/state, verifies resource ID match, and maps all typed outcomes', async () => {
+    const transport = createSyntheticAgentSdkTransport(({ meterId, correlationId, requestId }) =>
+      createSyntheticJsonResponse(
+        200,
+        makeSolarResponse(
+          {
+            outcome: 'known',
+            resource: makeSolarResource(meterId ?? 'energy:solar-main'),
+            value: { generation_w: 4250, generation_kw: 4.25, raw_reading_w: 4250 },
+            freshness: {
+              status: 'fresh',
+              observed_at: '2026-08-06T12:00:00.000Z',
+              received_at: '2026-08-06T12:00:01.000Z',
+              max_age_seconds: 60,
+            },
+          },
+          {
+            ...(correlationId !== undefined ? { correlationId } : {}),
+            ...(requestId !== undefined ? { requestId } : {}),
+          },
+        ),
+      ),
+    )
+
+    const sdk = createHouseholdAgentSdk({
+      baseUrl: TEST_BASE_URL,
+      tokenProvider: () => TEST_BEARER_CREDENTIAL,
+      transport,
+    })
+
+    // Local validation rejects raw substrate IDs before calling transport.
+    const rawSubstrateRes = await sdk.getSolarGeneration({
+      meterId: 'energy.solar_generation_w',
+    } as GetSolarGenerationInput)
+    expect(rawSubstrateRes.kind).toBe('invalid_input')
+    if (rawSubstrateRes.kind === 'invalid_input') {
+      expect(rawSubstrateRes.source).toBe('client')
+    }
+    expect(transport.getCallCount()).toBe(0)
+
+    // Valid call dispatches canonical GET with zero query parameters.
+    const okRes = await sdk.getSolarGeneration({ meterId: 'energy:solar-main' })
+    expect(okRes.kind).toBe('ok')
+    expect(transport.getCallCount()).toBe(1)
+    expect(transport.getRecordedCalls()[0]?.url).toBe(
+      `${TEST_BASE_URL}/v1/energy/solar/energy%3Asolar-main/state`,
+    )
+    expect(transport.getRecordedCalls()[0]?.meterId).toBe('energy:solar-main')
+    if (okRes.kind === 'ok' && okRes.outcome.outcome === 'known') {
+      expect(okRes.outcome.value).toEqual({
+        generation_w: 4250,
+        generation_kw: 4.25,
+        raw_reading_w: 4250,
+      })
+      expect(okRes.freshness?.status).toBe('fresh')
+    }
+
+    // Resource ID mismatch in 200 payload fails closed as invalid_response.
+    const mismatchTransport = createSyntheticAgentSdkTransport(() =>
+      createSyntheticJsonResponse(
+        200,
+        makeSolarResponse({
+          outcome: 'known',
+          resource: makeSolarResource('energy:solar-other'),
+          value: { generation_w: 4250, generation_kw: 4.25, raw_reading_w: 4250 },
+          freshness: {
+            status: 'fresh',
+            observed_at: '2026-08-06T12:00:00.000Z',
+            received_at: '2026-08-06T12:00:01.000Z',
+          },
+        }),
+      ),
+    )
+    const mismatchSdk = createHouseholdAgentSdk({
+      baseUrl: TEST_BASE_URL,
+      tokenProvider: () => TEST_BEARER_CREDENTIAL,
+      transport: mismatchTransport,
+    })
+    const mismatchRes = await mismatchSdk.getSolarGeneration({ meterId: 'energy:solar-main' })
+    expect(mismatchRes.kind).toBe('transport_error')
+    if (mismatchRes.kind === 'transport_error') {
+      expect(mismatchRes.reason).toBe('invalid_response')
+    }
+
+    // 403 ProblemDetails maps to denied without collapsing.
+    const deniedTransport = createSyntheticAgentSdkTransport(() =>
+      createSyntheticProblemResponse(
+        createDeniedProblem({
+          code: 'authorization.denied',
+          decidingControl: 'authorization',
+          detail: 'Authorization policy denied the requested household read.',
+        }),
+      ),
+    )
+    const deniedSdk = createHouseholdAgentSdk({
+      baseUrl: TEST_BASE_URL,
+      tokenProvider: () => TEST_BEARER_CREDENTIAL,
+      transport: deniedTransport,
+    })
+    const deniedRes = await deniedSdk.getSolarGeneration({ meterId: 'energy:solar-main' })
+    expect(deniedRes.kind).toBe('denied')
+    if (deniedRes.kind === 'denied') {
+      expect(deniedRes.status).toBe(403)
+      expect(deniedRes.code).toBe('authorization.denied')
     }
   })
 })

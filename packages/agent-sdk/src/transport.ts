@@ -133,6 +133,7 @@ export function createFetchAgentSdkTransport(
 export interface SyntheticAgentSdkHandlerContext {
   readonly request: AgentSdkTransportRequest
   readonly doorId: string | undefined
+  readonly meterId?: string | undefined
   readonly authorization: string | undefined
   readonly correlationId: string | undefined
   readonly requestId: string | undefined
@@ -151,13 +152,15 @@ export interface SyntheticRecordedCall {
   readonly method: 'GET'
   readonly url: string
   readonly doorId: string | undefined
+  readonly meterId?: string | undefined
   readonly authorizationPresent: boolean
   readonly headers: Readonly<Record<string, string>>
 }
 
 const GARAGE_DOOR_STATE_PATH_RE = /\/v1\/garage\/doors\/([^/]+)\/state$/
+const SOLAR_GENERATION_STATE_PATH_RE = /\/v1\/energy\/solar\/([^/]+)\/state$/
 
-function extractDoorIdFromUrl(rawUrl: string): string | undefined {
+function extractPathSegmentId(rawUrl: string, pattern: RegExp): string | undefined {
   let pathname: string | undefined
   try {
     pathname = new URL(rawUrl).pathname
@@ -167,7 +170,7 @@ function extractDoorIdFromUrl(rawUrl: string): string | undefined {
   if (pathname === undefined) {
     return undefined
   }
-  const match = GARAGE_DOOR_STATE_PATH_RE.exec(pathname)
+  const match = pattern.exec(pathname)
   if (match === null || match[1] === undefined) {
     return undefined
   }
@@ -176,6 +179,14 @@ function extractDoorIdFromUrl(rawUrl: string): string | undefined {
   } catch {
     return match[1]
   }
+}
+
+function extractDoorIdFromUrl(rawUrl: string): string | undefined {
+  return extractPathSegmentId(rawUrl, GARAGE_DOOR_STATE_PATH_RE)
+}
+
+function extractMeterIdFromUrl(rawUrl: string): string | undefined {
+  return extractPathSegmentId(rawUrl, SOLAR_GENERATION_STATE_PATH_RE)
 }
 
 function redactHeadersForRecording(
@@ -227,6 +238,7 @@ export class SyntheticAgentSdkTransport implements AgentSdkTransport {
 
   public async send(request: AgentSdkTransportRequest): Promise<AgentSdkTransportResponse> {
     const doorId = extractDoorIdFromUrl(request.url)
+    const meterId = extractMeterIdFromUrl(request.url)
     const authorization = getHeaderCaseInsensitive(request.headers, 'authorization')
     const correlationId = getHeaderCaseInsensitive(request.headers, 'x-correlation-id')
     const requestId = getHeaderCaseInsensitive(request.headers, 'x-request-id')
@@ -237,6 +249,7 @@ export class SyntheticAgentSdkTransport implements AgentSdkTransport {
         method: request.method,
         url: request.url,
         doorId,
+        ...(meterId !== undefined ? { meterId } : {}),
         authorizationPresent: authorization !== undefined,
         headers: redactHeadersForRecording(request.headers),
       }),
@@ -246,6 +259,7 @@ export class SyntheticAgentSdkTransport implements AgentSdkTransport {
       Object.freeze({
         request,
         doorId,
+        ...(meterId !== undefined ? { meterId } : {}),
         authorization,
         correlationId,
         requestId,

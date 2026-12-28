@@ -7,10 +7,12 @@ import { z } from 'zod'
 import { SemVer } from '../primitives/index.js'
 import { CorrelationId } from './principal.js'
 import { ResponseWarning } from './problem-details.js'
-import { GarageDoorStateOutcome } from './state.js'
+import { GarageDoorStateOutcome, SolarGenerationStateOutcome } from './state.js'
 
 export const RESPONSE_ENVELOPE_ID = 'response-envelope' as const
 export const RESPONSE_ENVELOPE_VERSION = '2.0.0' as const
+export const SOLAR_GENERATION_RESPONSE_ID = 'solar-generation-response' as const
+export const SOLAR_GENERATION_RESPONSE_VERSION = '1.0.0' as const
 
 export const OpaqueCursor = z
   .string()
@@ -512,6 +514,46 @@ export const ResponseEnvelopeContract = z
     ],
   })
 
+const EXAMPLE_SOLAR_KNOWN_OUTCOME = {
+  outcome: 'known' as const,
+  resource: {
+    kind: 'device' as const,
+    id: 'energy:solar-main',
+    sensitivity: 'non-sensitive' as const,
+    home_id: 'home:primary',
+    capability_class: 'capability:energy_telemetry',
+  },
+  value: { generation_w: 4250, generation_kw: 4.25, raw_reading_w: 4250 },
+  freshness: {
+    status: 'fresh' as const,
+    observed_at: '2026-08-06T12:00:00Z',
+    received_at: '2026-08-06T12:00:01Z',
+    max_age_seconds: 60,
+  },
+}
+
+const EXAMPLE_SOLAR_RESPONSE_META = {
+  operation_id: 'energy.getSolarGeneration',
+  request_id: 'req-01j0000000000000000000001',
+  correlation_id: 'corr-01j0000000000000000000001',
+  generated_at: '2026-08-06T12:00:01Z',
+  schema_version: RESPONSE_ENVELOPE_VERSION,
+  warnings: [],
+}
+
+export const SolarGenerationStateResourceResponse = ResourceResponse(SolarGenerationStateOutcome, {
+  id: 'SolarGenerationStateResourceResponse',
+  title: 'Solar generation state resource response',
+  description: 'Single-resource response envelope carrying a SolarGenerationStateOutcome.',
+  examples: [
+    {
+      kind: 'resource',
+      data: EXAMPLE_SOLAR_KNOWN_OUTCOME,
+      meta: EXAMPLE_SOLAR_RESPONSE_META,
+    },
+  ],
+})
+
 export type OpaqueCursorT = z.infer<typeof OpaqueCursor>
 export type CountModeT = z.infer<typeof CountMode>
 export type PageCountT = z.infer<typeof PageCount>
@@ -523,6 +565,10 @@ export type ResponseMetaT = z.infer<typeof ResponseMeta>
 export type OperationAcceptedResponseT = z.infer<typeof OperationAcceptedResponse>
 export type GarageDoorStateResourceResponseT = z.infer<typeof GarageDoorStateResourceResponse>
 export type GarageDoorStateCollectionResponseT = z.infer<typeof GarageDoorStateCollectionResponse>
+export type SolarGenerationStateResourceResponseT = z.infer<
+  typeof SolarGenerationStateResourceResponse
+>
 export type ResponseEnvelopeContractT = z.infer<typeof ResponseEnvelopeContract>
 
 SemVer.parse(RESPONSE_ENVELOPE_VERSION)
+SemVer.parse(SOLAR_GENERATION_RESPONSE_VERSION)

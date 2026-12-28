@@ -33,6 +33,12 @@ import {
   RESPONSE_ENVELOPE_ID,
   RESPONSE_ENVELOPE_VERSION,
   ResponseEnvelopeContract,
+  SOLAR_GENERATION_RESPONSE_ID,
+  SOLAR_GENERATION_RESPONSE_VERSION,
+  SOLAR_GENERATION_STATE_ID,
+  SOLAR_GENERATION_STATE_VERSION,
+  SolarGenerationStateContract,
+  SolarGenerationStateResourceResponse,
 } from '../household/index.js'
 import {
   RESPONSE_ENVELOPE_V1_VERSION,
@@ -135,6 +141,17 @@ export const CONTRACT_ARTIFACTS: readonly ContractArtifact[] = [
     id: RESPONSE_ENVELOPE_ID,
     version: RESPONSE_ENVELOPE_VERSION,
     schema: ResponseEnvelopeContract,
+  },
+  // Read-only solar generation vertical slice contracts (append-only identities).
+  {
+    id: SOLAR_GENERATION_STATE_ID,
+    version: SOLAR_GENERATION_STATE_VERSION,
+    schema: SolarGenerationStateContract,
+  },
+  {
+    id: SOLAR_GENERATION_RESPONSE_ID,
+    version: SOLAR_GENERATION_RESPONSE_VERSION,
+    schema: SolarGenerationStateResourceResponse,
   },
 ]
 

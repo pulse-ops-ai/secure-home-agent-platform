@@ -10,6 +10,7 @@ import { GarageDoorStateResourceResponse, PlatformResourceId } from '@secure-hom
 import { defineProjectionConfig } from '@secure-home/query-model'
 import { defineOperationCatalog } from '../catalog.js'
 import { defineOperation } from '../operation.js'
+import { GetSolarGeneration } from './energy-solar.js'
 
 export const GarageDoorStateParams = z
   .strictObject({
@@ -146,6 +147,9 @@ export const GetGarageDoorState = defineOperation({
   },
 })
 
-export const HOUSEHOLD_READ_OPERATIONS = Object.freeze([GetGarageDoorState] as const)
+export const HOUSEHOLD_READ_OPERATIONS = Object.freeze([
+  GetGarageDoorState,
+  GetSolarGeneration,
+] as const)
 
 export const HOUSEHOLD_OPERATION_CATALOG = defineOperationCatalog(HOUSEHOLD_READ_OPERATIONS)
