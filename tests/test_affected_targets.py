@@ -282,3 +282,12 @@ def test_shared_tooling_changes_fan_out_to_every_typescript_target() -> None:
     ):
         result = _affected(tooling_file)
         assert len(result["typescript"]) >= 14, f"{tooling_file} did not fan out"
+
+
+def test_home_status_profile_change_selects_agent_and_dependents() -> None:
+    """Editing the versioned home-status profile must run its conformance suite
+    and transitive dependents (such as control-plane integration tests)."""
+    result = _affected("profiles/household/home-status/v1.0.0.json")
+    assert result["python"] is False
+    assert "@secure-home/agent-home-status" in result["typescript"]
+    assert "@secure-home/control-plane" in result["typescript"]

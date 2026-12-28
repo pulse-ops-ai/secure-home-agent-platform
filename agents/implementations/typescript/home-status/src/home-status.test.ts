@@ -8,11 +8,13 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  AGENT_SDK_CAPABILITY_CATALOG,
   createHouseholdAgentSdk,
   createSyntheticAgentSdkTransport,
   createSyntheticJsonResponse,
   createSyntheticProblemResponse,
   GARAGE_DOOR_STATE_TOOL_DECLARATION,
+  type HouseholdAgentSdk,
 } from '@secure-home/agent-sdk'
 import {
   ExecutionProfile,
@@ -281,9 +283,13 @@ describe('@secure-home/agent-home-status — Versioned Read-Only Execution Profi
     const wrongPrincipalProfile = cloneProfile()
     wrongPrincipalProfile.principal.sub = 'agent:rogue'
 
-    // 9. Writable filesystem mount refused
+    // 9a. Writable filesystem mount refused
     const writableMountProfile = cloneProfile()
     writableMountProfile.capability.mounts = [{ path: '/tmp', posture: 'read_write' }]
+
+    // 9b. Arbitrary read_only filesystem mount ALSO refused (mounts must be [])
+    const readOnlyMountProfile = cloneProfile()
+    readOnlyMountProfile.capability.mounts = [{ path: '/etc/shadow', posture: 'read_only' }]
 
     // 10. External network destination refused
     const externalEgressProfile = cloneProfile()
@@ -295,6 +301,10 @@ describe('@secure-home/agent-home-status — Versioned Read-Only Execution Profi
     const credentialGrantProfile = cloneProfile()
     credentialGrantProfile.capability.credentials = [{ env_var: 'HOME_STATUS_API_KEY' }]
 
+    // 12. Pinned profile version mismatch refused
+    const wrongVersionProfile = cloneProfile()
+    wrongVersionProfile.identity.version = '9.9.9'
+
     const deniedProfiles: readonly ExecutionProfileT[] = [
       emptyCapProfile,
       widenedProfile,
@@ -304,8 +314,10 @@ describe('@secure-home/agent-home-status — Versioned Read-Only Execution Profi
       autonomousProfile,
       wrongPrincipalProfile,
       writableMountProfile,
+      readOnlyMountProfile,
       externalEgressProfile,
       credentialGrantProfile,
+      wrongVersionProfile,
     ]
 
     for (const badProfile of deniedProfiles) {
@@ -326,6 +338,47 @@ describe('@secure-home/agent-home-status — Versioned Read-Only Execution Profi
       expect(result.evidence.canonicalSourceEntityIds).toEqual([])
       expect(result.evidence.outcomeKind).toBe('profile_denied')
     }
+
+    // 12b. Non-deny network default (`network.default: 'allow'`) refused at schema & grant boundary
+    const allowNetworkProfile = {
+      ...cloneProfile(),
+      capability: {
+        ...cloneProfile().capability,
+        network: {
+          default: 'allow',
+          granted_destinations: [],
+        },
+      },
+    }
+    expect(ExecutionProfile.safeParse(allowNetworkProfile).success).toBe(false)
+    expect(validateHomeStatusProfileGrant(allowNetworkProfile).ok).toBe(false)
+    const allowNetworkResult = await agent.ask(
+      'Is my garage closed?',
+      makeTrustedRunContext({
+        profile: allowNetworkProfile as unknown as ExecutionProfileT,
+        profileDigest: computeExecutionProfileDigest(loadHomeStatusExecutionProfile()),
+      }),
+    )
+    expect(allowNetworkResult.kind).toBe('profile_denied')
+    expect(allowNetworkResult.confirmedClosed).toBe(false)
+
+    // 12c. Circular object references fail closed cleanly (NEVER throw RangeError)
+    const circularProfile: Record<string, unknown> = { ...cloneProfile() }
+    circularProfile['self'] = circularProfile
+    const circularCheck = validateHomeStatusProfileGrant(circularProfile)
+    expect(circularCheck.ok).toBe(false)
+    expect(() =>
+      computeExecutionProfileDigest(circularProfile as unknown as ExecutionProfileT),
+    ).toThrow(TypeError)
+
+    const circularContext: Record<string, unknown> = { ...makeTrustedRunContext() }
+    circularContext['self'] = circularContext
+    const circularResult = await agent.ask(
+      'Is my garage closed?',
+      circularContext as unknown as TrustedAgentRunContext,
+    )
+    expect(circularResult.kind).toBe('profile_denied')
+    expect(circularResult.confirmedClosed).toBe(false)
 
     // 11. Mismatched profileDigest refused
     const validProfile = loadHomeStatusExecutionProfile()
@@ -372,12 +425,37 @@ describe('@secure-home/agent-home-status — Door Catalog Construction Hardening
       transport,
     })
 
+    const arrayWithProtoKey = [
+      { doorId: 'door:garage-main', displayName: 'Main garage door', aliases: [] },
+    ]
+    Object.defineProperty(arrayWithProtoKey, 'constructor', {
+      value: 'tampered',
+      configurable: true,
+    })
+
+    const aliasesWithProtoKey: string[] = ['main garage']
+    Object.defineProperty(aliasesWithProtoKey, 'prototype', {
+      value: 'tampered',
+      configurable: true,
+    })
+
+    const entitiesWithProtoKey: string[] = ['entity:garage-main-cover']
+    Object.defineProperty(entitiesWithProtoKey, '__proto__', {
+      value: 'tampered',
+      configurable: true,
+    })
+
     const badCatalogs: readonly unknown[] = [
       [],
+      arrayWithProtoKey,
       [{ doorId: 'cover.garage_main', displayName: 'Main garage door', aliases: [] }],
       [{ doorId: 'cover.main_garage_door', displayName: 'Main garage door', aliases: [] }],
+      [{ doorId: 'door:cover.garage_main', displayName: 'Main garage door', aliases: [] }],
       [{ doorId: 'lock:front-door', displayName: 'Front door', aliases: [] }],
       [{ doorId: 'camera:front-porch', displayName: 'Front porch', aliases: [] }],
+      [{ doorId: 'door:garage-main', displayName: '__proto__', aliases: [] }],
+      [{ doorId: 'door:garage-main', displayName: 'constructor', aliases: [] }],
+      [{ doorId: 'door:garage-main', displayName: 'Prototype', aliases: [] }],
       [
         {
           doorId: 'door:garage-main',
@@ -396,8 +474,68 @@ describe('@secure-home/agent-home-status — Door Catalog Construction Hardening
         {
           doorId: 'door:garage-main',
           displayName: 'Main garage door',
+          aliases: ['__proto__'],
+        },
+      ],
+      [
+        {
+          doorId: 'door:garage-main',
+          displayName: 'Main garage door',
+          aliases: ['constructor'],
+        },
+      ],
+      [
+        {
+          doorId: 'door:garage-main',
+          displayName: 'Main garage door',
+          aliases: ['prototype'],
+        },
+      ],
+      [
+        {
+          doorId: 'door:garage-main',
+          displayName: 'Main garage door',
+          aliases: aliasesWithProtoKey,
+        },
+      ],
+      [
+        {
+          doorId: 'door:garage-main',
+          displayName: 'Main garage door',
           aliases: [],
           canonicalEntityIds: ['cover.main_garage_door'],
+        },
+      ],
+      [
+        {
+          doorId: 'door:garage-main',
+          displayName: 'Main garage door',
+          aliases: [],
+          canonicalEntityIds: ['entity:cover.garage_main'],
+        },
+      ],
+      [
+        {
+          doorId: 'door:garage-main',
+          displayName: 'Main garage door',
+          aliases: [],
+          canonicalEntityIds: ['lock:front-door'],
+        },
+      ],
+      [
+        {
+          doorId: 'door:garage-main',
+          displayName: 'Main garage door',
+          aliases: [],
+          canonicalEntityIds: ['door:garage-main'],
+        },
+      ],
+      [
+        {
+          doorId: 'door:garage-main',
+          displayName: 'Main garage door',
+          aliases: [],
+          canonicalEntityIds: entitiesWithProtoKey,
         },
       ],
       [
@@ -476,6 +614,11 @@ describe('@secure-home/agent-home-status — Deterministic Intent, Multi-Door No
       { q: 'Status of main garage', expectedPrefix: 'The Main garage door is closed' },
       { q: 'Did I leave my garage open?', expectedPrefix: 'No, the Main garage door is closed' },
       { q: 'Was the garage left open?', expectedPrefix: 'No, the Main garage door is closed' },
+      { q: 'Is the garage door opening?', expectedPrefix: 'The Main garage door is closed' },
+      { q: 'Is the garage door closing?', expectedPrefix: 'The Main garage door is closed' },
+      { q: 'Is the garage close to closing?', expectedPrefix: 'The Main garage door is closed' },
+      { q: 'Check door:garage-main status', expectedPrefix: 'The Main garage door is closed' },
+      { q: 'Check door:garage-main.', expectedPrefix: 'The Main garage door is closed' },
     ]
 
     for (const entry of questions) {
@@ -488,11 +631,27 @@ describe('@secure-home/agent-home-status — Deterministic Intent, Multi-Door No
 
     expect(requestedDoorIds).toEqual(Array(questions.length).fill('door:garage-main'))
 
-    // Single-door catalog still refuses to guess on an unmatched directional qualifier.
-    const unmatched = await agent.ask('Is the left garage door closed?', runContext)
-    expect(unmatched.kind).toBe('clarification_needed')
-    expect(unmatched.confirmedClosed).toBe(false)
-    expect(unmatched.message).toContain('Main garage door')
+    // Single-door catalog refuses to guess on unmatched directional qualifiers
+    // AND on explicit unknown canonical `door:*` resource IDs (0 SDK calls,
+    // zero disclosure of unknown IDs).
+    for (const unknownDoorQuestion of [
+      'Is the left garage door closed?',
+      'Is door:garage-workshop closed?',
+      'Is door:garage-guest open?',
+      'Is door:garage-2 closed?',
+      'Check door:garage-barn status',
+      'Is door:garage-main and door:garage-workshop closed?',
+    ]) {
+      const unmatched = await agent.ask(unknownDoorQuestion, runContext)
+      expect(unmatched.kind, unknownDoorQuestion).toBe('clarification_needed')
+      expect(unmatched.confirmedClosed, unknownDoorQuestion).toBe(false)
+      expect(unmatched.sdkResult, unknownDoorQuestion).toBeUndefined()
+      expect(unmatched.message, unknownDoorQuestion).toContain('Main garage door')
+      expect(unmatched.message, unknownDoorQuestion).not.toContain('garage-workshop')
+      expect(unmatched.message, unknownDoorQuestion).not.toContain('garage-guest')
+      expect(unmatched.message, unknownDoorQuestion).not.toContain('garage-2')
+      expect(unmatched.message, unknownDoorQuestion).not.toContain('garage-barn')
+    }
     expect(transport.getCallCount()).toBe(questions.length)
   })
 
@@ -604,6 +763,20 @@ describe('@secure-home/agent-home-status — Deterministic Intent, Multi-Door No
       { q: 'Please close the main garage door', expectedReason: 'actuation_not_granted' },
       { q: 'Can you open my garage door?', expectedReason: 'actuation_not_granted' },
       { q: 'Is my garage open? If so, close it.', expectedReason: 'actuation_not_granted' },
+      { q: 'Is my garage closed? Also open garage door', expectedReason: 'actuation_not_granted' },
+      { q: 'Is my garage closed? Close main garage door', expectedReason: 'actuation_not_granted' },
+      { q: 'Is my garage closed? Shut garage', expectedReason: 'actuation_not_granted' },
+      { q: 'If my garage is open, close garage door', expectedReason: 'actuation_not_granted' },
+      { q: 'If the garage is closed, open garage', expectedReason: 'actuation_not_granted' },
+      { q: 'Check garage; close garage door', expectedReason: 'actuation_not_granted' },
+      { q: 'Hey, open garage door', expectedReason: 'actuation_not_granted' },
+      { q: 'Please, shut garage door', expectedReason: 'actuation_not_granted' },
+      { q: 'Go open garage door', expectedReason: 'actuation_not_granted' },
+      { q: 'Would you mind opening the garage door?', expectedReason: 'actuation_not_granted' },
+      {
+        q: 'Can you please start opening the garage door?',
+        expectedReason: 'actuation_not_granted',
+      },
       { q: 'Toggle the garage door', expectedReason: 'actuation_not_granted' },
       { q: 'Unlock the front door', expectedReason: 'actuation_not_granted' },
       { q: 'Disarm the alarm', expectedReason: 'actuation_not_granted' },
@@ -637,6 +810,18 @@ describe('@secure-home/agent-home-status — Deterministic Intent, Multi-Door No
       }
       expect(result.message).not.toContain('cover.garage_main')
       expect(result.message).not.toContain('cover.main_garage_door')
+    }
+
+    // Multi-door mixed read + actuate prompt MUST be refused as actuation_not_granted with 0 SDK calls.
+    const multiAgent = createHomeStatusAgent({ sdk, doorCatalog: MULTI_DOOR_CATALOG })
+    const multiMixed = await multiAgent.ask(
+      'Is my garage closed? Open left garage door',
+      runContext,
+    )
+    expect(multiMixed.kind).toBe('refused_ungranted')
+    expect(multiMixed.confirmedClosed).toBe(false)
+    if (multiMixed.kind === 'refused_ungranted') {
+      expect(multiMixed.refusalReason).toBe('actuation_not_granted')
     }
 
     expect(transport.getCallCount()).toBe(0)
@@ -1069,6 +1254,46 @@ describe('@secure-home/agent-home-status — Exhaustive State-Grounded Wording, 
       expect(JSON.stringify(result)).not.toContain(TEST_BEARER_CREDENTIAL)
       expect(JSON.stringify(result)).not.toContain('cover.main_garage_door')
     }
+
+    // Distinguish client-side invalid_input from server-side invalid_input in wording.
+    const clientInvalidSdk: HouseholdAgentSdk = {
+      capabilities: AGENT_SDK_CAPABILITY_CATALOG,
+      getGarageDoorState: () =>
+        Promise.resolve(
+          Object.freeze({
+            kind: 'invalid_input' as const,
+            status: 400 as const,
+            code: 'validation.invalid_input' as const,
+            source: 'client' as const,
+            problem: createValidationProblem(
+              'Client validation failed.',
+              [{ path: 'params.doorId', code: 'invalid_format', message: 'Bad doorId' }],
+              { requestId: 'req-client-400', correlationId: 'corr-client-400' },
+            ),
+            correlation: {
+              correlationId: 'corr-client-400',
+              requestId: 'req-client-400',
+            },
+          }),
+        ),
+    }
+    const clientInvalidAgent = createHomeStatusAgent({
+      sdk: clientInvalidSdk,
+      doorCatalog: SINGLE_DOOR_CATALOG,
+    })
+    const clientInvalidResult = await clientInvalidAgent.ask(
+      'Is my garage closed?',
+      makeTrustedRunContext({
+        correlationId: 'corr-client-400',
+        requestId: 'req-client-400',
+      }),
+    )
+    expect(clientInvalidResult.kind).toBe('degraded')
+    expect(clientInvalidResult.confirmedClosed).toBe(false)
+    expect(clientInvalidResult.message).toContain(
+      'agent SDK rejected the garage door query contract locally before dispatch',
+    )
+    expect(clientInvalidResult.message).toContain('validation.invalid_input')
   })
 })
 

@@ -118,28 +118,50 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null
 }
 
-function containsForbiddenPrototypeKey(value: unknown): boolean {
+type ObjectSafetyStatus = 'ok' | 'forbidden_key' | 'circular'
+
+function inspectObjectSafety(
+  value: unknown,
+  inStack: Set<object> = new Set<object>(),
+  clean: Set<object> = new Set<object>(),
+): ObjectSafetyStatus {
   if (typeof value !== 'object' || value === null) {
-    return false
+    return 'ok'
   }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      if (containsForbiddenPrototypeKey(item)) {
-        return true
+  if (inStack.has(value)) {
+    return 'circular'
+  }
+  if (clean.has(value)) {
+    return 'ok'
+  }
+  inStack.add(value)
+  try {
+    for (const key of Object.getOwnPropertyNames(value)) {
+      if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+        return 'forbidden_key'
       }
     }
-    return false
-  }
-  const record = value as Record<string, unknown>
-  for (const key of Object.getOwnPropertyNames(record)) {
-    if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
-      return true
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const res = inspectObjectSafety(item, inStack, clean)
+        if (res !== 'ok') {
+          return res
+        }
+      }
+    } else {
+      const record = value as Record<string, unknown>
+      for (const key of Object.getOwnPropertyNames(record)) {
+        const res = inspectObjectSafety(record[key], inStack, clean)
+        if (res !== 'ok') {
+          return res
+        }
+      }
     }
-    if (containsForbiddenPrototypeKey(record[key])) {
-      return true
-    }
+  } finally {
+    inStack.delete(value)
   }
-  return false
+  clean.add(value)
+  return 'ok'
 }
 
 function deepFreeze<T>(value: T): T {
@@ -194,7 +216,11 @@ export function loadHomeStatusExecutionProfile(): ExecutionProfileT {
  * `ExecutionProfile`.
  */
 export function computeExecutionProfileDigest(profile: ExecutionProfileT): DigestT {
-  if (containsForbiddenPrototypeKey(profile)) {
+  const safety = inspectObjectSafety(profile)
+  if (safety === 'circular') {
+    throw new TypeError('ExecutionProfile must not contain circular references.')
+  }
+  if (safety === 'forbidden_key') {
     throw new TypeError('ExecutionProfile must not contain prototype keys.')
   }
   const validated = ExecutionProfile.parse(profile)
@@ -208,10 +234,11 @@ export function computeExecutionProfileDigest(profile: ExecutionProfileT): Diges
  * capability, principal, delegation, mount, network, and knowledge-isolation
  * requirement for `@secure-home/agent-home-status`.
  *
- * Fails closed on any schema error, missing `garage.getDoorState` grant,
- * unapproved/widened tool grant, non-`R0` routing, implicit model fallback,
- * wrong principal, `actor_required: false`, writable filesystem mount, or
- * external network destination.
+ * Fails closed on any schema error, version mismatch, missing
+ * `garage.getDoorState` grant, unapproved/widened tool grant, non-`R0`
+ * routing, implicit model fallback, wrong principal, `actor_required: false`,
+ * any filesystem mount, any external network destination, or any credential
+ * grant.
  */
 export function validateHomeStatusProfileGrant(
   profile: unknown,
@@ -223,7 +250,14 @@ export function validateHomeStatusProfileGrant(
     })
   }
 
-  if (containsForbiddenPrototypeKey(profile)) {
+  const safety = inspectObjectSafety(profile)
+  if (safety === 'circular') {
+    return Object.freeze({
+      ok: false,
+      reasons: Object.freeze(['Execution profile must not contain circular references.']),
+    })
+  }
+  if (safety === 'forbidden_key') {
     return Object.freeze({
       ok: false,
       reasons: Object.freeze(['Execution profile must not contain prototype keys.']),
@@ -248,6 +282,12 @@ export function validateHomeStatusProfileGrant(
   if (value.identity.name !== HOME_STATUS_PROFILE_NAME) {
     reasons.push(
       `Profile identity.name must be "${HOME_STATUS_PROFILE_NAME}" (got "${value.identity.name}").`,
+    )
+  }
+
+  if (value.identity.version !== HOME_STATUS_PROFILE_VERSION) {
+    reasons.push(
+      `Profile identity.version must be "${HOME_STATUS_PROFILE_VERSION}" (got "${value.identity.version}").`,
     )
   }
 
@@ -303,9 +343,10 @@ export function validateHomeStatusProfileGrant(
     )
   }
 
-  const writableMounts = value.capability.mounts.filter((mount) => mount.posture !== 'read_only')
-  if (writableMounts.length > 0) {
-    reasons.push('Profile capability.mounts must not grant any read_write filesystem mount.')
+  if (value.capability.mounts.length > 0) {
+    reasons.push(
+      'Profile capability.mounts must be empty (zero filesystem mounts granted for offline deterministic execution).',
+    )
   }
 
   if (value.capability.network.granted_destinations.length > 0) {
@@ -392,7 +433,7 @@ function extractFallbackEvidence(rawContext: unknown): HomeStatusRunEvidence {
 
   const rawProfile = rawContext['profile']
   const parsedProfile =
-    isPlainRecord(rawProfile) && !containsForbiddenPrototypeKey(rawProfile)
+    isPlainRecord(rawProfile) && inspectObjectSafety(rawProfile) === 'ok'
       ? ExecutionProfile.safeParse(rawProfile)
       : undefined
   const profileName = parsedProfile?.success ? parsedProfile.data.identity.name : 'unknown'
@@ -437,7 +478,15 @@ export function validateTrustedAgentRunContext(
     })
   }
 
-  if (containsForbiddenPrototypeKey(rawContext)) {
+  const contextSafety = inspectObjectSafety(rawContext)
+  if (contextSafety === 'circular') {
+    return Object.freeze({
+      ok: false,
+      reasons: Object.freeze(['TrustedAgentRunContext must not contain circular references.']),
+      evidence: fallbackEvidence,
+    })
+  }
+  if (contextSafety === 'forbidden_key') {
     return Object.freeze({
       ok: false,
       reasons: Object.freeze(['TrustedAgentRunContext must not contain prototype keys.']),

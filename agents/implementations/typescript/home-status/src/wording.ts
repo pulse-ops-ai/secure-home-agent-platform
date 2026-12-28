@@ -181,8 +181,9 @@ export function mapSdkResultToHomeStatusResult(
       if (outcome.outcome === 'known') {
         const position = outcome.value.position
         const observedAt = outcome.freshness.observed_at
+        const freshnessStatus: string = outcome.freshness.status
 
-        if (outcome.freshness.status === 'stale') {
+        if (freshnessStatus !== 'fresh') {
           const message = appendAuditBufferedNotice(
             `Cannot confirm current state of the ${doorName} as fresh: the last known reading was ${position} (observed at ${observedAt}), which is stale and exceeds the freshness window.`,
             warnings,
@@ -205,9 +206,12 @@ export function mapSdkResultToHomeStatusResult(
           })
         }
 
-        // Fresh known reading:
+        // Fresh known reading (freshnessStatus === 'fresh' verified explicitly):
         switch (position) {
           case 'closed': {
+            if (freshnessStatus !== 'fresh') {
+              throw new Error('Invariant violation: confirmedClosed requires fresh state.')
+            }
             const baseMessage =
               polarity === 'closed_check'
                 ? `Yes, the ${doorName} is closed (fresh reading observed at ${observedAt}).`
@@ -521,13 +525,17 @@ export function mapSdkResultToHomeStatusResult(
     }
 
     case 'invalid_input': {
+      const sourceDetail =
+        sdkResult.source === 'client'
+          ? 'the agent SDK rejected the garage door query contract locally before dispatch'
+          : 'the control plane rejected the garage door query contract'
       return Object.freeze({
         kind: 'degraded' as const,
         confirmedClosed: false as const,
         degradedSource: 'contract_mismatch' as const,
         status: 400 as const,
         problemCode: sdkResult.code,
-        message: `Unable to check the ${doorName}: the control plane rejected the garage door query contract (${sdkResult.code}).`,
+        message: `Unable to check the ${doorName}: ${sourceDetail} (${sdkResult.code}).`,
         warnings: EMPTY_WARNINGS,
         resolvedDoor,
         sdkResult,
