@@ -146,3 +146,21 @@ catalog:
 # When one legitimately needs to, it is added here by an explicit reviewed
 # change — never by an automatic approval prompt.
 onlyBuiltDependencies: []
+
+# Serialize recursive and multi-filter workspace commands across packages.
+#
+# Workspace members declare `deps` / `pretypecheck` hooks that rebuild shared
+# upstream packages (such as `@secure-home/contracts`, `@secure-home/errors`,
+# and `@secure-home/events`) so standalone clean-checkout commands like
+# `pnpm --filter @secure-home/control-plane run typecheck` work without a prior
+# full build. TypeScript 7 emits `.d.ts` and `.js` outputs non-atomically in
+# place (`O_TRUNC`), so running sibling dependents concurrently races writers
+# against readers on shared `dist/` trees — surfacing as transient `TS2305`
+# missing-export failures in `pnpm typecheck` (especially on ARM64 runners) and
+# equivalent reader/writer races in `pnpm lint` and `pnpm test`.
+#
+# Setting `workspaceConcurrency: 1` here covers `pnpm -r` root scripts,
+# filtered CI commands in `checks.yml`, `toolchain-platform.yml`, and ad-hoc
+# multi-filter invocations from a single authority without altering any frozen
+# compiler command.
+workspaceConcurrency: 1

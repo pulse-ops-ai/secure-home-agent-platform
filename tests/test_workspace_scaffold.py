@@ -728,3 +728,73 @@ def test_a_mixed_package_is_still_an_emitting_package(tmp_path: Path) -> None:
         build_project=False,
     )
     assert _build_template_problems([member], tmp_path) != []
+
+
+# --- regression: serialized workspace execution for shared dist/ builds ------
+
+
+def _members_rebuilding_shared_deps(members: list[Path]) -> list[str]:
+    """Workspace members whose `deps` script rebuilds upstream workspace dist/."""
+    rebuilders: list[str] = []
+    for member in members:
+        manifest = member / "package.json"
+        if not manifest.is_file():
+            continue
+        scripts = json.loads(manifest.read_text()).get("scripts") or {}
+        deps_script = str(scripts.get("deps", ""))
+        if re.search(r"\bpnpm\b.*--filter\b.*\brun\s+build\b", deps_script):
+            rebuilders.append(str(member.relative_to(REPO_ROOT)))
+    return rebuilders
+
+
+def _workspace_concurrency_problems(workspace_yaml: str, rebuilders: list[str]) -> list[str]:
+    """Require `workspaceConcurrency: 1` while multiple members rebuild shared deps."""
+    if len(rebuilders) < 2:
+        return []
+    match = re.search(r"^workspaceConcurrency:\s*(\S+)\s*$", workspace_yaml, re.MULTILINE)
+    if match is None:
+        return [
+            "pnpm-workspace.yaml must set `workspaceConcurrency: 1` while multiple members "
+            f"rebuild shared workspace dist/ outputs via `deps` ({len(rebuilders)} members)"
+        ]
+    if match.group(1) != "1":
+        return [
+            f"pnpm-workspace.yaml sets `workspaceConcurrency: {match.group(1)}`, expected `1` "
+            "to prevent concurrent O_TRUNC writes to shared dist/ outputs"
+        ]
+    return []
+
+
+def test_workspace_serializes_concurrent_shared_dist_builds() -> None:
+    """Guard against transient TS2305 / shared-dist truncation races in CI.
+
+    Multiple workspace members run `pnpm --filter <upstream> run build` inside
+    `deps` / `pretypecheck` hooks so standalone clean-checkout commands work.
+    TypeScript 7 writes `.d.ts` and `.js` outputs via `O_TRUNC`, so running
+    sibling dependents in parallel races writers against readers on shared
+    `dist/` trees (observed as transient TS2305 on native ARM64 runners).
+    """
+    rebuilders = _members_rebuilding_shared_deps(_pnpm_members())
+    assert len(rebuilders) >= 2, (
+        "expected multiple workspace members to invoke shared upstream builds via `deps`"
+    )
+    workspace_yaml = (REPO_ROOT / "pnpm-workspace.yaml").read_text()
+    assert _workspace_concurrency_problems(workspace_yaml, rebuilders) == []
+
+
+def test_removing_or_raising_workspace_concurrency_is_refused() -> None:
+    """Mutation guard: dropping or widening `workspaceConcurrency` must fail."""
+    rebuilders = _members_rebuilding_shared_deps(_pnpm_members())
+    workspace_yaml = (REPO_ROOT / "pnpm-workspace.yaml").read_text()
+
+    without_setting = re.sub(r"^workspaceConcurrency:.*\n?", "", workspace_yaml, flags=re.MULTILINE)
+    assert _workspace_concurrency_problems(without_setting, rebuilders) != []
+
+    widened = re.sub(
+        r"^workspaceConcurrency:\s*1$",
+        "workspaceConcurrency: 4",
+        workspace_yaml,
+        flags=re.MULTILINE,
+    )
+    assert widened != workspace_yaml
+    assert _workspace_concurrency_problems(widened, rebuilders) != []
