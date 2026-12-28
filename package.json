@@ -39,6 +39,7 @@
     "review:manifest": "node scripts/openspec-review-gate.mjs manifest",
     "review:verify": "node scripts/openspec-review-gate.mjs verify",
     "test": "pnpm -r --if-present run test",
+    "test:qualification:offline": "pnpm --filter @secure-home/web... --filter @secure-home/control-plane... run build && pnpm --filter @secure-home/control-plane exec vitest run src/garage-api/offline-vertical-slice.qualification.test.ts",
     "typecheck": "pnpm -r --if-present run typecheck"
   },
   "devDependencies": {
