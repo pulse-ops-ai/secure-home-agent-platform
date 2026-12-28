@@ -997,6 +997,51 @@ const throwChecks = [
     'under-review-blockquote-accepted',
     original.replace('> **ADR-0020 is `Proposed`.**', '> **ADR-0020 is `Accepted`.**'),
   ),
+  expectThrow(
+    'injected-h1-in-under-review-tail',
+    original.replace(
+      '### ADR-0024 acceptance record',
+      '# Injected H1\\n\\nADR-0025 is Accepted.\\n\\n### ADR-0024 acceptance record',
+    ),
+  ),
+  expectThrow(
+    'injected-h1-in-under-review-head',
+    original.replace(
+      '## Under review\\n',
+      '## Under review\\n\\n# Injected H1\\n\\nADR-0025 is Accepted.\\n',
+    ),
+  ),
+  expectThrow(
+    'escaped-pipe-column-shift',
+    original.replace(
+      adr20Row + '**Proposed** |',
+      '| [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md) | ' +
+        'Place \\\\| Proposed | **Accepted** |',
+    ),
+  ),
+  expectThrow(
+    'pipeless-gfm-row-in-under-review',
+    original.replace(
+      '| [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md)',
+      '[ADR-0099](ADR-0099-sneaky.md) | Sneaky | Accepted | `deploy/` | sneaky\\n' +
+        '| [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md)',
+    ),
+  ),
+  expectThrow(
+    'u-item-resolved-in-under-review-prose',
+    original.replace(
+      '> **ADR-0020 is `Proposed`.**',
+      '> **ADR-0020 is `Proposed`.** U10 is resolved.',
+    ),
+  ),
+  expectThrow(
+    'u-item-resolved-in-draft-which-adrs-row',
+    original.replace(
+      '| deployment assets | ADR-0002, ADR-0011 |',
+      '| deployment assets | ADR-0002, ADR-0011 |\\n' +
+        '| sneaky | **ADR-0099** (`Proposed` — decides nothing yet; U10 is resolved.) |',
+    ),
+  ),
 ]
 
 console.log(JSON.stringify({

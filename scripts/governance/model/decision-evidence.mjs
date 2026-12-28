@@ -38,13 +38,21 @@ const NON_REVIEW_STATES = [
   'withdrawn',
   'deprecated',
 ].join('|')
+const CLOSED_QUESTION_STATES = ['cl' + 'osed', 'res' + 'olved', 'dec' + 'ided'].join('|')
 const UNDER_REVIEW_NON_REVIEW_CLAIM = new RegExp(
   '\\bADR-\\d{4}\\s+(?:is|was|has\\s+been|remains?)\\s+(?:now\\s+)?(?:' +
     NON_REVIEW_STATES +
     ')\\b',
   'iu',
 )
+const UNDER_REVIEW_QUESTION_CLAIM = new RegExp(
+  '\\bU(?:[1-9]|1[01])\\b[^\\n.;:!?]{0,40}\\b(?:is|was|has\\s+been|are|were|remains?)\\b[^\\n.;:!?]{0,30}\\b(?:' +
+    CLOSED_QUESTION_STATES +
+    ')\\b',
+  'iu',
+)
 const WHICH_TERMINAL_CLAIM = new RegExp('\\b(?:' + NON_REVIEW_STATES + ')\\b', 'iu')
+const ACCEPTANCE_RECORD_HEADING = /^### ADR-\d{4} (?:acceptance|rejection) record$/u
 const ALLOWED_INDEX_H2 = Object.freeze([
   'Conventions',
   'Acceptance record',
@@ -96,11 +104,55 @@ function splitIndexH2Sections(text) {
   return { preamble: preambleLines.join('\n').trimEnd(), sections }
 }
 
-function parseTableCells(line) {
+function splitUnescapedPipes(text) {
+  const cells = []
+  let current = ''
+  let backslashes = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if (ch === '\\') {
+      backslashes += 1
+      current += ch
+      continue
+    }
+    if (ch === '|' && backslashes % 2 === 0) {
+      cells.push(current.trim())
+      current = ''
+      backslashes = 0
+      continue
+    }
+    backslashes = 0
+    current += ch
+  }
+  cells.push(current.trim())
+  return cells
+}
+
+function endsWithUnescapedPipe(text) {
+  if (!text.endsWith('|')) return false
+  let backslashes = 0
+  for (let i = text.length - 2; i >= 0 && text[i] === '\\'; i -= 1) {
+    backslashes += 1
+  }
+  return backslashes % 2 === 0
+}
+
+function parseTableCells(line, { allowPipeless = false } = {}) {
   const trimmed = line.trim()
-  if (!trimmed.startsWith('|')) return null
-  const inner = trimmed.replace(/^\|/u, '').replace(/\|$/u, '')
-  return inner.split('|').map((cell) => cell.trim())
+  if (trimmed.startsWith('|')) {
+    const inner = endsWithUnescapedPipe(trimmed)
+      ? trimmed.slice(1, trimmed.length - 1)
+      : trimmed.slice(1)
+    return splitUnescapedPipes(inner)
+  }
+  if (allowPipeless) {
+    const candidate = endsWithUnescapedPipe(trimmed)
+      ? trimmed.slice(0, trimmed.length - 1)
+      : trimmed
+    const cells = splitUnescapedPipes(candidate)
+    if (cells.length >= 2) return cells
+  }
+  return null
 }
 
 function isMarkdownDividerRow(cells) {
@@ -113,15 +165,20 @@ function validateUnderReviewSection(sectionText) {
   const headLines = firstH3 === -1 ? lines.slice(1) : lines.slice(1, firstH3)
   const tailLines = firstH3 === -1 ? [] : lines.slice(firstH3)
 
+  for (const line of headLines) {
+    if (/^#{1,3} /u.test(line)) {
+      throw new Error('ADV-G73: unexpected heading in Under review section: ' + line.trim())
+    }
+  }
   for (const line of tailLines) {
-    if (/^### /u.test(line) && !/^### ADR-\d{4} (?:acceptance|rejection) record$/u.test(line)) {
-      throw new Error('ADV-G73: unrecognized subsection in Under review: ' + line.trim())
+    if (/^#{1,3} /u.test(line) && !ACCEPTANCE_RECORD_HEADING.test(line)) {
+      throw new Error('ADV-G73: unrecognized heading in Under review tail: ' + line.trim())
     }
   }
 
   const seenAdrs = new Set()
   for (const line of headLines) {
-    const cells = parseTableCells(line)
+    const cells = parseTableCells(line, { allowPipeless: true })
     if (cells !== null) {
       if (isMarkdownDividerRow(cells)) continue
       if (cells[0].replace(/[*`_]/gu, '').trim().toLowerCase() === 'adr') continue
@@ -144,8 +201,11 @@ function validateUnderReviewSection(sectionText) {
       }
       continue
     }
-    const normalizedProse = line.replace(/[*`_]/gu, '')
-    if (UNDER_REVIEW_NON_REVIEW_CLAIM.test(normalizedProse)) {
+    const normalizedProse = line.replace(/[*`_]/gu, '').replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
+    if (
+      UNDER_REVIEW_NON_REVIEW_CLAIM.test(normalizedProse) ||
+      UNDER_REVIEW_QUESTION_CLAIM.test(normalizedProse)
+    ) {
       throw new Error('ADV-G73: non-review lifecycle claim in Under review prose: ' + line.trim())
     }
   }
@@ -157,15 +217,22 @@ function immutableWhichAdrsLines(sectionText) {
     const cells = parseTableCells(line)
     if (cells !== null && cells.length >= 2 && !isMarkdownDividerRow(cells)) {
       const targetCol = cells[1]
-      const normalized = targetCol.replace(/[*`_]/gu, '')
+      const normalized = targetCol.replace(/[*`_]/gu, '').replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
       const hasPostBaselineAdr = /\bADR-(?:002[5-9]|00[3-9]\d|0[1-9]\d{2}|[1-9]\d{3})\b/u.test(
         normalized,
       )
-      const explicitlyDraftOnly =
-        new RegExp('\\(' + REVIEW_STATUS + '\\s*[—–-]\\s*decides nothing yet', 'iu').test(
-          normalized,
-        ) && !WHICH_TERMINAL_CLAIM.test(normalized)
-      if (hasPostBaselineAdr && explicitlyDraftOnly) continue
+      const explicitlyDraft = new RegExp(
+        '\\(' + REVIEW_STATUS + '\\s*[—–-]\\s*decides nothing yet',
+        'iu',
+      ).test(normalized)
+      if (hasPostBaselineAdr && explicitlyDraft) {
+        if (WHICH_TERMINAL_CLAIM.test(normalized) || UNDER_REVIEW_QUESTION_CLAIM.test(normalized)) {
+          throw new Error(
+            'ADV-G73: non-review lifecycle claim smuggled into draft guidance row: ' + line.trim(),
+          )
+        }
+        continue
+      }
     }
     kept.push(line)
   }
