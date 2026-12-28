@@ -45,9 +45,44 @@ Household control plane.
 | Identity Boundary | `src/identity/` | Fail-closed placeholder by default (`UnconfiguredIdentityBoundary`); explicit `VerifiedIdentityBoundary` & `CallerAuthGuard` for offline asymmetric JWS verification, canonical `HouseholdPrincipal` normalization, and spoofing protection (issue #32) |
 | Household State | `src/household-state/` | Default honest `unavailable` placeholder (`UnconfiguredHouseholdStateBoundary`) plus opt-in topology-backed read-only garage-door state service (`GarageDoorStateService`, `TopologyBackedHouseholdStateBoundary`, `HouseholdStateModule.forLiveAdapter`) and offline executable demo (issues #26, #31) |
 | Home Assistant Read-Only Client (Offline) | `src/home-assistant/` | Strictly isolated offline read-only WebSocket client, opaque `HomeAssistantCredentialBox`, non-admin registry reads (`list_for_display`), and canonical `GarageDoorStateOutcome` normalizer (issue #29); not wired into default bootstrap until U10 / issue #15 |
-| Authorization Port | `src/authorization/` | Separate module; PDP request excludes payloads/commands; `FailClosedAuthorizationPort` denies and audits every denial |
+| Authorization Port | `src/authorization/` | Separate module; versioned offline OpenFGA `schema 1.1` household model (`household-model.fga` `1.0.0`), strict DSL validator, contract-aligned `HouseholdAuthorizationPort` rejecting payloads/commands, deterministic reference tuple evaluator, and typed audit integration (issue #33); default bootstrap remains fail-closed (`FailClosedAuthorizationPort` + `FailClosedHouseholdAuthorizationPort`) until U1/U8/U9 |
 | Audit & Outage Buffering | `src/audit/` | Separate contract from logging; backward-compatible `InMemoryAuditPort` plus typed `@secure-home/events` builders, redaction-by-construction, causal correlation traces, and fail-closed local outage-buffered sink (`BufferedHouseholdAuditSink`) until U11 (issue #34) |
 | Household Topology | `src/topology/` | Strict Zod canonical topology schema, mandatory sensitivity floors, zero-fuzzy deterministic resolver, and offline substrate registry drift detection (issue #30) |
+
+### Offline Household Authorization Model & Port (`src/authorization/`)
+
+GitHub issue #33 adds the canonical offline OpenFGA `schema 1.1` household
+authorization model and contract-aligned `HouseholdAuthorizationPort` under
+[`src/authorization/`](src/authorization/README.md) under accepted ADR-0004,
+ADR-0005, ADR-0008, and ADR-0009:
+
+- **Versioned `.fga` model & offline validator (`household-model.fga`, `fga-model-validator.ts`, `model.ts`):**
+  Models distinct `user`, `service`, and `agent` principal types, explicit agent
+  delegation (`agent#delegated_to` -> `user`), capability scoping
+  (`capability_class#can_invoke_capability`), household hierarchy inheritance
+  (`home` -> `area` -> `device` -> `entity`), time-bounded `not_expired`
+  conditions (`requested_at < expires_at`), and separated read/actuation
+  sensitivity relations — with zero coarse edge route types, zero public
+  wildcards, and zero external `openfga` npm dependencies.
+- **Contract-aligned port & audit seam (`household-authorization.port.ts`):**
+  Consumes strict `@secure-home/contracts` `AuthorizationDecisionRequest`
+  (structurally rejecting request bodies, household payloads, device commands,
+  credential fields, and prototype keys before evaluation), returns strictly
+  validated `permit` / `deny` / fail-closed `indeterminate`
+  `AuthorizationDecision` values, and records correlated audit entries through
+  `AuthorizationAuditRecorder` (propagating sink failures).
+- **Deterministic offline reference adapter (`reference-adapter.ts`, `fixtures.ts`):**
+  Pure `Map`/`Set`-backed, cycle-safe, zero-caching OpenFGA tuple evaluator
+  directly interpreting the parsed `.fga` AST with fault injection
+  (`unavailable`, `model_mismatch`) and synthetic garage-door/high-risk
+  fixtures. Default `AuthorizationModule` bootstrap stays fail-closed until
+  [U1](../../docs/architecture/unresolved-decisions.md#u1),
+  [U8](../../docs/architecture/unresolved-decisions.md#u8), and
+  [U9](../../docs/architecture/unresolved-decisions.md#u9) are resolved.
+
+See [`src/authorization/README.md`](src/authorization/README.md) for API details
+and [`openspec/changes/household-authorization/`](../../openspec/changes/household-authorization/proposal.md)
+for the governing specification and assurance plan.
 
 ### Household Topology (`src/topology/`)
 

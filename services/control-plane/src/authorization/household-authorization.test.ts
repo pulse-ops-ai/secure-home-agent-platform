@@ -1,0 +1,1077 @@
+import { NestFactory } from '@nestjs/core'
+import { AuthorizationDecision } from '@secure-home/contracts'
+import { describe, expect, it, vi } from 'vitest'
+
+import {
+  type AuditPort,
+  type AuditRecord,
+  type AuditRecordInput,
+  InMemoryAuditPort,
+} from '../audit/index.js'
+import { CONTROL_PLANE_TOKENS } from '../tokens.js'
+import { AuthorizationModule } from './authorization.module.js'
+import { type AuthorizationPort } from './authorization.port.js'
+import {
+  FgaModelValidationError,
+  parseFgaModelDsl,
+  validateHouseholdModelInvariants,
+} from './fga-model-validator.js'
+import {
+  createHouseholdAuthorizationRequest,
+  FIXTURE_PRINCIPALS,
+  FIXTURE_RESOURCES,
+  FIXTURE_TIMESTAMPS,
+  HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+} from './fixtures.js'
+import {
+  type AuthorizationAuditEntry,
+  type AuthorizationAuditRecorder,
+  createAuditPortAuthorizationRecorder,
+  createCompositeAuthorizationAuditRecorder,
+  createFailClosedHouseholdAuthorizationPort,
+  FailClosedHouseholdAuthorizationPort,
+  type HouseholdAuthorizationPort,
+  HouseholdAuthorizationValidationError,
+  InMemoryAuthorizationAuditRecorder,
+  isHouseholdAuthorizationIndeterminate,
+  isHouseholdAuthorizationPermit,
+  POLICY_DECISION_POINT_DEPENDENCY,
+} from './household-authorization.port.js'
+import {
+  encodeFgaId,
+  fgaAgentRef,
+  fgaAreaRef,
+  fgaDeviceRef,
+  fgaHomeRef,
+  fgaUserRef,
+  getParsedHouseholdModel,
+  HOUSEHOLD_AUTHORIZATION_MODEL_VERSION,
+  HOUSEHOLD_MODEL_DSL,
+  readHouseholdModelFgaFile,
+} from './model.js'
+import { OpenFgaReferenceAuthorizationAdapter } from './reference-adapter.js'
+
+const FIXED_CLOCK = (): Date => new Date('2026-08-06T12:00:00Z')
+
+function createReferenceSetup(options?: {
+  onEvaluate?: (req: unknown) => void
+  auditRecorder?: AuthorizationAuditRecorder
+}) {
+  const auditPort = new InMemoryAuditPort()
+  const typedRecorder = new InMemoryAuthorizationAuditRecorder()
+  const auditRecorder =
+    options?.auditRecorder ??
+    createCompositeAuthorizationAuditRecorder([
+      createAuditPortAuthorizationRecorder(auditPort),
+      typedRecorder,
+    ])
+  const adapter = new OpenFgaReferenceAuthorizationAdapter({
+    tuples: HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+    auditRecorder,
+    clock: FIXED_CLOCK,
+    ...(options?.onEvaluate !== undefined ? { onEvaluate: options.onEvaluate } : {}),
+  })
+  return { adapter, auditPort, typedRecorder }
+}
+
+describe('Canonical OpenFGA schema 1.1 household model (household-model.fga)', () => {
+  it('matches household-model.fga on disk byte-for-byte and passes structural and household invariant checks', () => {
+    const diskDsl = readHouseholdModelFgaFile()
+    expect(diskDsl).toBe(HOUSEHOLD_MODEL_DSL)
+
+    const parsed = parseFgaModelDsl(diskDsl)
+    validateHouseholdModelInvariants(parsed)
+
+    expect(parsed.schemaVersion).toBe('1.1')
+    expect(HOUSEHOLD_AUTHORIZATION_MODEL_VERSION).toBe('1.0.0')
+    expect([...parsed.types.keys()]).toEqual([
+      'user',
+      'service',
+      'capability_class',
+      'agent',
+      'home',
+      'area',
+      'device',
+      'entity',
+    ])
+    expect(parsed.conditions.has('not_expired')).toBe(true)
+    expect(getParsedHouseholdModel().schemaVersion).toBe('1.1')
+  })
+
+  it('rejects unsupported schema versions, undeclared target types, undeclared conditions, and syntax errors', () => {
+    expect(() =>
+      parseFgaModelDsl(`model
+  schema 1.0
+type user
+`),
+    ).toThrow(FgaModelValidationError)
+
+    expect(() =>
+      parseFgaModelDsl(`model
+  schema 1.1
+type user
+type home
+  relations
+    define owner: [ghost]
+`),
+    ).toThrow(/undeclared type "ghost"/)
+
+    expect(() =>
+      parseFgaModelDsl(`model
+  schema 1.1
+type user
+type home
+  relations
+    define guest: [user with missing_cond]
+`),
+    ).toThrow(/undeclared condition "missing_cond"/)
+
+    expect(() =>
+      parseFgaModelDsl(`model
+  schema 1.1
+type user
+type home
+  relations
+    define owner: [user]
+    define member: [user]
+    define viewer: [user]
+    define bad: owner or member and viewer
+`),
+    ).toThrow(/Cannot mix "or" and "and"/)
+
+    expect(() =>
+      parseFgaModelDsl(`model
+  schema 1.1
+type user
+type home
+  relations
+    define owner: [user]
+type area
+  relations
+    define parent_home: [home] or owner
+    define owner: [user] or owner from parent_home
+`),
+    ).toThrow(/must be directly assignable only/)
+  })
+
+  it('rejects coarse shared-edge route types, public wildcards, and privilege leaks to autonomous agents or guests', () => {
+    const withCoarseEdge = `${HOUSEHOLD_MODEL_DSL}\ntype api_surface\n`
+    expect(() => validateHouseholdModelInvariants(parseFgaModelDsl(withCoarseEdge))).toThrow(
+      /coarse shared-edge route type "api_surface"/,
+    )
+
+    const withWildcard = HOUSEHOLD_MODEL_DSL.replace(
+      'define owner: [user]',
+      'define owner: [user, user:*]',
+    )
+    expect(() => validateHouseholdModelInvariants(parseFgaModelDsl(withWildcard))).toThrow(
+      /Wildcard public grant/,
+    )
+
+    const withAutonomousLeak = HOUSEHOLD_MODEL_DSL.replace(
+      'define can_read_sensitive: member or sensitive_reader',
+      'define can_read_sensitive: member or sensitive_reader or autonomous_reader',
+    )
+    expect(() => validateHouseholdModelInvariants(parseFgaModelDsl(withAutonomousLeak))).toThrow(
+      /autonomous_reader/,
+    )
+
+    const withGuestLeak = HOUSEHOLD_MODEL_DSL.replace(
+      'define can_read_sensitive: member or sensitive_reader',
+      'define can_read_sensitive: member or sensitive_reader or guest',
+    )
+    expect(() => validateHouseholdModelInvariants(parseFgaModelDsl(withGuestLeak))).toThrow(/guest/)
+  })
+
+  it('encodes OpenFGA principal/resource identifiers injectively without prefix-stripping collisions', () => {
+    expect(fgaUserRef('user:homeowner')).not.toBe(fgaUserRef('homeowner'))
+    expect(fgaAgentRef('user:homeowner')).toMatch(/^agent:/)
+    expect(fgaAgentRef('user:homeowner')).not.toBe(fgaUserRef('user:homeowner'))
+    expect(encodeFgaId('door:garage-main')).toBe('door%3Agarage-main')
+    expect(encodeFgaId('a%3Ab')).not.toBe(encodeFgaId('a:b'))
+  })
+})
+
+describe('OpenFgaReferenceAuthorizationAdapter — Household Policy Scenarios (Issue #33)', () => {
+  it('permits household owner on door:garage-main and entity:garage-main-cover via home -> area -> device -> entity inheritance', async () => {
+    const { adapter } = createReferenceSetup()
+
+    const deviceDecision = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.homeowner,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+      }),
+    )
+    expect(AuthorizationDecision.parse(deviceDecision)).toEqual(deviceDecision)
+    expect(isHouseholdAuthorizationPermit(deviceDecision)).toBe(true)
+    expect(deviceDecision.verdict).toBe('permit')
+    expect(deviceDecision.deciding_control).toBe('authorization')
+    expect(deviceDecision.reason_code).toBe('relationship_permitted')
+    expect(deviceDecision.policy_model_version).toBe('1.0.0')
+    expect(deviceDecision.decision_id).toMatch(/^dec-/)
+
+    const entityDecision = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.homeowner,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMainCoverEntity,
+      }),
+    )
+    expect(isHouseholdAuthorizationPermit(entityDecision)).toBe(true)
+    expect(entityDecision.policy_model_version).toBe('1.0.0')
+  })
+
+  it('distinguishes direct device grants, area inheritance, and home inheritance without cross-resource leakage', async () => {
+    const { adapter } = createReferenceSetup()
+
+    // Direct grant on door:garage-left only
+    const directLeft = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.leftDoorDirectUser,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageLeft,
+      }),
+    )
+    expect(isHouseholdAuthorizationPermit(directLeft)).toBe(true)
+
+    const directRight = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.leftDoorDirectUser,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageRight,
+      }),
+    )
+    expect(directRight.verdict).toBe('deny')
+    expect(directRight.reason_code).toBe('relationship_denied')
+
+    // Area grant on area:garage covers left, right, and main garage doors, but NOT front-entry presence/camera
+    for (const garageDoor of [
+      FIXTURE_RESOURCES.garageMain,
+      FIXTURE_RESOURCES.garageLeft,
+      FIXTURE_RESOURCES.garageRight,
+    ]) {
+      const decision = await adapter.authorize(
+        createHouseholdAuthorizationRequest({
+          principal: FIXTURE_PRINCIPALS.garageAreaHelper,
+          action: 'household.garage.read',
+          resource: garageDoor,
+        }),
+      )
+      expect(isHouseholdAuthorizationPermit(decision)).toBe(true)
+    }
+
+    const frontEntryPresence = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.garageAreaHelper,
+        action: 'household.presence.read',
+        resource: FIXTURE_RESOURCES.homePresence,
+      }),
+    )
+    expect(frontEntryPresence.verdict).toBe('deny')
+    expect(frontEntryPresence.reason_code).toBe('relationship_denied')
+
+    // Spoofing home_id/area_id on the request never synthesizes unauthorized inheritance
+    const spoofedArea = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.garageAreaHelper,
+        action: 'household.presence.read',
+        resource: {
+          ...FIXTURE_RESOURCES.homePresence,
+          area_id: 'area:garage',
+        },
+      }),
+    )
+    expect(spoofedArea.verdict).toBe('deny')
+  })
+
+  it('enforces explicit agent delegation: permits valid delegation + capability + authorized actor, denies every broken link', async () => {
+    const { adapter } = createReferenceSetup()
+
+    // 1. Valid delegation (agent:home-status -> user:homeowner) + capability:garage_door + homeowner authorized -> permit
+    const permitted = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+      }),
+    )
+    expect(isHouseholdAuthorizationPermit(permitted)).toBe(true)
+    expect(permitted.verdict).toBe('permit')
+    expect(permitted.reason_code).toBe('relationship_permitted')
+    expect(permitted.policy_model_version).toBe('1.0.0')
+    expect(permitted.decision_id).toMatch(/^dec-/)
+
+    // 2. Delegation absent (agent:rogue) -> deny (delegation_missing)
+    const missingDelegation = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentRogue,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+      }),
+    )
+    expect(missingDelegation.verdict).toBe('deny')
+    expect(missingDelegation.deciding_control).toBe('authorization')
+    expect(missingDelegation.reason_code).toBe('delegation_missing')
+
+    // 3. Expired delegation window (agent:expired-delegate) -> deny (delegation_denied)
+    const expiredDelegation = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentExpiredDelegation,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+      }),
+    )
+    expect(expiredDelegation.verdict).toBe('deny')
+    expect(expiredDelegation.reason_code).toBe('delegation_denied')
+
+    // 4. Delegated to unauthorized actor (user:neighbor) -> deny (actor_unauthorized)
+    const unauthorizedActor = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentDelegatedToNeighbor,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+      }),
+    )
+    expect(unauthorizedActor.verdict).toBe('deny')
+    expect(unauthorizedActor.reason_code).toBe('actor_unauthorized')
+
+    // 5. Delegated to expired guest -> deny (actor_unauthorized)
+    const expiredGuestActor = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentDelegatedToExpiredGuest,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+      }),
+    )
+    expect(expiredGuestActor.verdict).toBe('deny')
+    expect(expiredGuestActor.reason_code).toBe('actor_unauthorized')
+
+    // 6. Delegated to homeowner, but agent lacks capability:camera -> deny (capability_missing)
+    const missingCapability = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
+        action: 'household.camera.read',
+        resource: FIXTURE_RESOURCES.frontPorchCamera,
+      }),
+    )
+    expect(missingCapability.verdict).toBe('deny')
+    expect(missingCapability.reason_code).toBe('capability_missing')
+
+    // 6b. Read-only status agent delegated to homeowner CANNOT escalate to garage open or close!
+    const escalateOpen = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
+        action: 'household.garage.open',
+        resource: FIXTURE_RESOURCES.garageMain,
+      }),
+    )
+    expect(escalateOpen.verdict).toBe('deny')
+    expect(escalateOpen.reason_code).toBe('capability_missing')
+
+    const escalateClose = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
+        action: 'household.garage.close',
+        resource: FIXTURE_RESOURCES.garageMain,
+      }),
+    )
+    expect(escalateClose.verdict).toBe('deny')
+    expect(escalateClose.reason_code).toBe('capability_missing')
+
+    // 7. Agent attempting agent-to-agent delegation chaining -> deny (delegation_denied)
+    const chainedAgent = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: {
+          sub: 'agent:home-status',
+          principal_type: 'agent',
+          acting: { kind: 'delegated', sub: 'agent:other' },
+        },
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+      }),
+    )
+    expect(chainedAgent.verdict).toBe('deny')
+    expect(chainedAgent.reason_code).toBe('delegation_denied')
+  })
+
+  it('unconditionally denies autonomous agents on household-sensitive and high-risk operations while permitting explicit non-sensitive reads', async () => {
+    const { adapter } = createReferenceSetup()
+
+    // Sensitive garage read denied
+    const garageRead = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentAutonomous,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+      }),
+    )
+    expect(garageRead.verdict).toBe('deny')
+    expect(garageRead.reason_code).toBe('autonomous_not_permitted')
+
+    // Attempting to bypass sensitivity by lying about resource sensitivity is denied
+    const downgradeAttempt = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentAutonomous,
+        action: 'household.garage.read',
+        resource: {
+          ...FIXTURE_RESOURCES.garageMain,
+          sensitivity: 'non-sensitive',
+        },
+      }),
+    )
+    expect(downgradeAttempt.verdict).toBe('deny')
+    expect(downgradeAttempt.reason_code).toBe('autonomous_not_permitted')
+
+    // Attempting to disguise garage door as a sensor action is denied against store capability binding
+    const sensorDisguise = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentAutonomous,
+        action: 'household.sensor.read',
+        resource: {
+          kind: 'device',
+          id: 'door:garage-main',
+          sensitivity: 'non-sensitive',
+        },
+      }),
+    )
+    expect(sensorDisguise.verdict).toBe('deny')
+    expect(sensorDisguise.reason_code).toBe('capability_missing')
+
+    // High-risk camera read denied
+    const cameraRead = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentAutonomous,
+        action: 'household.camera.read',
+        resource: FIXTURE_RESOURCES.frontPorchCamera,
+      }),
+    )
+    expect(cameraRead.verdict).toBe('deny')
+    expect(cameraRead.reason_code).toBe('autonomous_not_permitted')
+
+    // Explicit non-sensitive sensor read permitted
+    const sensorRead = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentAutonomous,
+        action: 'household.sensor.read',
+        resource: FIXTURE_RESOURCES.garageTempSensor,
+      }),
+    )
+    expect(isHouseholdAuthorizationPermit(sensorRead)).toBe(true)
+  })
+
+  it('enforces exact guest expiry boundaries: requested_at < expires_at permits, === and > deny', async () => {
+    const { adapter } = createReferenceSetup()
+
+    // Before expiry -> permit on explicitly time-bounded garage door and home-inherited sensor
+    const beforeGarage = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.guestActive,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        requestedAt: FIXTURE_TIMESTAMPS.justBeforeGuestExpiry,
+      }),
+    )
+    expect(isHouseholdAuthorizationPermit(beforeGarage)).toBe(true)
+
+    const beforeSensor = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.guestActive,
+        action: 'household.sensor.read',
+        resource: FIXTURE_RESOURCES.garageTempSensor,
+        requestedAt: FIXTURE_TIMESTAMPS.justBeforeGuestExpiry,
+      }),
+    )
+    expect(isHouseholdAuthorizationPermit(beforeSensor)).toBe(true)
+
+    // Exact boundary (requested_at === expires_at) -> strictly deny!
+    const exactGarage = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.guestActive,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        requestedAt: FIXTURE_TIMESTAMPS.guestActiveExpiresAt,
+      }),
+    )
+    expect(exactGarage.verdict).toBe('deny')
+    expect(exactGarage.reason_code).toBe('relationship_denied')
+
+    const exactSensor = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.guestActive,
+        action: 'household.sensor.read',
+        resource: FIXTURE_RESOURCES.garageTempSensor,
+        requestedAt: FIXTURE_TIMESTAMPS.guestActiveExpiresAt,
+      }),
+    )
+    expect(exactSensor.verdict).toBe('deny')
+
+    // After expiry (requested_at > expires_at) -> deny!
+    const afterGarage = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.guestActive,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        requestedAt: FIXTURE_TIMESTAMPS.afterGuestExpiry,
+      }),
+    )
+    expect(afterGarage.verdict).toBe('deny')
+
+    // Expired guest denied on everything
+    const expiredGuest = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.guestExpired,
+        action: 'household.sensor.read',
+        resource: FIXTURE_RESOURCES.garageTempSensor,
+        requestedAt: FIXTURE_TIMESTAMPS.activeBeforeExpiry,
+      }),
+    )
+    expect(expiredGuest.verdict).toBe('deny')
+  })
+
+  it('enforces high-risk and household-sensitive tiers across cameras, locks, alarms, presence, access_history, and garage', async () => {
+    const { adapter } = createReferenceSetup()
+
+    // Active unexpired guest is DENIED cameras, locks, alarms, presence, access_history, and non-granted garage doors
+    const guestDeniedCases = [
+      { action: 'household.camera.read' as const, resource: FIXTURE_RESOURCES.frontPorchCamera },
+      { action: 'household.lock.read' as const, resource: FIXTURE_RESOURCES.frontDoorLock },
+      { action: 'household.lock.unlock' as const, resource: FIXTURE_RESOURCES.frontDoorLock },
+      { action: 'household.alarm.read' as const, resource: FIXTURE_RESOURCES.mainAlarm },
+      { action: 'household.alarm.disarm' as const, resource: FIXTURE_RESOURCES.mainAlarm },
+      { action: 'household.presence.read' as const, resource: FIXTURE_RESOURCES.homePresence },
+      {
+        action: 'household.access_history.read' as const,
+        resource: FIXTURE_RESOURCES.accessHistory,
+      },
+      { action: 'household.garage.open' as const, resource: FIXTURE_RESOURCES.garageMain },
+      { action: 'household.garage.close' as const, resource: FIXTURE_RESOURCES.garageMain },
+      { action: 'household.garage.read' as const, resource: FIXTURE_RESOURCES.garageRight },
+    ]
+    for (const testCase of guestDeniedCases) {
+      const res = await adapter.authorize(
+        createHouseholdAuthorizationRequest({
+          principal: FIXTURE_PRINCIPALS.guestActive,
+          action: testCase.action,
+          resource: testCase.resource,
+          requestedAt: FIXTURE_TIMESTAMPS.activeBeforeExpiry,
+        }),
+      )
+      expect(
+        res.verdict,
+        `guest must be denied ${testCase.action} on ${testCase.resource.id}`,
+      ).toBe('deny')
+    }
+
+    // Resident member gets sensitive reads & safe actuation, but NOT high-risk reads or dangerous actuation
+    expect(
+      isHouseholdAuthorizationPermit(
+        await adapter.authorize(
+          createHouseholdAuthorizationRequest({
+            principal: FIXTURE_PRINCIPALS.residentMember,
+            action: 'household.presence.read',
+            resource: FIXTURE_RESOURCES.homePresence,
+          }),
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      isHouseholdAuthorizationPermit(
+        await adapter.authorize(
+          createHouseholdAuthorizationRequest({
+            principal: FIXTURE_PRINCIPALS.residentMember,
+            action: 'household.garage.close',
+            resource: FIXTURE_RESOURCES.garageMain,
+          }),
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      (
+        await adapter.authorize(
+          createHouseholdAuthorizationRequest({
+            principal: FIXTURE_PRINCIPALS.residentMember,
+            action: 'household.camera.read',
+            resource: FIXTURE_RESOURCES.frontPorchCamera,
+          }),
+        )
+      ).verdict,
+    ).toBe('deny')
+    expect(
+      (
+        await adapter.authorize(
+          createHouseholdAuthorizationRequest({
+            principal: FIXTURE_PRINCIPALS.residentMember,
+            action: 'household.garage.open',
+            resource: FIXTURE_RESOURCES.garageMain,
+          }),
+        )
+      ).verdict,
+    ).toBe('deny')
+
+    // Local automation service gets non-sensitive reads & safe garage close, NEVER dangerous garage open
+    expect(
+      isHouseholdAuthorizationPermit(
+        await adapter.authorize(
+          createHouseholdAuthorizationRequest({
+            principal: FIXTURE_PRINCIPALS.localAutomationService,
+            action: 'household.garage.close',
+            resource: FIXTURE_RESOURCES.garageMain,
+          }),
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      (
+        await adapter.authorize(
+          createHouseholdAuthorizationRequest({
+            principal: FIXTURE_PRINCIPALS.localAutomationService,
+            action: 'household.garage.open',
+            resource: FIXTURE_RESOURCES.garageMain,
+          }),
+        )
+      ).verdict,
+    ).toBe('deny')
+
+    // Unclassified action fails closed
+    const unclassified = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.homeowner,
+        action: 'household.unregistered.op',
+        resource: FIXTURE_RESOURCES.garageMain,
+      }),
+    )
+    expect(unclassified.verdict).toBe('deny')
+    expect(unclassified.reason_code).toBe('unclassified_capability')
+  })
+
+  it('represents indeterminate PDP unavailability and model-version mismatch distinctly, fails closed, and performs zero decision caching', async () => {
+    const { adapter } = createReferenceSetup()
+    const request = createHouseholdAuthorizationRequest({
+      principal: FIXTURE_PRINCIPALS.homeowner,
+      action: 'household.garage.read',
+      resource: FIXTURE_RESOURCES.garageMain,
+    })
+
+    // First call permits while healthy
+    const first = await adapter.authorize(request)
+    expect(isHouseholdAuthorizationPermit(first)).toBe(true)
+
+    // PDP becomes unavailable -> immediate indeterminate (proving zero stale permit caching!)
+    adapter.setAvailability('unavailable')
+    expect(adapter.getAvailability()).toBe('unavailable')
+    const unavailable = await adapter.authorize(request)
+    expect(AuthorizationDecision.parse(unavailable)).toEqual(unavailable)
+    expect(isHouseholdAuthorizationPermit(unavailable)).toBe(false)
+    expect(isHouseholdAuthorizationIndeterminate(unavailable)).toBe(true)
+    if (unavailable.verdict === 'indeterminate') {
+      expect(unavailable.deciding_control).toBe('authorization')
+      expect(unavailable.reason_code).toBe('dependency_unavailable')
+      expect(unavailable.unavailable_dependency).toBe(POLICY_DECISION_POINT_DEPENDENCY)
+      expect(unavailable.policy_model_version).toBe('1.0.0')
+    }
+
+    // Model-version mismatch -> immediate indeterminate naming policy_model_incompatible
+    adapter.setAvailability('model_mismatch')
+    const mismatch = await adapter.authorize(request)
+    expect(isHouseholdAuthorizationPermit(mismatch)).toBe(false)
+    expect(isHouseholdAuthorizationIndeterminate(mismatch)).toBe(true)
+    if (mismatch.verdict === 'indeterminate') {
+      expect(mismatch.reason_code).toBe('policy_model_incompatible')
+      expect(mismatch.unavailable_dependency).toBe(POLICY_DECISION_POINT_DEPENDENCY)
+    }
+
+    // Recover health, then revoke homeowner tuple -> immediate deny (zero caching!)
+    adapter.setAvailability('healthy')
+    const removed = adapter.removeTuple({
+      user: fgaUserRef('user:homeowner'),
+      relation: 'owner',
+      object: fgaHomeRef('home:primary'),
+    })
+    expect(removed).toBe(true)
+    const afterRevocation = await adapter.authorize(request)
+    expect(afterRevocation.verdict).toBe('deny')
+    expect(afterRevocation.reason_code).toBe('relationship_denied')
+  })
+
+  it('handles tuple validation errors and cyclic graph definitions without infinite loops', () => {
+    const { adapter } = createReferenceSetup()
+
+    // Rejects tuple targeting non-direct computed relation
+    expect(() =>
+      adapter.addTuple({
+        user: fgaUserRef('user:neighbor'),
+        relation: 'can_read_sensitive',
+        object: fgaDeviceRef('door:garage-main'),
+      }),
+    ).toThrow(/does not permit direct tuple assignment/)
+
+    // Rejects agent placed in user-only owner relation
+    expect(() =>
+      adapter.addTuple({
+        user: fgaAgentRef('agent:rogue'),
+        relation: 'owner',
+        object: fgaHomeRef('home:primary'),
+      }),
+    ).toThrow(/violates direct type restrictions/)
+
+    // Cycle-safe evaluation: custom cyclic parent relation terminates cleanly as false
+    const cyclicModel = parseFgaModelDsl(`model
+  schema 1.1
+type user
+type service
+type capability_class
+  relations
+    define can_invoke_read: [agent, service]
+    define can_invoke_actuate_safe: [agent, service]
+    define can_invoke_actuate_dangerous: [agent]
+    define can_invoke_capability: can_invoke_read or can_invoke_actuate_safe or can_invoke_actuate_dangerous
+type agent
+  relations
+    define delegated_to: [user]
+    define can_act_for: delegated_to
+type home
+  relations
+    define parent_home: [home]
+    define owner: [user] or owner from parent_home
+    define member: [user] or owner or member from parent_home
+    define guest: [user with not_expired]
+    define autonomous_reader: [agent]
+    define can_read_nonsensitive: member or guest or autonomous_reader
+    define can_read_sensitive: member
+    define can_read_high_risk: owner
+    define can_actuate_safe: member
+    define can_actuate_dangerous: owner
+type area
+  relations
+    define parent_home: [home]
+    define owner: [user] or owner from parent_home
+    define member: [user] or owner or member from parent_home
+    define guest: [user with not_expired]
+    define autonomous_reader: [agent]
+    define can_read_nonsensitive: member or guest or autonomous_reader
+    define can_read_sensitive: member
+    define can_read_high_risk: owner
+    define can_actuate_safe: member
+    define can_actuate_dangerous: owner
+type device
+  relations
+    define parent_area: [area]
+    define owner: [user] or owner from parent_area
+    define member: [user] or owner or member from parent_area
+    define guest: [user with not_expired]
+    define autonomous_reader: [agent]
+    define can_read_nonsensitive: member or guest or autonomous_reader
+    define can_read_sensitive: member
+    define can_read_high_risk: owner
+    define can_actuate_safe: member
+    define can_actuate_dangerous: owner
+type entity
+  relations
+    define parent_device: [device]
+    define owner: [user] or owner from parent_device
+    define member: [user] or owner or member from parent_device
+    define guest: [user with not_expired]
+    define autonomous_reader: [agent]
+    define can_read_nonsensitive: member or guest or autonomous_reader
+    define can_read_sensitive: member
+    define can_read_high_risk: owner
+    define can_actuate_safe: member
+    define can_actuate_dangerous: owner
+condition not_expired(requested_at: timestamp, expires_at: timestamp) {
+  requested_at < expires_at
+}
+`)
+    const cyclicAdapter = new OpenFgaReferenceAuthorizationAdapter({
+      model: cyclicModel,
+      auditRecorder: new InMemoryAuthorizationAuditRecorder(),
+      tuples: [
+        { user: fgaHomeRef('home:a'), relation: 'parent_home', object: fgaHomeRef('home:b') },
+        { user: fgaHomeRef('home:b'), relation: 'parent_home', object: fgaHomeRef('home:a') },
+      ],
+    })
+    expect(
+      cyclicAdapter.checkRelation(fgaUserRef('user:nobody'), 'owner', fgaHomeRef('home:a')),
+    ).toBe(false)
+    expect(fgaAreaRef('area:garage')).toBe('area:area%3Agarage')
+  })
+})
+
+describe('Structural payload/body/command/prototype rejection & audit integration', () => {
+  it('structurally rejects request bodies, household payloads, device commands, credentials, and prototype keys BEFORE reaching the evaluator', async () => {
+    const onEvaluate = vi.fn()
+    const { adapter, typedRecorder } = createReferenceSetup({ onEvaluate })
+
+    const base = createHouseholdAuthorizationRequest({
+      principal: FIXTURE_PRINCIPALS.homeowner,
+      action: 'household.garage.read',
+      resource: FIXTURE_RESOURCES.garageMain,
+    })
+
+    const sentinelValue = ['synth', 'cred', 'val'].join('-')
+    const protoPayload = JSON.parse(
+      `{"__proto__":{"admin":true},"contract_id":"authorization-decision-request"}`,
+    ) as unknown
+
+    const hostileInputs: Array<{ label: string; input: unknown; expectedCode: string }> = [
+      {
+        label: 'request body',
+        input: { ...base, body: { desired_state: 'open' } },
+        expectedCode: 'forbidden_payload_field',
+      },
+      {
+        label: 'household payload',
+        input: { ...base, payload: { door_position: 100 } },
+        expectedCode: 'forbidden_payload_field',
+      },
+      {
+        label: 'device command',
+        input: { ...base, command: 'open_cover' },
+        expectedCode: 'forbidden_payload_field',
+      },
+      {
+        label: 'camelCase deviceCommand',
+        input: { ...base, deviceCommand: 'unlock_door' },
+        expectedCode: 'forbidden_payload_field',
+      },
+      {
+        label: 'nested payload inside resource',
+        input: { ...base, resource: { ...base.resource, state: 'open' } },
+        expectedCode: 'forbidden_payload_field',
+      },
+      {
+        label: 'credential field',
+        input: { ...base, ['access_' + 'token']: sentinelValue },
+        expectedCode: 'credential_field_forbidden',
+      },
+      {
+        label: 'JSON __proto__ key',
+        input: protoPayload,
+        expectedCode: 'prototype_key_forbidden',
+      },
+      {
+        label: 'nested constructor key',
+        input: { ...base, correlation: { ...base.correlation, constructor: 'polluted' } },
+        expectedCode: 'prototype_key_forbidden',
+      },
+      {
+        label: 'unknown extra property rejected by strict Zod schema',
+        input: { ...base, extra_unrecognized: 'nope' },
+        expectedCode: 'schema_violation',
+      },
+    ]
+
+    for (const testCase of hostileInputs) {
+      let caught: unknown
+      try {
+        await adapter.authorize(testCase.input as never)
+      } catch (err) {
+        caught = err
+      }
+      expect(caught, `expected rejection for ${testCase.label}`).toBeInstanceOf(
+        HouseholdAuthorizationValidationError,
+      )
+      const validationErr = caught as HouseholdAuthorizationValidationError
+      expect(validationErr.issues.some((i) => i.code === testCase.expectedCode)).toBe(true)
+      expect(validationErr.message).not.toContain(sentinelValue)
+    }
+
+    // Crucially: zero hostile requests ever reached the authorization evaluator or audit stream
+    expect(onEvaluate).toHaveBeenCalledTimes(0)
+    expect(typedRecorder.listEntries()).toHaveLength(0)
+  })
+
+  it('records correlated audit entries with policy_model_version on permit, deny, and indeterminate, and propagates audit sink failures', async () => {
+    const { adapter, auditPort, typedRecorder } = createReferenceSetup()
+
+    const permitDecision = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        correlation: {
+          request_id: 'req-audit-1',
+          correlation_id: 'corr-audit-1',
+          causation_id: 'evt-audit-1',
+        },
+      }),
+    )
+
+    const denyDecision = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentRogue,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        correlation: {
+          request_id: 'req-audit-2',
+          correlation_id: 'corr-audit-2',
+          causation_id: 'evt-audit-2',
+        },
+      }),
+    )
+
+    adapter.setAvailability('unavailable')
+    const indeterminateDecision = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.homeowner,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMain,
+        correlation: {
+          request_id: 'req-audit-3',
+          correlation_id: 'corr-audit-3',
+        },
+      }),
+    )
+
+    const entries = typedRecorder.listEntries()
+    expect(entries).toHaveLength(3)
+    expect(entries[0]).toMatchObject({
+      eventType: 'household.authz.decided',
+      boundary: 'policy_decision_point',
+      outcome: 'permitted',
+      decisionId: permitDecision.decision_id,
+      requestId: 'req-audit-1',
+      correlationId: 'corr-audit-1',
+      causationId: 'evt-audit-1',
+      principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
+      policyModelVersion: '1.0.0',
+      decidingControl: 'authorization',
+      reasonCode: 'relationship_permitted',
+    })
+    expect(entries[1]).toMatchObject({
+      outcome: 'denied',
+      decisionId: denyDecision.decision_id,
+      reasonCode: 'delegation_missing',
+      policyModelVersion: '1.0.0',
+    })
+    expect(entries[2]).toMatchObject({
+      outcome: 'indeterminate',
+      decisionId: indeterminateDecision.decision_id,
+      reasonCode: 'dependency_unavailable',
+      unavailableDependency: POLICY_DECISION_POINT_DEPENDENCY,
+      policyModelVersion: '1.0.0',
+    })
+
+    // Bootstrap AuditPort received all 3 records too
+    const legacyAudit = auditPort.listRecent()
+    expect(legacyAudit).toHaveLength(3)
+    expect(legacyAudit[0]).toMatchObject({
+      eventName: 'control_plane.authorization.permitted',
+      outcome: 'permit',
+      principalSub: 'agent:home-status',
+      principalType: 'agent',
+      actor: { kind: 'delegated', sub: 'user:homeowner' },
+      correlationId: 'corr-audit-1',
+    })
+    expect(legacyAudit[2]).toMatchObject({
+      eventName: 'control_plane.authorization.indeterminate',
+      outcome: 'indeterminate',
+      unavailableDependency: POLICY_DECISION_POINT_DEPENDENCY,
+    })
+
+    // Propagates audit sink failure (never silently drops audit records)
+    const failingRecorder: AuthorizationAuditRecorder = {
+      recordDecision(_entry: AuthorizationAuditEntry): Promise<void> {
+        return Promise.reject(new Error('audit sink offline'))
+      },
+    }
+    const failingAdapter = new OpenFgaReferenceAuthorizationAdapter({
+      tuples: HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+      auditRecorder: failingRecorder,
+      clock: FIXED_CLOCK,
+    })
+    await expect(
+      failingAdapter.authorize(
+        createHouseholdAuthorizationRequest({
+          principal: FIXTURE_PRINCIPALS.homeowner,
+          action: 'household.garage.read',
+          resource: FIXTURE_RESOURCES.garageMain,
+        }),
+      ),
+    ).rejects.toThrow('audit sink offline')
+
+    // FailClosedHouseholdAuthorizationPort also propagates failing AuditPort errors
+    const failingAuditPort: AuditPort = {
+      durability: 'ephemeral_bootstrap_memory',
+      record(_entry: AuditRecordInput): Promise<AuditRecord> {
+        return Promise.reject(new Error('legacy audit unavailable'))
+      },
+      listRecent(): readonly AuditRecord[] {
+        return []
+      },
+    }
+    const failClosed = new FailClosedHouseholdAuthorizationPort(failingAuditPort)
+    await expect(
+      failClosed.authorize(
+        createHouseholdAuthorizationRequest({
+          principal: FIXTURE_PRINCIPALS.homeowner,
+          action: 'household.garage.read',
+          resource: FIXTURE_RESOURCES.garageMain,
+        }),
+      ),
+    ).rejects.toThrow('legacy audit unavailable')
+  })
+
+  it('wires FailClosedHouseholdAuthorizationPort by default in AuthorizationModule and supports opt-in forHouseholdPort', async () => {
+    const defaultCtx = await NestFactory.createApplicationContext(AuthorizationModule, {
+      logger: false,
+    })
+    try {
+      const legacyPort = defaultCtx.get<AuthorizationPort>(CONTROL_PLANE_TOKENS.authorizationPort)
+      const householdPort = defaultCtx.get<HouseholdAuthorizationPort>(
+        CONTROL_PLANE_TOKENS.householdAuthorizationPort,
+      )
+      expect(legacyPort.configured).toBe(false)
+      expect(householdPort.configured).toBe(false)
+      expect(householdPort.policyModelVersion).toBe('1.0.0')
+
+      const decision = await householdPort.authorize(
+        createHouseholdAuthorizationRequest({
+          principal: FIXTURE_PRINCIPALS.homeowner,
+          action: 'household.garage.read',
+          resource: FIXTURE_RESOURCES.garageMain,
+        }),
+      )
+      expect(isHouseholdAuthorizationPermit(decision)).toBe(false)
+      expect(isHouseholdAuthorizationIndeterminate(decision)).toBe(true)
+      if (decision.verdict === 'indeterminate') {
+        expect(decision.unavailable_dependency).toBe(POLICY_DECISION_POINT_DEPENDENCY)
+      }
+    } finally {
+      await defaultCtx.close()
+    }
+
+    // Opt-in AuthorizationModule.forHouseholdPort binds custom adapter while keeping legacy port fail-closed
+    const customRecorder = new InMemoryAuthorizationAuditRecorder()
+    const failClosedCustom = createFailClosedHouseholdAuthorizationPort({
+      auditRecorder: customRecorder,
+      clock: FIXED_CLOCK,
+    })
+    expect(failClosedCustom.configured).toBe(false)
+
+    const { adapter } = createReferenceSetup()
+    const optInCtx = await NestFactory.createApplicationContext(
+      AuthorizationModule.forHouseholdPort(adapter),
+      { logger: false },
+    )
+    try {
+      const legacyPort = optInCtx.get<AuthorizationPort>(CONTROL_PLANE_TOKENS.authorizationPort)
+      const householdPort = optInCtx.get<HouseholdAuthorizationPort>(
+        CONTROL_PLANE_TOKENS.householdAuthorizationPort,
+      )
+      expect(legacyPort.configured).toBe(false)
+      expect(householdPort.configured).toBe(true)
+
+      const decision = await householdPort.authorize(
+        createHouseholdAuthorizationRequest({
+          principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
+          action: 'household.garage.read',
+          resource: FIXTURE_RESOURCES.garageMain,
+        }),
+      )
+      expect(isHouseholdAuthorizationPermit(decision)).toBe(true)
+    } finally {
+      await optInCtx.close()
+    }
+  })
+})
