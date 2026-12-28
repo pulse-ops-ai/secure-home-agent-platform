@@ -30,9 +30,12 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
 import {
+  AVAILABLE_INTERACTIVE_AGENTS,
   createInteractiveHomeStatusSession,
   formatWelcomeLines,
+  INTERACTIVE_SCENARIO_CATALOG,
   processReplLine,
+  resolveInteractiveScenarioId,
   runInteractiveRepl,
 } from '../apps/web/dist/index.js'
 
@@ -41,6 +44,55 @@ const SERVER_ENTRY = resolve(
   REPO_ROOT,
   'services/control-plane/dist/garage-api/offline-scenario-server.js',
 )
+const MAX_IPC_LINE_BYTES = 65_536
+const MAX_IPC_DEPTH = 16
+const MAX_STDERR_BYTES = 16_384
+const FORBIDDEN_IPC_PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function containsForbiddenIpcPrototypeKey(value, depth = 0) {
+  if (depth > MAX_IPC_DEPTH) {
+    return true
+  }
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (containsForbiddenIpcPrototypeKey(item, depth + 1)) {
+        return true
+      }
+    }
+    return false
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_IPC_PROTOTYPE_KEYS.has(key)) {
+      return true
+    }
+    if (containsForbiddenIpcPrototypeKey(value[key], depth + 1)) {
+      return true
+    }
+  }
+  return false
+}
+
+function parseSafeIpcObject(rawLine) {
+  if (Buffer.byteLength(rawLine, 'utf8') > MAX_IPC_LINE_BYTES) {
+    return undefined
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(rawLine)
+  } catch {
+    return undefined
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return undefined
+  }
+  if (containsForbiddenIpcPrototypeKey(parsed)) {
+    return undefined
+  }
+  return parsed
+}
 
 const RAW_SUBSTRATE_SENTINELS = Object.freeze([
   'cover.main_garage_door',
@@ -281,9 +333,31 @@ export async function createOfflineScenarioServerClient(options = {}) {
   })
 
   const stderrChunks = []
+  let stderrBytes = 0
+  let stderrTruncated = false
   child.stderr.setEncoding('utf8')
   child.stderr.on('data', (chunk) => {
+    if (stderrTruncated) {
+      return
+    }
+    const chunkBytes = Buffer.byteLength(chunk, 'utf8')
+    if (stderrBytes + chunkBytes > MAX_STDERR_BYTES) {
+      const remaining = Math.max(0, MAX_STDERR_BYTES - stderrBytes)
+      if (remaining > 0) {
+        stderrChunks.push(Buffer.from(chunk, 'utf8').subarray(0, remaining).toString('utf8'))
+      }
+      stderrChunks.push('\n[stderr truncated]\n')
+      stderrBytes = MAX_STDERR_BYTES
+      stderrTruncated = true
+      return
+    }
     stderrChunks.push(chunk)
+    stderrBytes += chunkBytes
+  })
+
+  // Prevent unhandled EPIPE / broken-pipe errors when writing to a dying child.
+  child.stdin.on('error', () => {
+    // Handled via fail-fast sendCommand checks and exitPromise rejection.
   })
 
   const pending = new Map()
@@ -292,6 +366,7 @@ export async function createOfflineScenarioServerClient(options = {}) {
   let availableScenarios = []
   let activeSessionCredential = ''
   const issuedCredentials = new Set()
+  let childExited = false
 
   let readyResolve
   let readyReject
@@ -310,10 +385,8 @@ export async function createOfflineScenarioServerClient(options = {}) {
     const trimmed = line.trim()
     if (trimmed.length === 0) return
 
-    let msg
-    try {
-      msg = JSON.parse(trimmed)
-    } catch {
+    const msg = parseSafeIpcObject(trimmed)
+    if (msg === undefined) {
       return
     }
 
@@ -336,16 +409,21 @@ export async function createOfflineScenarioServerClient(options = {}) {
     if (typeof msg.id === 'string' && pending.has(msg.id)) {
       const waiter = pending.get(msg.id)
       pending.delete(msg.id)
-      if (msg.ok) {
+      if (msg.ok === true) {
         waiter.resolve(msg)
       } else {
-        waiter.reject(new Error(msg.error ?? 'Offline scenario server IPC error.'))
+        waiter.reject(
+          new Error(
+            typeof msg.error === 'string' ? msg.error : 'Offline scenario server IPC error.',
+          ),
+        )
       }
     }
   })
 
   const exitPromise = new Promise((resolveExit) => {
     child.once('exit', (code, signal) => {
+      childExited = true
       if (!readySettled) {
         readySettled = true
         readyReject(
@@ -363,10 +441,15 @@ export async function createOfflineScenarioServerClient(options = {}) {
   })
 
   child.once('error', (error) => {
+    childExited = true
     if (!readySettled) {
       readySettled = true
       readyReject(error)
     }
+    for (const waiter of pending.values()) {
+      waiter.reject(error)
+    }
+    pending.clear()
   })
 
   const readyTimeout = setTimeout(() => {
@@ -388,7 +471,19 @@ export async function createOfflineScenarioServerClient(options = {}) {
     clearTimeout(readyTimeout)
   }
 
+  const isChildWritable = () =>
+    !childExited &&
+    child.exitCode === null &&
+    child.signalCode === null &&
+    !child.stdin.destroyed &&
+    child.stdin.writable
+
   const sendCommand = (cmd, payload = {}) => {
+    if (!isChildWritable()) {
+      return Promise.reject(
+        new Error(`Offline scenario server is not running; cannot send "${cmd}".`),
+      )
+    }
     const id = String(nextRequestId)
     nextRequestId += 1
     return new Promise((resolveCmd, rejectCmd) => {
@@ -406,38 +501,70 @@ export async function createOfflineScenarioServerClient(options = {}) {
           rejectCmd(err)
         },
       })
-      child.stdin.write(`${JSON.stringify({ id, cmd, ...payload })}\n`)
+      try {
+        child.stdin.write(`${JSON.stringify({ id, cmd, ...payload })}\n`, (writeErr) => {
+          if (writeErr !== null && writeErr !== undefined && pending.has(id)) {
+            const waiter = pending.get(id)
+            pending.delete(id)
+            waiter.reject(writeErr)
+          }
+        })
+      } catch (writeErr) {
+        if (pending.has(id)) {
+          const waiter = pending.get(id)
+          pending.delete(id)
+          waiter.reject(writeErr)
+        }
+      }
     })
   }
 
-  let closed = false
-  const close = async () => {
-    if (closed) {
-      return exitPromise
+  let closePromise = undefined
+  const close = () => {
+    if (closePromise !== undefined) {
+      return closePromise
     }
-    closed = true
-    try {
-      await sendCommand('shutdown')
-    } catch {
-      // Child may already be shutting down.
-    }
-    try {
-      child.stdin.end()
-    } catch {
-      // Ignore already-closed stdin.
-    }
-
-    const forceTimer = setTimeout(() => {
-      if (child.exitCode === null) {
-        child.kill('SIGTERM')
+    closePromise = (async () => {
+      if (isChildWritable()) {
+        try {
+          await sendCommand('shutdown')
+        } catch {
+          // Child may already be shutting down or terminated.
+        }
+        try {
+          child.stdin.end()
+        } catch {
+          // Ignore already-closed stdin.
+        }
       }
-    }, 3_000)
-    try {
-      return await exitPromise
-    } finally {
-      clearTimeout(forceTimer)
-      stdoutRl.close()
-    }
+
+      if (childExited || child.exitCode !== null || child.signalCode !== null) {
+        stdoutRl.close()
+        return await exitPromise
+      }
+
+      let sigkillTimer = undefined
+      const sigtermTimer = setTimeout(() => {
+        if (!childExited && child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGTERM')
+          sigkillTimer = setTimeout(() => {
+            if (!childExited && child.exitCode === null && child.signalCode === null) {
+              child.kill('SIGKILL')
+            }
+          }, 2_000)
+        }
+      }, 2_000)
+      try {
+        return await exitPromise
+      } finally {
+        clearTimeout(sigtermTimer)
+        if (sigkillTimer !== undefined) {
+          clearTimeout(sigkillTimer)
+        }
+        stdoutRl.close()
+      }
+    })()
+    return closePromise
   }
 
   const scenarioController = {
@@ -463,6 +590,7 @@ export async function createOfflineScenarioServerClient(options = {}) {
   }
 
   return {
+    pid: child.pid,
     baseUrl: readyInfo.baseUrl,
     scenarioController,
     getSessionCredential: () => activeSessionCredential,
@@ -485,7 +613,22 @@ function createPipedLineReader(input, writeLine) {
     crlfDelay: Infinity,
   })
 
+  const finish = () => {
+    if (closed) {
+      return
+    }
+    closed = true
+    if (pendingResolve !== undefined) {
+      const resolveNext = pendingResolve
+      pendingResolve = undefined
+      resolveNext(null)
+    }
+  }
+
   rl.on('line', (line) => {
+    if (closed) {
+      return
+    }
     if (pendingResolve !== undefined) {
       const resolveNext = pendingResolve
       pendingResolve = undefined
@@ -495,14 +638,7 @@ function createPipedLineReader(input, writeLine) {
     }
   })
 
-  rl.on('close', () => {
-    closed = true
-    if (pendingResolve !== undefined) {
-      const resolveNext = pendingResolve
-      pendingResolve = undefined
-      resolveNext(null)
-    }
-  })
+  rl.on('close', finish)
 
   return {
     readLine(prompt) {
@@ -526,7 +662,11 @@ function createPipedLineReader(input, writeLine) {
       })
     },
     close() {
+      finish()
       rl.close()
+      if (typeof input.pause === 'function') {
+        input.pause()
+      }
     },
   }
 }
@@ -541,6 +681,9 @@ function createTtyLineReader(input, output) {
   let closed = false
   rl.on('close', () => {
     closed = true
+  })
+  rl.on('SIGINT', () => {
+    rl.close()
   })
 
   return {
@@ -560,37 +703,124 @@ function createTtyLineReader(input, output) {
       })
     },
     close() {
-      rl.close()
+      if (!closed) {
+        closed = true
+        rl.close()
+      }
+      if (typeof input.pause === 'function') {
+        input.pause()
+      }
     },
   }
 }
 
-function parseCliArgs(argv) {
-  const parsed = {
-    walkthrough: false,
-    initialScenario: 'closed',
-    initialAgentId: undefined,
-    help: false,
+const USAGE_LINES = Object.freeze([
+  'Usage: pnpm run demo:home-status [-- [options]]',
+  'Options:',
+  '  --walkthrough        Run scripted walkthrough covering all 9 scenarios over real HTTP',
+  '  --scenario <name>    Initial synthetic household scenario (default: closed)',
+  '  --agent <id>         Pre-select an agent at startup (e.g. home-status)',
+  '  --help, -h           Show this help message',
+])
+
+export function parseCliArgs(argv) {
+  let walkthrough = false
+  let initialScenario = 'closed'
+  let initialAgentId = undefined
+  let help = false
+
+  const primaryScenarios = INTERACTIVE_SCENARIO_CATALOG.filter((entry) => entry.primary)
+    .map((entry) => entry.id)
+    .join(', ')
+  const validAgentIds = AVAILABLE_INTERACTIVE_AGENTS.map((agent) => agent.id)
+
+  const validateScenarioValue = (rawValue) => {
+    const trimmed = typeof rawValue === 'string' ? rawValue.trim() : ''
+    if (trimmed.length === 0 || trimmed.startsWith('-')) {
+      return { ok: false, error: 'Option "--scenario" requires a valid scenario name.' }
+    }
+    const resolved = resolveInteractiveScenarioId(trimmed, INTERACTIVE_SCENARIO_CATALOG)
+    if (resolved === undefined) {
+      return {
+        ok: false,
+        error: `Unknown scenario "${trimmed}". Primary scenarios: ${primaryScenarios}.`,
+      }
+    }
+    return { ok: true, value: resolved }
   }
+
+  const validateAgentValue = (rawValue) => {
+    const trimmed = typeof rawValue === 'string' ? rawValue.trim() : ''
+    if (trimmed.length === 0 || trimmed.startsWith('-')) {
+      return { ok: false, error: 'Option "--agent" requires a valid agent identifier.' }
+    }
+    const normalized = trimmed.toLowerCase()
+    if (!validAgentIds.includes(normalized)) {
+      return {
+        ok: false,
+        error: `Unknown agent "${trimmed}". Available agents: ${validAgentIds.join(', ')}.`,
+      }
+    }
+    return { ok: true, value: normalized }
+  }
+
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
+    if (arg === '--') {
+      continue
+    }
     if (arg === '--walkthrough') {
-      parsed.walkthrough = true
-    } else if (arg === '--help' || arg === '-h') {
-      parsed.help = true
-    } else if (arg.startsWith('--scenario=')) {
-      parsed.initialScenario = arg.slice('--scenario='.length)
-    } else if (arg === '--scenario' && argv[i + 1] !== undefined) {
-      parsed.initialScenario = argv[i + 1]
+      walkthrough = true
+      continue
+    }
+    if (arg === '--help' || arg === '-h') {
+      help = true
+      continue
+    }
+    if (arg.startsWith('--scenario=')) {
+      const checked = validateScenarioValue(arg.slice('--scenario='.length))
+      if (!checked.ok) return checked
+      initialScenario = checked.value
+      continue
+    }
+    if (arg === '--scenario') {
+      const checked = validateScenarioValue(argv[i + 1])
+      if (!checked.ok) return checked
+      initialScenario = checked.value
       i += 1
-    } else if (arg.startsWith('--agent=')) {
-      parsed.initialAgentId = arg.slice('--agent='.length)
-    } else if (arg === '--agent' && argv[i + 1] !== undefined) {
-      parsed.initialAgentId = argv[i + 1]
+      continue
+    }
+    if (arg.startsWith('--agent=')) {
+      const checked = validateAgentValue(arg.slice('--agent='.length))
+      if (!checked.ok) return checked
+      initialAgentId = checked.value
+      continue
+    }
+    if (arg === '--agent') {
+      const checked = validateAgentValue(argv[i + 1])
+      if (!checked.ok) return checked
+      initialAgentId = checked.value
       i += 1
+      continue
+    }
+    return { ok: false, error: `Unknown argument "${String(arg)}".` }
+  }
+
+  if (walkthrough && initialAgentId !== undefined) {
+    return {
+      ok: false,
+      error:
+        'Conflicting options: "--walkthrough" cannot be combined with "--agent" because walkthrough exercises explicit agent selection from an unselected state.',
     }
   }
-  return parsed
+
+  return {
+    ok: true,
+    walkthrough,
+    initialScenario,
+    initialAgentId,
+    help,
+  }
 }
 
 function checkOutputForLeaks(outputLines, issuedCredentials) {
@@ -617,8 +847,8 @@ function checkOutputForLeaks(outputLines, issuedCredentials) {
  * against a freshly spawned offline governed control-plane child process.
  */
 export async function runHomeStatusCli(argv = process.argv.slice(2), streams = {}) {
-  const args = parseCliArgs(argv)
   const stdout = streams.stdout ?? process.stdout
+  const stderr = streams.stderr ?? process.stderr
   const stdin = streams.stdin ?? process.stdin
 
   const outputLines = []
@@ -627,31 +857,51 @@ export async function runHomeStatusCli(argv = process.argv.slice(2), streams = {
     stdout.write(`${line}\n`)
   }
 
+  const args = parseCliArgs(argv)
+  if (!args.ok) {
+    stderr.write(`Error: ${args.error}\n`)
+    for (const line of USAGE_LINES) {
+      stderr.write(`${line}\n`)
+    }
+    return { exitCode: 2, outputLines }
+  }
+
   if (args.help) {
-    writeLine('Usage: pnpm run demo:home-status [-- [options]]')
-    writeLine('Options:')
-    writeLine(
-      '  --walkthrough        Run scripted walkthrough covering all 9 scenarios over real HTTP',
-    )
-    writeLine('  --scenario <name>    Initial synthetic household scenario (default: closed)')
-    writeLine('  --agent <id>         Pre-select an agent at startup (e.g. home-status)')
-    writeLine('  --help, -h           Show this help message')
+    for (const line of USAGE_LINES) {
+      writeLine(line)
+    }
     return { exitCode: 0, outputLines }
   }
 
-  const serverClient = await createOfflineScenarioServerClient({
-    initialScenario: args.initialScenario,
-  })
+  let signalAborted = false
+  let activeReader = undefined
+  let serverClient = undefined
 
   const onSignal = () => {
-    void serverClient.close().finally(() => {
-      process.exitCode = 0
-    })
+    if (signalAborted) {
+      return
+    }
+    signalAborted = true
+    activeReader?.close()
+    if (typeof stdin.pause === 'function') {
+      stdin.pause()
+    }
+    if (serverClient !== undefined) {
+      void serverClient.close()
+    }
   }
   process.once('SIGINT', onSignal)
   process.once('SIGTERM', onSignal)
 
   try {
+    serverClient = await createOfflineScenarioServerClient({
+      initialScenario: args.initialScenario,
+    })
+
+    if (signalAborted) {
+      return { exitCode: 0, outputLines }
+    }
+
     const session = createInteractiveHomeStatusSession({
       baseUrl: serverClient.baseUrl,
       tokenProvider: () => serverClient.getSessionCredential(),
@@ -675,6 +925,9 @@ export async function runHomeStatusCli(argv = process.argv.slice(2), streams = {
       let httpTurns = 0
 
       for (const step of DEFAULT_WALKTHROUGH_STEPS) {
+        if (signalAborted) {
+          return { exitCode: 0, outputLines }
+        }
         if (step.section !== undefined) {
           writeLine(`--- ${step.section} ---`)
         }
@@ -777,24 +1030,32 @@ export async function runHomeStatusCli(argv = process.argv.slice(2), streams = {
     }
 
     const isTty = Boolean(stdin.isTTY && stdout.isTTY)
-    const reader = isTty
+    activeReader = isTty
       ? createTtyLineReader(stdin, stdout)
       : createPipedLineReader(stdin, writeLine)
 
+    if (signalAborted) {
+      activeReader.close()
+      return { exitCode: 0, outputLines }
+    }
+
     try {
       await runInteractiveRepl(session, {
-        readLine: (prompt) => reader.readLine(prompt),
+        readLine: (prompt) => activeReader.readLine(prompt),
         writeLine,
       })
     } finally {
-      reader.close()
+      activeReader.close()
+      activeReader = undefined
     }
 
     return { exitCode: 0, outputLines }
   } finally {
     process.off('SIGINT', onSignal)
     process.off('SIGTERM', onSignal)
-    await serverClient.close()
+    if (serverClient !== undefined) {
+      await serverClient.close()
+    }
   }
 }
 

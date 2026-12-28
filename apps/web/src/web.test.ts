@@ -828,6 +828,35 @@ describe('@secure-home/web interactive Home Status session & REPL (Issue #38)', 
     expect(exitCmd.shouldExit).toBe(true)
   })
 
+  it('clearly distinguishes autonomous undelegated wire auth from delegated actor attribution in /status, turn output, and /audit', async () => {
+    const { session, getIssuedCredentials } = createSyntheticScenarioRig('closed')
+    expect(session.selectAgent('home-status').ok).toBe(true)
+
+    const switched = await processReplLine(session, '/scenario authz-undelegated')
+    expect(switched.kind).toBe('scenario_selected')
+    expect(switched.lines.join('\n')).toContain('wire_auth=autonomous_undelegated_agent')
+
+    const status = await processReplLine(session, '/status')
+    expect(status.kind).toBe('status')
+    expect(status.lines.join('\n')).toContain('wire_auth=autonomous_undelegated_agent')
+    expect(status.lines.join('\n')).toContain('no delegated actor on wire credential')
+
+    const answer = await processReplLine(session, 'Is my garage closed?')
+    expect(answer.kind).toBe('answer')
+    expect(answer.turn?.sessionMode).toBe('autonomous_undelegated_agent')
+    const answerText = answer.lines.join('\n')
+    expect(answerText).toContain('autonomous/undelegated wire credential')
+    expect(answerText).not.toContain('(for user:homeowner)')
+
+    const audit = await processReplLine(session, '/audit')
+    expect(audit.kind).toBe('audit')
+    expect(audit.lines.join('\n')).toContain(
+      'Delegated Actor:     none on wire credential (autonomous_undelegated_agent',
+    )
+
+    assertZeroLeakage([switched, status, answer, audit], getIssuedCredentials())
+  })
+
   it('enforces Layer 99 pure client boundaries: zero control-plane, HA, OpenFGA, contracts, console.*, or process usage', () => {
     const manifest = JSON.parse(readFileSync(join(WEB_PACKAGE_ROOT, 'package.json'), 'utf8')) as {
       dependencies?: Record<string, string>

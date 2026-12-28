@@ -14,7 +14,8 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { createInterface } from 'node:readline'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   computeExecutionProfileDigest,
   createHomeStatusAgent,
@@ -32,6 +33,10 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '../../../..')
 const CLI_SCRIPT = resolve(REPO_ROOT, 'scripts/run-home-status-cli.mjs')
+const SERVER_DIST_ENTRY = resolve(
+  REPO_ROOT,
+  'services/control-plane/dist/garage-api/offline-scenario-server.js',
+)
 const WEB_DIST_ENTRY = resolve(REPO_ROOT, 'apps/web/dist/index.js')
 
 const RAW_SUBSTRATE_SENTINELS: readonly string[] = Object.freeze([
@@ -352,5 +357,266 @@ describe('Interactive Home Status CLI — Real-Process & Loopback E2E (Issue #38
     const metrics = server.getMetrics()
     expect(metrics.zeroActuationCommands).toBe(true)
     expect(metrics.receivedHaCommandTypes.length).toBeGreaterThan(0)
+  })
+
+  it('exits cleanly with code 0 on SIGTERM while interactive REPL awaits open stdin (zero hang, zero orphan server)', async () => {
+    const startedAt = Date.now()
+    const result = await new Promise<{
+      readonly code: number | null
+      readonly signal: NodeJS.Signals | null
+      readonly stdout: string
+      readonly stderr: string
+      readonly elapsedMs: number
+    }>((resolveRun, rejectRun) => {
+      const child = spawn(process.execPath, [CLI_SCRIPT], {
+        cwd: REPO_ROOT,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env },
+      })
+
+      const outChunks: string[] = []
+      const errChunks: string[] = []
+      let sigtermSent = false
+
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL')
+        rejectRun(new Error('CLI hung after SIGTERM instead of exiting cleanly'))
+      }, 10_000)
+
+      child.stdout.setEncoding('utf8')
+      child.stderr.setEncoding('utf8')
+      child.stdout.on('data', (chunk: string) => {
+        outChunks.push(chunk)
+        if (
+          !sigtermSent &&
+          outChunks.join('').includes('Type /help for commands, /scenarios to inspect scenarios')
+        ) {
+          sigtermSent = true
+          // Intentionally keep child.stdin open to prove SIGTERM tears down readline cleanly.
+          child.kill('SIGTERM')
+        }
+      })
+      child.stderr.on('data', (chunk: string) => errChunks.push(chunk))
+
+      child.once('error', (error) => {
+        clearTimeout(timer)
+        rejectRun(error)
+      })
+      child.once('exit', (code, signal) => {
+        clearTimeout(timer)
+        resolveRun({
+          code,
+          signal,
+          stdout: outChunks.join(''),
+          stderr: errChunks.join(''),
+          elapsedMs: Date.now() - startedAt,
+        })
+      })
+    })
+
+    expect(result.stderr).toBe('')
+    expect(result.code).toBe(0)
+    expect(result.signal).toBeNull()
+    expect(result.elapsedMs).toBeLessThan(8_000)
+  })
+
+  it('rejects null, primitive, array, oversized, and prototype-polluting IPC frames without crashing the server', async () => {
+    const child = spawn(process.execPath, [SERVER_DIST_ENTRY], {
+      cwd: REPO_ROOT,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env },
+    })
+
+    const errChunks: string[] = []
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk: string) => errChunks.push(chunk))
+
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    const lineQueue: string[] = []
+    let lineResolver: ((line: string) => void) | undefined
+    rl.on('line', (line) => {
+      if (lineResolver !== undefined) {
+        const next = lineResolver
+        lineResolver = undefined
+        next(line)
+      } else {
+        lineQueue.push(line)
+      }
+    })
+
+    const nextJsonLine = async (): Promise<Record<string, unknown>> => {
+      const raw =
+        lineQueue.length > 0
+          ? (lineQueue.shift() ?? '')
+          : await new Promise<string>((resolveLine, rejectLine) => {
+              const timer = setTimeout(() => {
+                lineResolver = undefined
+                rejectLine(new Error('Timed out waiting for IPC reply'))
+              }, 5_000)
+              lineResolver = (line) => {
+                clearTimeout(timer)
+                resolveLine(line)
+              }
+            })
+      return JSON.parse(raw) as Record<string, unknown>
+    }
+
+    try {
+      const ready = await nextJsonLine()
+      expect(ready['type']).toBe('ready')
+
+      const oversizedPad = 'x'.repeat(70_000)
+      const hostileFrames = [
+        'null',
+        '[]',
+        '123',
+        '"just-a-string"',
+        'not-json{',
+        '{"id":"proto-1","cmd":"get_metrics","__proto__":{"polluted":true}}',
+        '{"id":"proto-2","cmd":"get_metrics","nested":{"constructor":{"polluted":true}}}',
+        `{"id":"big-1","cmd":"get_metrics","pad":"${oversizedPad}"}`,
+      ]
+
+      for (const frame of hostileFrames) {
+        child.stdin.write(`${frame}\n`)
+        const reply = await nextJsonLine()
+        expect(reply['ok'], `hostile frame must return ok:false (${frame.slice(0, 40)})`).toBe(
+          false,
+        )
+        expect(typeof reply['error']).toBe('string')
+      }
+
+      // Server must still be alive and handle valid commands cleanly after hostile frames.
+      child.stdin.write('{"id":"valid-1","cmd":"get_metrics"}\n')
+      const metricsReply = await nextJsonLine()
+      expect(metricsReply['id']).toBe('valid-1')
+      expect(metricsReply['ok']).toBe(true)
+
+      child.stdin.write('{"id":"bye-1","cmd":"shutdown"}\n')
+      const shutdownReply = await nextJsonLine()
+      expect(shutdownReply['id']).toBe('bye-1')
+      expect(shutdownReply['ok']).toBe(true)
+
+      const exitCode = await new Promise<number | null>((resolveExit) => {
+        child.once('exit', (code) => resolveExit(code))
+      })
+      expect(exitCode).toBe(0)
+      expect(errChunks.join('')).toBe('')
+    } finally {
+      rl.close()
+      if (child.exitCode === null) {
+        child.kill('SIGKILL')
+      }
+    }
+  })
+
+  it('fails fast without 10s IPC stalls or unhandled EPIPE when the child scenario server dies mid-session', () => {
+    const cliUrl = pathToFileURL(CLI_SCRIPT).href
+    const probeScript = [
+      `import { createOfflineScenarioServerClient } from ${JSON.stringify(cliUrl)};`,
+      'const client = await createOfflineScenarioServerClient({ initialScenario: "closed" });',
+      'process.kill(client.pid, "SIGKILL");',
+      'await new Promise((r) => setTimeout(r, 80));',
+      'const t0 = Date.now();',
+      'const errors = [];',
+      'try { await client.scenarioController.selectScenario("open"); } catch (e) { errors.push(String(e.message)); }',
+      'try { await client.getMetrics(); } catch (e) { errors.push(String(e.message)); }',
+      'await client.close();',
+      'const elapsedMs = Date.now() - t0;',
+      'process.stdout.write(JSON.stringify({ elapsedMs, errors }));',
+    ].join('\n')
+
+    const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', probeScript], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      timeout: 10_000,
+    })
+
+    const report = JSON.parse(stdout) as {
+      readonly elapsedMs: number
+      readonly errors: readonly string[]
+    }
+    expect(report.errors).toHaveLength(2)
+    expect(report.errors[0]).toContain('not running')
+    expect(report.errors[1]).toContain('not running')
+    // Must fail fast (well under 2s), NOT stall 10s per call.
+    expect(report.elapsedMs).toBeLessThan(2_000)
+  })
+
+  it('fails closed before spawning the child server on invalid CLI arguments, missing/flag-like values, unknown scenarios, and conflicting flags', async () => {
+    const invalidCases: ReadonlyArray<{
+      readonly label: string
+      readonly argv: readonly string[]
+      readonly expectedStderr: string
+    }> = [
+      { label: 'unknown flag', argv: ['--bogus'], expectedStderr: 'Unknown argument "--bogus"' },
+      {
+        label: 'missing --scenario value',
+        argv: ['--scenario'],
+        expectedStderr: 'requires a valid scenario name',
+      },
+      {
+        label: 'flag-like --scenario value',
+        argv: ['--scenario', '--walkthrough'],
+        expectedStderr: 'requires a valid scenario name',
+      },
+      {
+        label: 'unknown --scenario value',
+        argv: ['--scenario', 'nonexistent'],
+        expectedStderr: 'Unknown scenario "nonexistent"',
+      },
+      {
+        label: 'missing --agent value',
+        argv: ['--agent'],
+        expectedStderr: 'requires a valid agent identifier',
+      },
+      {
+        label: 'unknown --agent value',
+        argv: ['--agent', 'rogue'],
+        expectedStderr: 'Unknown agent "rogue"',
+      },
+      {
+        label: 'conflicting --walkthrough + --agent',
+        argv: ['--walkthrough', '--agent', 'home-status'],
+        expectedStderr: 'Conflicting options',
+      },
+    ]
+
+    for (const c of invalidCases) {
+      const t0 = Date.now()
+      const res = await runCliProcess(c.argv)
+      const elapsedMs = Date.now() - t0
+      expect(res.code, c.label).toBe(2)
+      expect(res.stdout, c.label).toBe('')
+      expect(res.stderr, c.label).toContain(c.expectedStderr)
+      expect(res.stderr, c.label).toContain('Usage:')
+      expect(elapsedMs, `${c.label} should fail before spawning child`).toBeLessThan(3_000)
+    }
+
+    // Standalone "--" pass-through separator emitted by pnpm must still be accepted.
+    const helpRes = await runCliProcess(['--', '--help'])
+    expect(helpRes.code).toBe(0)
+    expect(helpRes.stderr).toBe('')
+    expect(helpRes.stdout).toContain('Usage: pnpm run demo:home-status')
+  })
+
+  it('keeps @secure-home/web and offline-scenario-server 15-entry scenario catalogs in exact parity', () => {
+    const webUrl = pathToFileURL(WEB_DIST_ENTRY).href
+    const stdout = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import { INTERACTIVE_SCENARIO_CATALOG } from ${JSON.stringify(webUrl)}; process.stdout.write(JSON.stringify(INTERACTIVE_SCENARIO_CATALOG));`,
+      ],
+      {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      },
+    )
+
+    const webCatalog = JSON.parse(stdout) as unknown
+    expect(OFFLINE_SCENARIO_CATALOG).toHaveLength(15)
+    expect(webCatalog).toEqual(OFFLINE_SCENARIO_CATALOG)
   })
 })

@@ -368,6 +368,15 @@ async function pushAndWait(
   await waiter
 }
 
+const MAX_CORRELATION_READ_ENTRIES = 1_000
+const MAX_IPC_LINE_BYTES = 65_536
+const MAX_IPC_DEPTH = 16
+const FORBIDDEN_IPC_PROTOTYPE_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+])
+
 /**
  * Per-correlation substrate read counter delegating to
  * `CountingGarageDoorSubstrateReader` so `getAuditSummary(correlationId)`
@@ -414,9 +423,22 @@ class CorrelatedGarageDoorSubstrateReader implements GarageDoorSubstrateReader {
 
   #recordReadForActiveCorrelation(): void {
     const corrId = this.#contextStore?.get()?.correlationId
-    if (corrId !== undefined) {
-      this.#readsByCorrelation.set(corrId, (this.#readsByCorrelation.get(corrId) ?? 0) + 1)
+    if (corrId === undefined) {
+      return
     }
+    const existing = this.#readsByCorrelation.get(corrId)
+    if (existing !== undefined) {
+      this.#readsByCorrelation.set(corrId, existing + 1)
+      return
+    }
+    while (this.#readsByCorrelation.size >= MAX_CORRELATION_READ_ENTRIES) {
+      const oldest = this.#readsByCorrelation.keys().next().value
+      if (oldest === undefined) {
+        break
+      }
+      this.#readsByCorrelation.delete(oldest)
+    }
+    this.#readsByCorrelation.set(corrId, 1)
   }
 }
 
@@ -848,10 +870,60 @@ export async function startOfflineScenarioServer(
 }
 
 interface IpcRequestEnvelope {
-  readonly id?: string
-  readonly cmd?: string
-  readonly scenarioId?: string
-  readonly correlationId?: string
+  readonly id?: unknown
+  readonly cmd?: unknown
+  readonly scenarioId?: unknown
+  readonly correlationId?: unknown
+}
+
+function containsForbiddenIpcPrototypeKey(value: unknown, depth = 0): boolean {
+  if (depth > MAX_IPC_DEPTH) {
+    return true
+  }
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (containsForbiddenIpcPrototypeKey(item, depth + 1)) {
+        return true
+      }
+    }
+    return false
+  }
+  const record = value as Record<string, unknown>
+  for (const key of Object.getOwnPropertyNames(record)) {
+    if (FORBIDDEN_IPC_PROTOTYPE_KEYS.has(key)) {
+      return true
+    }
+    if (containsForbiddenIpcPrototypeKey(record[key], depth + 1)) {
+      return true
+    }
+  }
+  return false
+}
+
+function parseSafeIpcRequest(
+  rawLine: string,
+):
+  | { readonly ok: true; readonly envelope: IpcRequestEnvelope }
+  | { readonly ok: false; readonly error: string } {
+  if (Buffer.byteLength(rawLine, 'utf8') > MAX_IPC_LINE_BYTES) {
+    return { ok: false, error: 'IPC command exceeds maximum permitted size.' }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawLine)
+  } catch {
+    return { ok: false, error: 'Malformed JSON IPC command.' }
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, error: 'Malformed JSON IPC command.' }
+  }
+  if (containsForbiddenIpcPrototypeKey(parsed)) {
+    return { ok: false, error: 'IPC command contains forbidden prototype keys.' }
+  }
+  return { ok: true, envelope: parsed as IpcRequestEnvelope }
 }
 
 function writeJsonLine(payload: unknown): void {
@@ -876,13 +948,13 @@ async function runStdioIpcServer(): Promise<void> {
   const initialScenarioId = parseInitialScenarioArg(process.argv.slice(2))
   const server = await startOfflineScenarioServer({ initialScenarioId })
 
-  let shuttingDown = false
-  const shutdown = async (reason: string): Promise<void> => {
-    if (shuttingDown) {
-      return
+  let shutdownPromise: Promise<void> | undefined
+  const shutdown = (reason: string): Promise<void> => {
+    if (shutdownPromise !== undefined) {
+      return shutdownPromise
     }
-    shuttingDown = true
-    await server.close(reason)
+    shutdownPromise = server.close(reason)
+    return shutdownPromise
   }
 
   const rl = createInterface({
@@ -915,14 +987,13 @@ async function runStdioIpcServer(): Promise<void> {
         continue
       }
 
-      let req: IpcRequestEnvelope
-      try {
-        req = JSON.parse(trimmed) as IpcRequestEnvelope
-      } catch {
-        writeJsonLine({ id: undefined, ok: false, error: 'Malformed JSON IPC command.' })
+      const parsed = parseSafeIpcRequest(trimmed)
+      if (!parsed.ok) {
+        writeJsonLine({ id: undefined, ok: false, error: parsed.error })
         continue
       }
 
+      const req = parsed.envelope
       const id = typeof req.id === 'string' ? req.id : undefined
       try {
         switch (req.cmd) {

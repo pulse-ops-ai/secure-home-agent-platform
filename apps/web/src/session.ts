@@ -280,6 +280,7 @@ export interface InteractiveTurnRecord {
   readonly turnNumber: number
   readonly agentId: string
   readonly scenarioId: string
+  readonly sessionMode: InteractiveSessionMode
   readonly question: string
   readonly outcomeKind: HomeStatusAgentResult['kind']
   readonly confirmedClosed: boolean
@@ -606,6 +607,7 @@ export class InteractiveHomeStatusSession {
       turnNumber: this.#history.length + 1,
       agentId: this.#selectedAgent.id,
       scenarioId: scenario.scenarioId,
+      sessionMode: scenario.sessionMode,
       question: trimmed,
       outcomeKind: result.kind,
       confirmedClosed: result.confirmedClosed,

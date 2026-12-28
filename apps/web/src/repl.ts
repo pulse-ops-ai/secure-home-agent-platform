@@ -122,12 +122,16 @@ export function formatSessionStatusLines(status: InteractiveSessionStatus): read
   const doorList = status.scenario.doors
     .map((door) => `${door.displayName} (${door.doorId})`)
     .join(', ')
+  const sessionSummary =
+    status.scenario.sessionMode === 'autonomous_undelegated_agent'
+      ? `wire_auth=autonomous_undelegated_agent (no delegated actor on wire credential; local run context actor=${status.scenario.delegatedActorSub})`
+      : `actor=${status.scenario.delegatedActorSub} | mode=${status.scenario.sessionMode}`
 
   return Object.freeze([
     'Session status:',
     `  Agent:     ${agentSummary}`,
     `  Scenario:  ${status.scenario.scenarioId} — ${status.scenario.title}`,
-    `  Session:   actor=${status.scenario.delegatedActorSub} | mode=${status.scenario.sessionMode}`,
+    `  Session:   ${sessionSummary}`,
     `  Doors:     ${doorList}`,
     `  Turns:     ${String(status.turnCount)}`,
   ])
@@ -150,10 +154,14 @@ export function formatTurnLines(turn: InteractiveTurnRecord): readonly string[] 
 
   const resourceLabel = turn.evidence.authorizedResourceId ?? 'none'
   const actorLabel = turn.evidence.delegatedActorSub ?? 'none'
+  const principalAttribution =
+    turn.sessionMode === 'autonomous_undelegated_agent'
+      ? `principal=${turn.evidence.principalSub} (autonomous/undelegated wire credential; local run context actor=${actorLabel})`
+      : `principal=${turn.evidence.principalSub} (for ${actorLabel})`
   const auditParts: string[] = [
     `run=${turn.evidence.runId}`,
     `corr=${turn.evidence.correlationId}`,
-    `principal=${turn.evidence.principalSub} (for ${actorLabel})`,
+    principalAttribution,
     `resource=${resourceLabel}`,
   ]
   if (turn.auditSummary !== undefined) {
@@ -173,6 +181,10 @@ export function formatAuditLines(turn: InteractiveTurnRecord | undefined): reado
   }
 
   const e = turn.evidence
+  const delegatedActorLine =
+    turn.sessionMode === 'autonomous_undelegated_agent'
+      ? `none on wire credential (autonomous_undelegated_agent; local run context actor=${e.delegatedActorSub ?? 'none'})`
+      : (e.delegatedActorSub ?? 'none')
   const lines: string[] = [
     `Last turn (#${String(turn.turnNumber)}) sanitized audit & run evidence:`,
     `  Scenario:            ${turn.scenarioId}`,
@@ -182,7 +194,7 @@ export function formatAuditLines(turn: InteractiveTurnRecord | undefined): reado
     `  Profile:             ${e.profileName}@${e.profileVersion}`,
     `  Profile Digest:      ${e.profileDigest}`,
     `  Principal:           ${e.principalSub}`,
-    `  Delegated Actor:     ${e.delegatedActorSub ?? 'none'}`,
+    `  Delegated Actor:     ${delegatedActorLine}`,
     `  Correlation ID:      ${e.correlationId}`,
     `  Request ID:          ${e.requestId ?? 'none'}`,
     `  Authorized Resource: ${e.authorizedResourceId ?? 'none'}`,
@@ -322,12 +334,16 @@ export async function processReplLine(
         const doorList = switched.scenario.doors
           .map((door) => `${door.displayName} (${door.doorId})`)
           .join(', ')
+        const sessionLabel =
+          switched.scenario.sessionMode === 'autonomous_undelegated_agent'
+            ? 'wire_auth=autonomous_undelegated_agent (no delegated actor on wire credential)'
+            : `actor=${switched.scenario.delegatedActorSub} (${switched.scenario.sessionMode})`
         return Object.freeze({
           kind: 'scenario_selected' as const,
           lines: Object.freeze([
             `Switched scenario -> ${switched.scenario.scenarioId} (${switched.scenario.title})`,
             `  ${switched.scenario.description}`,
-            `  Session: actor=${switched.scenario.delegatedActorSub} (${switched.scenario.sessionMode}) | Doors: ${doorList}`,
+            `  Session: ${sessionLabel} | Doors: ${doorList}`,
           ]),
           shouldExit: false,
         })
