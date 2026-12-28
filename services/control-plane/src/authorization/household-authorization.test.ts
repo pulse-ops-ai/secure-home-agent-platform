@@ -1211,6 +1211,80 @@ condition not_expired(requested_at: timestamp, expires_at: timestamp) {
     )
     expect(unclassified.verdict).toBe('deny')
     expect(unclassified.reason_code).toBe('unclassified_capability')
+
+    // Solar energy telemetry read (`household.energy.solar.read` / `capability:energy_telemetry`)
+    adapter.addTuple({
+      user: fgaHomeRef('home:primary'),
+      relation: 'parent_home',
+      object: fgaAreaRef('area:energy'),
+    })
+    adapter.addTuple({
+      user: fgaAreaRef('area:energy'),
+      relation: 'parent_area',
+      object: fgaDeviceRef('energy:solar-main'),
+    })
+    adapter.addTuple({
+      user: fgaCapabilityClassRef('capability:energy_telemetry'),
+      relation: 'capability_class',
+      object: fgaDeviceRef('energy:solar-main'),
+    })
+    adapter.addTuple({
+      user: fgaAgentRef('agent:home-status'),
+      relation: 'can_invoke_read',
+      object: fgaCapabilityClassRef('capability:energy_telemetry'),
+    })
+    const solarResource = {
+      kind: 'device' as const,
+      id: 'energy:solar-main',
+      home_id: 'home:primary',
+      area_id: 'area:energy',
+      capability_class: 'capability:energy_telemetry' as const,
+      sensitivity: 'non-sensitive' as const,
+    }
+    expect(
+      isHouseholdAuthorizationPermit(
+        await adapter.authorize(
+          createHouseholdAuthorizationRequest({
+            principal: FIXTURE_PRINCIPALS.homeowner,
+            action: 'household.energy.solar.read',
+            resource: solarResource,
+          }),
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      isHouseholdAuthorizationPermit(
+        await adapter.authorize(
+          createHouseholdAuthorizationRequest({
+            principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
+            action: 'household.energy.solar.read',
+            resource: solarResource,
+          }),
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      (
+        await adapter.authorize(
+          createHouseholdAuthorizationRequest({
+            principal: FIXTURE_PRINCIPALS.neighbor,
+            action: 'household.energy.solar.read',
+            resource: solarResource,
+          }),
+        )
+      ).verdict,
+    ).toBe('deny')
+    expect(
+      (
+        await adapter.authorize(
+          createHouseholdAuthorizationRequest({
+            principal: FIXTURE_PRINCIPALS.agentDelegatedToNeighbor,
+            action: 'household.energy.solar.read',
+            resource: solarResource,
+          }),
+        )
+      ).verdict,
+    ).toBe('deny')
   })
 
   it('represents indeterminate PDP unavailability and model-version mismatch distinctly, fails closed, and performs zero decision caching', async () => {

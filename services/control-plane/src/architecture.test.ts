@@ -1,9 +1,10 @@
-import { readFileSync, readdirSync } from 'node:fs'
+import { type Dirent, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
 import { parseControlPlaneConfig } from './config/index.js'
+import { UnconfiguredEnergyTelemetryBoundary } from './energy-api/index.js'
 import { UnconfiguredHouseholdStateBoundary } from './household-state/index.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -11,6 +12,7 @@ const packageRoot = resolve(here, '..')
 const repoRoot = resolve(packageRoot, '..', '..')
 const srcRoot = join(packageRoot, 'src')
 const haSrcRoot = join(srcRoot, 'home-assistant')
+const gridwiseSrcRoot = join(srcRoot, 'gridwise')
 
 function productionFiles(rootDir = srcRoot): readonly string[] {
   const files: string[] = []
@@ -162,5 +164,112 @@ describe('control-plane architectural boundaries (issue #26 & issue #29)', () =>
       correlationId: 'corr-arch-check',
     })
     expect(outcome.outcome).toBe('unavailable')
+
+    const energyBoundary = new UnconfiguredEnergyTelemetryBoundary()
+    expect(energyBoundary.boundaryStatus()).toMatchObject({
+      configured: false,
+      mode: 'unconfigured_placeholder',
+    })
+    const solarOutcome = await energyBoundary.readSolarGenerationState({
+      kind: 'device',
+      id: 'energy:solar-main',
+      sensitivity: 'non-sensitive',
+      home_id: 'home:primary',
+      capability_class: 'capability:energy_telemetry',
+    })
+    expect(solarOutcome.outcome).toBe('unavailable')
+  })
+
+  it('isolates Gridwise read-only telemetry strictly inside src/gridwise/ with zero write/actuation verbs or paths', () => {
+    const gridwiseFiles = productionFiles(gridwiseSrcRoot)
+    expect(gridwiseFiles.length).toBeGreaterThanOrEqual(4)
+
+    for (const file of gridwiseFiles) {
+      const code = stripComments(readFileSync(file, 'utf8'))
+      const rel = relative(srcRoot, file).replace(/\\/g, '/')
+      for (const forbidden of [
+        '/actions',
+        '/preferences',
+        "'POST'",
+        '"POST"',
+        "'PUT'",
+        '"PUT"',
+        "'DELETE'",
+        '"DELETE"',
+        "'PATCH'",
+        '"PATCH"',
+      ]) {
+        expect(
+          code.includes(forbidden),
+          `${rel} must not contain write/actuation path or HTTP verb ${forbidden}`,
+        ).toBe(false)
+      }
+      expect(/\bprocess\.env\b/.test(code), `${rel} must not read ambient process.env`).toBe(false)
+    }
+
+    // Outside src/gridwise/, no production file in control-plane imports internal gridwise client/credential modules directly.
+    for (const file of productionFiles()) {
+      const rel = relative(srcRoot, file).replace(/\\/g, '/')
+      if (rel.startsWith('gridwise/')) {
+        continue
+      }
+      const code = stripComments(readFileSync(file, 'utf8'))
+      expect(
+        /gridwise\/(?:client|credential|normalizer)/.test(code),
+        `${rel} must import gridwise only through src/gridwise/index.js`,
+      ).toBe(false)
+      expect(
+        code.includes('/status/current'),
+        `${rel} must not hardcode Gridwise upstream endpoint /status/current outside src/gridwise/`,
+      ).toBe(false)
+    }
+
+    // Ensure no production source file in packages/, apps/, or agents/ references gridwise.
+    const collectSrcDirs = (dir: string, depth = 0): string[] => {
+      if (depth > 4) return []
+      let entries: Dirent[]
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return []
+      }
+      const found: string[] = []
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue
+        if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name.startsWith('.')) {
+          continue
+        }
+        const childPath = join(dir, entry.name)
+        if (entry.name === 'src') {
+          found.push(childPath)
+        } else {
+          found.push(...collectSrcDirs(childPath, depth + 1))
+        }
+      }
+      return found
+    }
+
+    for (const group of ['packages', 'apps', 'agents']) {
+      const srcDirs = collectSrcDirs(join(repoRoot, group))
+      expect(srcDirs.length, `${group}/ should have at least one src/ directory`).toBeGreaterThan(0)
+      for (const memberSrc of srcDirs) {
+        let entries: Dirent[]
+        try {
+          entries = readdirSync(memberSrc, { recursive: true, withFileTypes: true })
+        } catch {
+          continue
+        }
+        for (const entry of entries) {
+          if (!entry.isFile() || !entry.name.endsWith('.ts')) continue
+          if (entry.name.endsWith('.test.ts') || entry.name.endsWith('.spec.ts')) continue
+          const fullPath = join(entry.parentPath, entry.name)
+          const code = stripComments(readFileSync(fullPath, 'utf8'))
+          expect(
+            /\bgridwise\b/i.test(code),
+            `${relative(repoRoot, fullPath)} must not reference gridwise`,
+          ).toBe(false)
+        }
+      }
+    }
   })
 })

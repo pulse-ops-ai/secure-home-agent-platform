@@ -50,6 +50,12 @@ const RAW_SUBSTRATE_SENTINELS: readonly string[] = Object.freeze([
   'cover.ambiguous_garage_b',
   'lock.front_door',
   'camera.front_porch',
+  'energy.solar_generation_w',
+  'home_w',
+  'battery_w',
+  'soc_pct',
+  'reserve_pct',
+  'grid_export',
 ])
 
 const activeServers: RunningOfflineScenarioServer[] = []
@@ -125,7 +131,11 @@ function runCliProcess(
 function assertCleanCliOutput(stdout: string, ignoreUserPromptLines = false): void {
   const lines = stdout
     .split('\n')
-    .filter((line) => !ignoreUserPromptLines || !line.includes('] > Check cover.'))
+    .filter(
+      (line) =>
+        !ignoreUserPromptLines ||
+        (!line.includes('] > Check cover.') && !line.includes('] > Check energy.')),
+    )
   const filtered = lines.join('\n')
 
   for (const sentinel of RAW_SUBSTRATE_SENTINELS) {
@@ -149,6 +159,7 @@ describe('Interactive Home Status CLI — Real-Process & Loopback E2E (Issue #38
 
     expect(result.stdout).toContain('Status: PASS')
     expect(result.stdout).toContain('ZeroActuationHA=true')
+    expect(result.stdout).toContain('ZeroActuationGridwise=true')
     expect(result.stdout).toContain('ZeroLeakage=true')
 
     // Verify all 9 primary scenarios plus refusal & audit buffering markers appeared.
@@ -170,6 +181,78 @@ describe('Interactive Home Status CLI — Real-Process & Loopback E2E (Issue #38
     expect(result.stdout).toContain('raw device-substrate entity identifiers are not accepted')
 
     assertCleanCliOutput(result.stdout, true)
+  })
+
+  it('executes the real-process --solar-walkthrough covering garage + all solar scenarios over loopback HTTP with zero leaks and zero actuation', async () => {
+    const result = await runCliProcess(['--solar-walkthrough'])
+
+    expect(result.stderr).toBe('')
+    expect(result.code).toBe(0)
+    expect(result.signal).toBeNull()
+
+    expect(result.stdout).toContain('Status: PASS')
+    expect(result.stdout).toContain('ZeroActuationHA=true')
+    expect(result.stdout).toContain('ZeroActuationGridwise=true')
+    expect(result.stdout).toContain('ZeroLeakage=true')
+    expect(result.stdout).toContain('v1.1.0')
+
+    // Garage door + all solar generation outcomes in the exact same session
+    expect(result.stdout).toContain('Yes, the Main Garage Door is closed')
+    expect(result.stdout).toContain('4,250 W')
+    expect(result.stdout).toContain('4.25 kW')
+    expect(result.stdout).toContain('0 W (0 kW)')
+    expect(result.stdout).toContain(
+      'Outcome: solar_unknown | confirmedClosed=false | scenario=solar-missing',
+    )
+    expect(result.stdout).toContain(
+      'Outcome: solar_stale | confirmedClosed=false | scenario=solar-stale',
+    )
+    expect(result.stdout).toContain('freshness.stale')
+    expect(result.stdout).toContain(
+      'Outcome: solar_unknown | confirmedClosed=false | scenario=solar-future-skew',
+    )
+    expect(result.stdout).toContain(
+      'Outcome: solar_unavailable | confirmedClosed=false | scenario=solar-unavailable',
+    )
+    expect(result.stdout).toContain(
+      'Outcome: unauthorized | confirmedClosed=false | scenario=solar-authz-denied',
+    )
+    expect(result.stdout).toContain(
+      'reads=0 | audit=[household.authn.succeeded -> household.authz.decided]',
+    )
+    expect(result.stdout).toContain(
+      'Outcome: solar_unavailable | confirmedClosed=false | scenario=solar-malformed',
+    )
+    expect(result.stdout).toContain('Outcome: refused_ungranted')
+
+    assertCleanCliOutput(result.stdout, true)
+  })
+
+  it('answers BOTH "Is my garage closed?" and "How much solar am I generating right now?" in one piped interactive session', async () => {
+    const commands = [
+      '/agent home-status',
+      'Is my garage closed?',
+      'How much solar am I generating right now?',
+      '/scenario solar-zero',
+      'How much solar am I generating right now?',
+      '/scenario solar-missing',
+      'How much solar am I generating right now?',
+      '/quit',
+    ].join('\n')
+
+    const result = await runCliProcess([], `${commands}\n`)
+
+    expect(result.stderr).toBe('')
+    expect(result.code).toBe(0)
+    expect(result.signal).toBeNull()
+    expect(result.stdout).toContain('Yes, the Main Garage Door is closed')
+    expect(result.stdout).toContain('4,250 W (4.25 kW)')
+    expect(result.stdout).toContain('0 W (0 kW)')
+    expect(result.stdout).toContain(
+      'Outcome: solar_unknown | confirmedClosed=false | scenario=solar-missing',
+    )
+
+    assertCleanCliOutput(result.stdout)
   })
 
   it('supports piped interactive sessions with repeated questions, live scenario switches, HA reconnect recovery, and clean /quit', async () => {
@@ -600,7 +683,7 @@ describe('Interactive Home Status CLI — Real-Process & Loopback E2E (Issue #38
     expect(helpRes.stdout).toContain('Usage: pnpm run demo:home-status')
   })
 
-  it('keeps @secure-home/web and offline-scenario-server 15-entry scenario catalogs in exact parity', () => {
+  it('keeps @secure-home/web and offline-scenario-server 23-entry scenario catalogs in exact parity', () => {
     const webUrl = pathToFileURL(WEB_DIST_ENTRY).href
     const stdout = execFileSync(
       process.execPath,
@@ -616,7 +699,7 @@ describe('Interactive Home Status CLI — Real-Process & Loopback E2E (Issue #38
     )
 
     const webCatalog = JSON.parse(stdout) as unknown
-    expect(OFFLINE_SCENARIO_CATALOG).toHaveLength(15)
+    expect(OFFLINE_SCENARIO_CATALOG).toHaveLength(23)
     expect(webCatalog).toEqual(OFFLINE_SCENARIO_CATALOG)
   })
 })

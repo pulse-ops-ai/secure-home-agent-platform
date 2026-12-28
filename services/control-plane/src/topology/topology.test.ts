@@ -704,5 +704,53 @@ describe('household topology schema and validation (issue #30)', () => {
         expect('substrate_entity_id' in ref).toBe(false)
       }
     })
+
+    it('accepts capability:energy_telemetry with non-sensitive floor and projects energy:solar-main cleanly', () => {
+      const solarTopology = parseHouseholdTopology({
+        schema_version: TOPOLOGY_SCHEMA_VERSION,
+        homes: [{ id: 'home:primary', name: 'Primary Home' }],
+        areas: [
+          {
+            id: 'area:energy',
+            home_id: 'home:primary',
+            name: 'Home Energy System',
+            aliases: ['energy', 'solar'],
+          },
+        ],
+        devices: [
+          {
+            id: 'energy:solar-main',
+            home_id: 'home:primary',
+            area_id: 'area:energy',
+            name: 'Main Solar Array',
+            aliases: ['solar', 'solar array'],
+            capability_class: 'capability:energy_telemetry',
+            sensitivity: 'non-sensitive',
+          },
+        ],
+        entities: [
+          {
+            id: 'entity:solar-main-generation',
+            home_id: 'home:primary',
+            area_id: 'area:energy',
+            device_id: 'energy:solar-main',
+            name: 'Main Solar Array Generation',
+            aliases: ['solar generation'],
+            capability_class: 'capability:energy_telemetry',
+            sensitivity: 'non-sensitive',
+            substrate_entity_id: 'energy.solar_generation_w',
+            role: 'primary',
+            priority: 0,
+          },
+        ],
+      })
+
+      const solarDevice = solarTopology.devices.find((d) => d.id === 'energy:solar-main')
+      expect(solarDevice).toBeDefined()
+      const ref = toHouseholdResourceRef(solarDevice!)
+      expect(HouseholdResourceRef.parse(ref)).toEqual(ref)
+      expect(ref.capability_class).toBe('capability:energy_telemetry')
+      expect(ref.sensitivity).toBe('non-sensitive')
+    })
   })
 })

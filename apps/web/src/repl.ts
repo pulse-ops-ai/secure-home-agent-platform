@@ -66,9 +66,12 @@ export function formatHelpLines(): readonly string[] {
     '  Is my garage closed?',
     '  Is my garage open?',
     '  What is the garage door status?',
+    '  How much solar am I generating right now?',
+    '  What is my current solar generation?',
     '  Is the left garage door closed?    (in multi-door scenario)',
     '  Is the right garage door open?     (in multi-door scenario)',
     '  Open the garage door               (refused: read-only profile)',
+    '  Export my battery                  (refused: read-only profile)',
   ])
 }
 
@@ -80,13 +83,20 @@ export function formatWelcomeLines(status: InteractiveSessionStatus): readonly s
   const doorNames = status.scenario.doors
     .map((door) => `${door.displayName} [${door.doorId}]`)
     .join(', ')
+  const solarMeters = status.scenario.solarMeters ?? []
+  const solarNames = solarMeters
+    .map((meter) => `${meter.displayName} [${meter.meterId}]`)
+    .join(', ')
+  const activeVersion =
+    status.selectedAgent?.profileVersion ?? (solarMeters.length > 0 ? '1.1.0' : '1.0.0')
 
   return Object.freeze([
     '=== Secure Home — Interactive Local Home Status CLI (Offline Governed Demo) ===',
-    'Path: @secure-home/web -> HomeStatusAgent (R0 v1.0.0) -> @secure-home/agent-sdk -> loopback HTTP -> control-plane',
+    `Path: @secure-home/web -> HomeStatusAgent (R0 v${activeVersion}) -> @secure-home/agent-sdk -> loopback HTTP -> control-plane`,
     agentLine,
     `Active scenario: ${status.scenario.scenarioId} — ${status.scenario.title}`,
     `Configured doors: ${doorNames}`,
+    ...(solarNames.length > 0 ? [`Configured solar meters: ${solarNames}`] : []),
     'Type /help for commands, /scenarios to inspect scenarios, or /quit to exit.',
   ])
 }
@@ -122,6 +132,9 @@ export function formatSessionStatusLines(status: InteractiveSessionStatus): read
   const doorList = status.scenario.doors
     .map((door) => `${door.displayName} (${door.doorId})`)
     .join(', ')
+  const solarList = (status.scenario.solarMeters ?? [])
+    .map((meter) => `${meter.displayName} (${meter.meterId})`)
+    .join(', ')
   const sessionSummary =
     status.scenario.sessionMode === 'autonomous_undelegated_agent'
       ? `wire_auth=autonomous_undelegated_agent (no delegated actor on wire credential; local run context actor=${status.scenario.delegatedActorSub})`
@@ -133,6 +146,7 @@ export function formatSessionStatusLines(status: InteractiveSessionStatus): read
     `  Scenario:  ${status.scenario.scenarioId} — ${status.scenario.title}`,
     `  Session:   ${sessionSummary}`,
     `  Doors:     ${doorList}`,
+    ...(solarList.length > 0 ? [`  Solar:     ${solarList}`] : []),
     `  Turns:     ${String(status.turnCount)}`,
   ])
 }
@@ -334,6 +348,9 @@ export async function processReplLine(
         const doorList = switched.scenario.doors
           .map((door) => `${door.displayName} (${door.doorId})`)
           .join(', ')
+        const solarList = (switched.scenario.solarMeters ?? [])
+          .map((meter) => `${meter.displayName} (${meter.meterId})`)
+          .join(', ')
         const sessionLabel =
           switched.scenario.sessionMode === 'autonomous_undelegated_agent'
             ? 'wire_auth=autonomous_undelegated_agent (no delegated actor on wire credential)'
@@ -343,7 +360,7 @@ export async function processReplLine(
           lines: Object.freeze([
             `Switched scenario -> ${switched.scenario.scenarioId} (${switched.scenario.title})`,
             `  ${switched.scenario.description}`,
-            `  Session: ${sessionLabel} | Doors: ${doorList}`,
+            `  Session: ${sessionLabel} | Doors: ${doorList}${solarList.length > 0 ? ` | Solar: ${solarList}` : ''}`,
           ]),
           shouldExit: false,
         })

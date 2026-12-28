@@ -48,6 +48,14 @@ import {
   RESPONSE_ENVELOPE_VERSION,
   ResourceResponse,
   ResponseEnvelopeContract,
+  SOLAR_GENERATION_RESPONSE_ID,
+  SOLAR_GENERATION_RESPONSE_VERSION,
+  SOLAR_GENERATION_STATE_ID,
+  SOLAR_GENERATION_STATE_VERSION,
+  SolarGenerationKnownValue,
+  SolarGenerationStateContract,
+  SolarGenerationStateOutcome,
+  SolarGenerationStateResourceResponse,
   StateFreshness,
   UNAVAILABLE_DEPENDENCY_PROBLEM_CODES,
   createHouseholdStateOutcomeSchema,
@@ -56,6 +64,7 @@ import {
   type HouseholdPrincipalT,
   type ProblemCodeT,
   type ProblemDetailsT,
+  type SolarGenerationStateOutcomeT,
 } from './index.js'
 
 const schemasDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../schemas')
@@ -752,6 +761,10 @@ describe('response envelopes, ProblemDetails, and schema meta self-validation (P
       GarageDoorStateResourceResponse,
       GarageDoorStateCollectionResponse,
       ResponseEnvelopeContract,
+      SolarGenerationKnownValue,
+      SolarGenerationStateOutcome,
+      SolarGenerationStateContract,
+      SolarGenerationStateResourceResponse,
     ]
     for (const schema of schemas) {
       const meta = schema.meta()
@@ -796,5 +809,157 @@ describe('response envelopes, ProblemDetails, and schema meta self-validation (P
       },
     })
     expect(parsed.state.outcome).toBe('known')
+  })
+
+  it('validates vendor-neutral solar generation state contracts across all four outcomes and rejects invalid values', () => {
+    const solarResource = {
+      kind: 'device' as const,
+      id: 'energy:solar-main',
+      sensitivity: 'non-sensitive' as const,
+      home_id: 'home:primary',
+      capability_class: 'capability:energy_telemetry',
+    }
+
+    const freshPositive = SolarGenerationStateOutcome.parse({
+      outcome: 'known',
+      resource: solarResource,
+      value: { generation_w: 4250, generation_kw: 4.25, raw_reading_w: 4250 },
+      freshness: {
+        status: 'fresh',
+        observed_at: '2026-08-06T12:00:00Z',
+        received_at: '2026-08-06T12:00:01Z',
+        max_age_seconds: 60,
+      },
+    })
+    const freshStandby = SolarGenerationStateOutcome.parse({
+      outcome: 'known',
+      resource: solarResource,
+      value: { generation_w: 0, generation_kw: 0, raw_reading_w: -12 },
+      freshness: {
+        status: 'fresh',
+        observed_at: '2026-08-06T03:00:00Z',
+        received_at: '2026-08-06T03:00:01Z',
+        max_age_seconds: 60,
+      },
+    })
+    const unknownSolar = SolarGenerationStateOutcome.parse({
+      outcome: 'unknown',
+      resource: solarResource,
+      reason_code: 'sensor_indeterminate',
+      detail: 'Solar generation telemetry was missing or null.',
+      evaluated_at: '2026-08-06T12:00:05Z',
+    })
+    const unavailableSolar = SolarGenerationStateOutcome.parse({
+      outcome: 'unavailable',
+      resource: solarResource,
+      unavailable_dependency: 'energy-telemetry-provider',
+      reason_code: 'dependency_unreachable',
+      detail: 'Energy telemetry provider unreachable.',
+      evaluated_at: '2026-08-06T12:00:05Z',
+    })
+    const ambiguousSolar = SolarGenerationStateOutcome.parse({
+      outcome: 'ambiguous',
+      resource: solarResource,
+      reason_code: 'conflicting_sources',
+      candidate_states: [
+        { generation_w: 4250, generation_kw: 4.25, raw_reading_w: 4250 },
+        { generation_w: 1200, generation_kw: 1.2, raw_reading_w: 1200 },
+      ],
+      detail: 'Conflicting meter readings.',
+      evaluated_at: '2026-08-06T12:00:05Z',
+    })
+
+    const classifySolar = (state: SolarGenerationStateOutcomeT): string => {
+      switch (state.outcome) {
+        case 'known':
+          return `known:${state.value.generation_w}:${state.freshness.status}`
+        case 'unknown':
+          return `unknown:${state.reason_code}`
+        case 'unavailable':
+          return `unavailable:${state.unavailable_dependency}`
+        case 'ambiguous':
+          return `ambiguous:${state.candidate_states.length}`
+      }
+    }
+    expect(classifySolar(freshPositive)).toBe('known:4250:fresh')
+    expect(classifySolar(freshStandby)).toBe('known:0:fresh')
+    expect(classifySolar(unknownSolar)).toBe('unknown:sensor_indeterminate')
+    expect(classifySolar(unavailableSolar)).toBe('unavailable:energy-telemetry-provider')
+    expect(classifySolar(ambiguousSolar)).toBe('ambiguous:2')
+
+    // Reject negative generation_w / generation_kw, non-finite numbers, extra fields, and duplicate ambiguous readings.
+    expect(
+      SolarGenerationKnownValue.safeParse({
+        generation_w: -12,
+        generation_kw: 0,
+        raw_reading_w: -12,
+      }).success,
+    ).toBe(false)
+    expect(
+      SolarGenerationKnownValue.safeParse({
+        generation_w: 0,
+        generation_kw: -0.01,
+        raw_reading_w: 0,
+      }).success,
+    ).toBe(false)
+    expect(
+      SolarGenerationKnownValue.safeParse({
+        generation_w: Number.NaN,
+        generation_kw: 0,
+        raw_reading_w: 0,
+      }).success,
+    ).toBe(false)
+    expect(
+      SolarGenerationKnownValue.safeParse({
+        generation_w: 4250,
+        generation_kw: 4.25,
+        raw_reading_w: 4250,
+        home_w: 1500,
+      }).success,
+    ).toBe(false)
+    expect(
+      SolarGenerationStateOutcome.safeParse({
+        outcome: 'ambiguous',
+        resource: solarResource,
+        reason_code: 'conflicting_sources',
+        candidate_states: [
+          { generation_w: 4250, generation_kw: 4.25, raw_reading_w: 4250 },
+          { raw_reading_w: 4250, generation_kw: 4.25, generation_w: 4250 },
+        ],
+        detail: 'Duplicate solar readings must fail uniqueItems.',
+        evaluated_at: '2026-08-06T12:00:05Z',
+      }).success,
+    ).toBe(false)
+
+    const contractDoc = SolarGenerationStateContract.parse({
+      contract_id: SOLAR_GENERATION_STATE_ID,
+      contract_version: SOLAR_GENERATION_STATE_VERSION,
+      domain: 'solar_generation',
+      state: freshPositive,
+    })
+    expect(contractDoc.domain).toBe('solar_generation')
+
+    const resourceResp = SolarGenerationStateResourceResponse.parse({
+      kind: 'resource',
+      data: freshPositive,
+      meta: {
+        ...VALID_META,
+        operation_id: 'energy.getSolarGeneration',
+        schema_version: RESPONSE_ENVELOPE_VERSION,
+      },
+    })
+    expect(resourceResp.data.outcome).toBe('known')
+    expect(SOLAR_GENERATION_RESPONSE_ID).toBe('solar-generation-response')
+    expect(SOLAR_GENERATION_RESPONSE_VERSION).toBe('1.0.0')
+
+    // Published solar schemas must remain strictly vendor-neutral (zero gridwise/tesla tokens).
+    for (const rel of [
+      'solar-generation-state/1.0.0.json',
+      'solar-generation-response/1.0.0.json',
+    ]) {
+      const raw = readFileSync(resolve(schemasDir, rel), 'utf8').toLowerCase()
+      expect(raw, `${rel} must remain vendor-neutral`).not.toContain('gridwise')
+      expect(raw, `${rel} must remain vendor-neutral`).not.toContain('tesla')
+    }
   })
 })

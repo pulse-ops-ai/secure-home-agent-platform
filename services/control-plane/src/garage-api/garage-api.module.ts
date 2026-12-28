@@ -52,6 +52,14 @@ import {
   ConfigModule,
   parseControlPlaneConfig,
 } from '../config/index.js'
+import {
+  ENERGY_API_TOKENS,
+  SolarGenerationApiService,
+  SolarGenerationController,
+  SolarGenerationStateService,
+  UnconfiguredEnergyTelemetryBoundary,
+} from '../energy-api/index.js'
+import { type SolarGenerationSubstrateReader } from '../gridwise/index.js'
 import { HealthController, HealthService } from '../health/index.js'
 import {
   GarageDoorStateService,
@@ -114,6 +122,7 @@ export interface GovernedGarageApiOptions {
   readonly identity: IdentityBoundaryPort | VerifiedIdentityBoundaryOptions
   readonly topology: HouseholdTopology | HouseholdTopologyResolver
   readonly reader: GarageDoorSubstrateReader
+  readonly solarReader?: SolarGenerationSubstrateReader
   readonly authorization: GovernedAuthorizationOption
   readonly audit?: GovernedAuditOptions
   readonly clock?: () => Date
@@ -126,6 +135,7 @@ export interface GovernedGarageApiWiring {
   readonly authorizationPort: HouseholdAuthorizationPort
   readonly openFgaAdapter?: OpenFgaReferenceAuthorizationAdapter
   readonly garageDoorStateService: GarageDoorStateService
+  readonly solarGenerationStateService: SolarGenerationStateService
   readonly householdStateBoundary: TopologyBackedHouseholdStateBoundary
   readonly auditPort: InMemoryAuditPort
   readonly auditSink: HouseholdAuditSink
@@ -253,6 +263,12 @@ export function buildGovernedGarageApiWiring(
     topology: options.topology,
     reader: options.reader,
   })
+  const solarReader: SolarGenerationSubstrateReader =
+    options.solarReader ?? new UnconfiguredEnergyTelemetryBoundary(clock)
+  const solarGenerationStateService = new SolarGenerationStateService({
+    topology: options.topology,
+    reader: solarReader,
+  })
   const householdStateBoundary = new TopologyBackedHouseholdStateBoundary({
     topology: options.topology,
     reader: options.reader,
@@ -263,7 +279,7 @@ export function buildGovernedGarageApiWiring(
 
   const dynamicModule: DynamicModule = {
     module: GarageApiModule,
-    controllers: [GarageDoorController],
+    controllers: [GarageDoorController, SolarGenerationController],
     providers: [
       { provide: CONTROL_PLANE_TOKENS.auditPort, useValue: auditPort },
       ...(primaryAuditSink !== undefined
@@ -282,7 +298,17 @@ export function buildGovernedGarageApiWiring(
       { provide: GARAGE_API_TOKENS.traceRegistry, useValue: traceRegistry },
       { provide: GARAGE_API_TOKENS.auditEventFactory, useValue: auditEventFactory },
       { provide: GARAGE_API_TOKENS.clock, useValue: clock },
+      { provide: SolarGenerationStateService, useValue: solarGenerationStateService },
+      {
+        provide: ENERGY_API_TOKENS.solarGenerationStateService,
+        useValue: solarGenerationStateService,
+      },
+      { provide: ENERGY_API_TOKENS.energyTelemetryBoundary, useValue: solarReader },
+      { provide: ENERGY_API_TOKENS.traceRegistry, useValue: traceRegistry },
+      { provide: ENERGY_API_TOKENS.auditEventFactory, useValue: auditEventFactory },
+      { provide: ENERGY_API_TOKENS.clock, useValue: clock },
       GarageDoorApiService,
+      SolarGenerationApiService,
     ],
     exports: [
       CONTROL_PLANE_TOKENS.auditPort,
@@ -293,6 +319,8 @@ export function buildGovernedGarageApiWiring(
       CONTROL_PLANE_TOKENS.householdStateBoundary,
       GarageDoorStateService,
       GarageDoorApiService,
+      SolarGenerationStateService,
+      SolarGenerationApiService,
     ],
   }
 
@@ -302,6 +330,7 @@ export function buildGovernedGarageApiWiring(
     authorizationPort,
     ...(openFgaAdapter !== undefined ? { openFgaAdapter } : {}),
     garageDoorStateService,
+    solarGenerationStateService,
     householdStateBoundary,
     auditPort,
     auditSink,
@@ -387,6 +416,7 @@ export interface GovernedControlPlaneRuntime {
   readonly authorizationPort: HouseholdAuthorizationPort
   readonly openFgaAdapter?: OpenFgaReferenceAuthorizationAdapter
   readonly garageDoorStateService: GarageDoorStateService
+  readonly solarGenerationStateService: SolarGenerationStateService
   readonly householdStateBoundary: TopologyBackedHouseholdStateBoundary
   readonly auditSink: HouseholdAuditSink
   readonly bufferedAuditSink?: BufferedHouseholdAuditSink
@@ -443,6 +473,7 @@ export async function createGovernedControlPlaneApp(
     identity: options.identity,
     topology: options.topology,
     reader: options.reader,
+    ...(options.solarReader !== undefined ? { solarReader: options.solarReader } : {}),
     authorization: options.authorization,
     ...(options.audit !== undefined ? { audit: options.audit } : {}),
     ...(options.clock !== undefined ? { clock: options.clock } : {}),
@@ -491,6 +522,7 @@ export async function createGovernedControlPlaneApp(
     authorizationPort: wiring.authorizationPort,
     ...(wiring.openFgaAdapter !== undefined ? { openFgaAdapter: wiring.openFgaAdapter } : {}),
     garageDoorStateService: wiring.garageDoorStateService,
+    solarGenerationStateService: wiring.solarGenerationStateService,
     householdStateBoundary: wiring.householdStateBoundary,
     auditSink: wiring.auditSink,
     ...(wiring.bufferedAuditSink !== undefined

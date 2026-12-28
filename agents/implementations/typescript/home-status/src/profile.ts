@@ -9,7 +9,10 @@
  * image. Live sandboxed execution remains gated on L9/#57, U2/#7, and U4/#9.
  */
 import { createHash } from 'node:crypto'
-import { GARAGE_DOOR_STATE_TOOL_DECLARATION } from '@secure-home/agent-sdk'
+import {
+  GARAGE_DOOR_STATE_TOOL_DECLARATION,
+  SOLAR_GENERATION_STATE_TOOL_DECLARATION,
+} from '@secure-home/agent-sdk'
 import {
   CorrelationId,
   Digest,
@@ -20,18 +23,31 @@ import {
   type ExecutionProfileT,
   type PrincipalSubT,
 } from '@secure-home/contracts'
-import { type HomeStatusProfileGrantValidationResult, type HomeStatusRunEvidence } from './types.js'
+import {
+  type HomeStatusApprovedCapability,
+  type HomeStatusApprovedTool,
+  type HomeStatusProfileGrantValidationResult,
+  type HomeStatusRunEvidence,
+  type HomeStatusSupportedProfileVersion,
+} from './types.js'
 
 export const HOME_STATUS_PROFILE_NAME = 'household-home-status' as const
 export const HOME_STATUS_PROFILE_VERSION = '1.0.0' as const
+export const HOME_STATUS_PROFILE_V1_1_VERSION = '1.1.0' as const
+export const HOME_STATUS_SUPPORTED_PROFILE_VERSIONS: readonly HomeStatusSupportedProfileVersion[] =
+  Object.freeze(['1.0.0', '1.1.0'] as const)
 export const HOME_STATUS_PRINCIPAL_SUB = 'agent:home-status' as const
 export const HOME_STATUS_REQUIRED_TOOL = 'garage.getDoorState' as const
 export const HOME_STATUS_REQUIRED_CAPABILITY = 'household.garage.read' as const
+export const HOME_STATUS_SOLAR_TOOL = 'energy.getSolarGeneration' as const
+export const HOME_STATUS_SOLAR_CAPABILITY = 'household.energy.solar.read' as const
 export const HOME_STATUS_OFFLINE_ADAPTER_ID = 'offline-deterministic-home-status' as const
 
 if (
   GARAGE_DOOR_STATE_TOOL_DECLARATION.operationId !== HOME_STATUS_REQUIRED_TOOL ||
-  GARAGE_DOOR_STATE_TOOL_DECLARATION.capability !== HOME_STATUS_REQUIRED_CAPABILITY
+  GARAGE_DOOR_STATE_TOOL_DECLARATION.capability !== HOME_STATUS_REQUIRED_CAPABILITY ||
+  SOLAR_GENERATION_STATE_TOOL_DECLARATION.operationId !== HOME_STATUS_SOLAR_TOOL ||
+  SOLAR_GENERATION_STATE_TOOL_DECLARATION.capability !== HOME_STATUS_SOLAR_CAPABILITY
 ) {
   throw new Error('Home-status required tool declaration diverged from @secure-home/agent-sdk.')
 }
@@ -43,6 +59,13 @@ if (
  */
 export const HOME_STATUS_OFFLINE_PLACEHOLDER_IMAGE_DIGEST =
   'sha256:0000000000000000000000000000000000000000000000000000000000000037' as const
+
+/**
+ * Distinct offline conformance placeholder image digest pinned in
+ * `profiles/household/home-status/v1.1.0.json`.
+ */
+export const HOME_STATUS_V1_1_OFFLINE_PLACEHOLDER_IMAGE_DIGEST =
+  'sha256:0000000000000000000000000000000000000000000000000000000000000110' as const
 
 /**
  * Canonical bytes of `profiles/household/home-status/v1.0.0.json`.
@@ -93,7 +116,67 @@ export const HOME_STATUS_EXECUTION_PROFILE_RAW_JSON = `{
 }
 `
 
-const APPROVED_HOME_STATUS_TOOLS: ReadonlySet<string> = new Set([HOME_STATUS_REQUIRED_TOOL])
+/**
+ * Canonical bytes of `profiles/household/home-status/v1.1.0.json`.
+ * Tested for exact byte-for-byte parity with the committed profile file.
+ */
+export const HOME_STATUS_EXECUTION_PROFILE_V1_1_RAW_JSON = `{
+  "contract_id": "execution-profile",
+  "contract_version": "1.0.0",
+  "identity": {
+    "name": "household-home-status",
+    "version": "1.1.0"
+  },
+  "runtime": {
+    "image_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000110",
+    "adapter": "offline-deterministic-home-status"
+  },
+  "capability": {
+    "tools": ["garage.getDoorState", "energy.getSolarGeneration"],
+    "mounts": [],
+    "network": {
+      "default": "deny",
+      "granted_destinations": []
+    },
+    "credentials": []
+  },
+  "execution": {
+    "routing_class": "R0",
+    "model_route": "none",
+    "fallback": "refuse"
+  },
+  "limits": {
+    "wall_clock_seconds": 15,
+    "cpu_cores": 0.5,
+    "memory_bytes": 67108864,
+    "pids": 16,
+    "output_bytes": 65536
+  },
+  "principal": {
+    "sub": "agent:home-status",
+    "actor_required": true
+  },
+  "knowledge": {
+    "selection": "home-status-default"
+  },
+  "evidence": {
+    "contract": "evidence-bundle@2.0.0"
+  }
+}
+`
+
+const APPROVED_TOOLS_BY_VERSION: Readonly<
+  Record<HomeStatusSupportedProfileVersion, readonly HomeStatusApprovedTool[]>
+> = Object.freeze({
+  '1.0.0': Object.freeze([HOME_STATUS_REQUIRED_TOOL] as const),
+  '1.1.0': Object.freeze([HOME_STATUS_REQUIRED_TOOL, HOME_STATUS_SOLAR_TOOL] as const),
+})
+
+const CAPABILITY_BY_TOOL: Readonly<Record<HomeStatusApprovedTool, HomeStatusApprovedCapability>> =
+  Object.freeze({
+    'garage.getDoorState': HOME_STATUS_REQUIRED_CAPABILITY,
+    'energy.getSolarGeneration': HOME_STATUS_SOLAR_CAPABILITY,
+  })
 const FORBIDDEN_PROTOTYPE_KEYS: ReadonlySet<string> = new Set([
   '__proto__',
   'constructor',
@@ -200,14 +283,38 @@ const CACHED_HOME_STATUS_PROFILE: ExecutionProfileT = deepFreeze(
   ExecutionProfile.parse(JSON.parse(HOME_STATUS_EXECUTION_PROFILE_RAW_JSON) as unknown),
 )
 
+const CACHED_HOME_STATUS_PROFILE_V1_1: ExecutionProfileT = deepFreeze(
+  ExecutionProfile.parse(JSON.parse(HOME_STATUS_EXECUTION_PROFILE_V1_1_RAW_JSON) as unknown),
+)
+
 /**
  * Loads and returns a fresh, schema-validated, deep-frozen copy of the
- * versioned read-only `household-home-status@1.0.0` execution profile
+ * immutable read-only `household-home-status@1.0.0` execution profile
  * (`profiles/household/home-status/v1.0.0.json`).
  */
 export function loadHomeStatusExecutionProfile(): ExecutionProfileT {
   const cloned: unknown = JSON.parse(HOME_STATUS_EXECUTION_PROFILE_RAW_JSON)
   return deepFreeze(ExecutionProfile.parse(cloned))
+}
+
+/**
+ * Loads and returns a fresh, schema-validated, deep-frozen copy of the
+ * versioned read-only `household-home-status@1.1.0` execution profile
+ * (`profiles/household/home-status/v1.1.0.json`), granting strictly
+ * `garage.getDoorState` and `energy.getSolarGeneration`.
+ */
+export function loadHomeStatusExecutionProfileV1_1(): ExecutionProfileT {
+  const cloned: unknown = JSON.parse(HOME_STATUS_EXECUTION_PROFILE_V1_1_RAW_JSON)
+  return deepFreeze(ExecutionProfile.parse(cloned))
+}
+
+/** Loads a supported versioned execution profile (`1.0.0` or `1.1.0`). */
+export function loadHomeStatusExecutionProfileByVersion(
+  version: HomeStatusSupportedProfileVersion,
+): ExecutionProfileT {
+  return version === '1.1.0'
+    ? loadHomeStatusExecutionProfileV1_1()
+    : loadHomeStatusExecutionProfile()
 }
 
 /**
@@ -285,9 +392,13 @@ export function validateHomeStatusProfileGrant(
     )
   }
 
-  if (value.identity.version !== HOME_STATUS_PROFILE_VERSION) {
+  const isSupportedVersion =
+    value.identity.version === HOME_STATUS_PROFILE_VERSION ||
+    value.identity.version === HOME_STATUS_PROFILE_V1_1_VERSION
+
+  if (!isSupportedVersion) {
     reasons.push(
-      `Profile identity.version must be "${HOME_STATUS_PROFILE_VERSION}" (got "${value.identity.version}").`,
+      `Profile identity.version must be one of ${HOME_STATUS_SUPPORTED_PROFILE_VERSIONS.join(', ')} (got "${value.identity.version}").`,
     )
   }
 
@@ -325,18 +436,25 @@ export function validateHomeStatusProfileGrant(
     reasons.push('Profile runtime.adapter must remain distinct from principal.sub.')
   }
 
+  const expectedToolsForVersion: readonly HomeStatusApprovedTool[] = isSupportedVersion
+    ? APPROVED_TOOLS_BY_VERSION[value.identity.version as HomeStatusSupportedProfileVersion]
+    : APPROVED_TOOLS_BY_VERSION['1.0.0']
+  const approvedToolSet = new Set<string>(expectedToolsForVersion)
+
   const uniqueTools = new Set(value.capability.tools)
-  if (!uniqueTools.has(HOME_STATUS_REQUIRED_TOOL)) {
-    reasons.push(
-      `Profile capability.tools must explicitly grant "${HOME_STATUS_REQUIRED_TOOL}"; knowledge selection and agent code grant zero capabilities.`,
-    )
+  for (const requiredTool of expectedToolsForVersion) {
+    if (!uniqueTools.has(requiredTool)) {
+      reasons.push(
+        `Profile capability.tools for version "${value.identity.version}" must explicitly grant "${requiredTool}"; knowledge selection and agent code grant zero capabilities.`,
+      )
+    }
   }
 
   if (uniqueTools.size !== value.capability.tools.length) {
     reasons.push('Profile capability.tools must not contain duplicate entries.')
   }
 
-  const disallowedTools = [...uniqueTools].filter((tool) => !APPROVED_HOME_STATUS_TOOLS.has(tool))
+  const disallowedTools = [...uniqueTools].filter((tool) => !approvedToolSet.has(tool))
   if (disallowedTools.length > 0) {
     reasons.push(
       `Profile capability.tools includes unapproved tool grant(s): ${disallowedTools.sort().join(', ')}.`,
@@ -373,12 +491,16 @@ export function validateHomeStatusProfileGrant(
   }
 
   const digest = computeExecutionProfileDigest(value)
+  const grantedTools = Object.freeze([...expectedToolsForVersion])
+  const grantedCapabilities = Object.freeze(grantedTools.map((tool) => CAPABILITY_BY_TOOL[tool]))
   return Object.freeze({
     ok: true,
     profile: deepFreeze(structuredClone(value)),
     profileDigest: digest,
     grantedTool: HOME_STATUS_REQUIRED_TOOL,
     grantedCapability: HOME_STATUS_REQUIRED_CAPABILITY,
+    grantedTools,
+    grantedCapabilities,
   })
 }
 
@@ -386,6 +508,7 @@ export interface ValidatedTrustedAgentRunContext {
   readonly runId: CorrelationIdT
   readonly profile: ExecutionProfileT
   readonly profileDigest: DigestT
+  readonly grantedTools: readonly HomeStatusApprovedTool[]
   readonly delegatedActorSub: PrincipalSubT
   readonly correlationId: CorrelationIdT
   readonly requestId?: CorrelationIdT
@@ -576,6 +699,7 @@ export function validateTrustedAgentRunContext(
       runId: parsedRunId.data,
       profile: profileValidation.profile,
       profileDigest: profileValidation.profileDigest,
+      grantedTools: profileValidation.grantedTools,
       delegatedActorSub: parsedActor.data,
       correlationId: parsedCorrelationId.data,
       ...(requestId !== undefined ? { requestId } : {}),
@@ -584,10 +708,17 @@ export function validateTrustedAgentRunContext(
   })
 }
 
-/** Ensures the bundled default profile passes its own grant check at load time. */
+/** Ensures both bundled profiles pass their own grant checks at load time. */
 const SELF_CHECK = validateHomeStatusProfileGrant(CACHED_HOME_STATUS_PROFILE)
 if (!SELF_CHECK.ok) {
   throw new Error(
-    `Bundled home-status execution profile failed validation: ${SELF_CHECK.reasons.join('; ')}`,
+    `Bundled home-status v1.0.0 execution profile failed validation: ${SELF_CHECK.reasons.join('; ')}`,
+  )
+}
+
+const SELF_CHECK_V1_1 = validateHomeStatusProfileGrant(CACHED_HOME_STATUS_PROFILE_V1_1)
+if (!SELF_CHECK_V1_1.ok) {
+  throw new Error(
+    `Bundled home-status v1.1.0 execution profile failed validation: ${SELF_CHECK_V1_1.reasons.join('; ')}`,
   )
 }

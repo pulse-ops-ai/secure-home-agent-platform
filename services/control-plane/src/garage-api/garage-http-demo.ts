@@ -39,9 +39,12 @@ import {
 } from '@secure-home/events'
 
 import {
+  fgaAgentRef,
   fgaAreaRef,
   fgaCapabilityClassRef,
   fgaDeviceRef,
+  fgaHomeRef,
+  fgaServiceRef,
   HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
   type FgaRelationshipTuple,
 } from '../authorization/index.js'
@@ -168,6 +171,13 @@ export function createGovernedDemoTopology(): HouseholdTopology {
         sensitivity: 'high-risk',
         substrate_area_id: 'ha_area_front_entry',
       },
+      {
+        id: 'area:energy',
+        home_id: 'home:primary',
+        name: 'Solar and Energy Systems',
+        aliases: ['energy', 'solar'],
+        sensitivity: 'non-sensitive',
+      },
     ],
     devices: [
       {
@@ -242,6 +252,17 @@ export function createGovernedDemoTopology(): HouseholdTopology {
         primary_entity_id: 'entity:front-porch-camera',
         entity_ids: ['entity:front-porch-camera'],
         substrate_device_id: 'ha_dev_front_porch_cam',
+      },
+      {
+        id: 'energy:solar-main',
+        home_id: 'home:primary',
+        area_id: 'area:energy',
+        name: 'Main Solar Array',
+        aliases: ['solar', 'solar array', 'solar panels', 'pv'],
+        capability_class: 'capability:energy_telemetry',
+        sensitivity: 'non-sensitive',
+        primary_entity_id: 'entity:solar-main-generation',
+        entity_ids: ['entity:solar-main-generation'],
       },
     ],
     entities: [
@@ -375,6 +396,19 @@ export function createGovernedDemoTopology(): HouseholdTopology {
         role: 'primary',
         priority: 0,
       },
+      {
+        id: 'entity:solar-main-generation',
+        home_id: 'home:primary',
+        area_id: 'area:energy',
+        device_id: 'energy:solar-main',
+        name: 'Main Solar Generation Meter',
+        aliases: [],
+        capability_class: 'capability:energy_telemetry',
+        sensitivity: 'non-sensitive',
+        substrate_entity_id: 'energy.solar_generation_w',
+        role: 'primary',
+        priority: 0,
+      },
     ],
   })
 }
@@ -396,6 +430,37 @@ export function createGovernedDemoAuthorizationTuples(): readonly FgaRelationshi
       user: fgaCapabilityClassRef('capability:garage_door'),
       relation: 'capability_class',
       object: fgaDeviceRef('door:garage-ambiguous'),
+    },
+    // Canonical solar generation meter hierarchy & read-only capability grants.
+    {
+      user: fgaHomeRef('home:primary'),
+      relation: 'parent_home',
+      object: fgaAreaRef('area:energy'),
+    },
+    {
+      user: fgaAreaRef('area:energy'),
+      relation: 'parent_area',
+      object: fgaDeviceRef('energy:solar-main'),
+    },
+    {
+      user: fgaHomeRef('home:primary'),
+      relation: 'parent_home',
+      object: fgaDeviceRef('energy:solar-main'),
+    },
+    {
+      user: fgaCapabilityClassRef('capability:energy_telemetry'),
+      relation: 'capability_class',
+      object: fgaDeviceRef('energy:solar-main'),
+    },
+    {
+      user: fgaAgentRef('agent:home-status'),
+      relation: 'can_invoke_read',
+      object: fgaCapabilityClassRef('capability:energy_telemetry'),
+    },
+    {
+      user: fgaServiceRef('service:local-automation'),
+      relation: 'can_invoke_read',
+      object: fgaCapabilityClassRef('capability:energy_telemetry'),
     },
   ])
 }

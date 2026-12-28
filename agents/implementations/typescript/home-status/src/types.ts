@@ -1,9 +1,10 @@
 /**
  * Public type surface for `@secure-home/agent-home-status` (GitHub Issue #37,
- * Assignment 9 Track 4).
+ * Assignment 9 Track 4 + Assignment 11 Track 3).
  *
  * Keeps every deterministic household home-status outcome strictly distinct so
- * `confirmedClosed: true` is representable ONLY for `kind: 'fresh_closed'`.
+ * `confirmedClosed: true` is representable ONLY for `kind: 'fresh_closed'`,
+ * and solar generation outcomes never collapse unknown/unavailable into `0 W`.
  */
 import {
   type AgentSdkDegradedUnavailableCode,
@@ -11,6 +12,7 @@ import {
   type AgentSdkTransportErrorReason,
   type AgentSdkUnauthenticatedCode,
   type GetGarageDoorStateResult,
+  type GetSolarGenerationResult,
   type HouseholdAgentSdk,
 } from '@secure-home/agent-sdk'
 import {
@@ -27,6 +29,10 @@ import {
   type UnknownStateReasonT,
 } from '@secure-home/contracts'
 
+export type HomeStatusSupportedProfileVersion = '1.0.0' | '1.1.0'
+export type HomeStatusApprovedTool = 'garage.getDoorState' | 'energy.getSolarGeneration'
+export type HomeStatusApprovedCapability = 'household.garage.read' | 'household.energy.solar.read'
+
 /**
  * Validated read-only household door catalog entry supplied to
  * `createHomeStatusAgent`.
@@ -38,11 +44,20 @@ export interface HomeStatusDoorCatalogEntry {
   readonly doorId: PlatformResourceIdT
   readonly displayName: string
   readonly aliases: readonly string[]
-  /**
-   * Optional canonical provider-neutral entity IDs (e.g.,
-   * `entity:garage-main-cover`, `entity:garage-main-contact`) bound to this
-   * door in the platform topology. Raw substrate IDs are rejected fail-closed.
-   */
+  readonly canonicalEntityIds?: readonly PlatformResourceIdT[]
+}
+
+/**
+ * Validated read-only solar generation meter catalog entry supplied to
+ * `createHomeStatusAgent` for profile `v1.1.0` solar generation reads.
+ *
+ * Raw substrate entity IDs are strictly forbidden in `meterId`, `displayName`,
+ * `aliases`, and `canonicalEntityIds`.
+ */
+export interface HomeStatusSolarMeterCatalogEntry {
+  readonly meterId: PlatformResourceIdT
+  readonly displayName: string
+  readonly aliases: readonly string[]
   readonly canonicalEntityIds?: readonly PlatformResourceIdT[]
 }
 
@@ -82,6 +97,11 @@ export type HomeStatusAnswerKind =
   | 'unknown'
   | 'unavailable'
   | 'contradictory'
+  | 'solar_fresh'
+  | 'solar_stale'
+  | 'solar_unknown'
+  | 'solar_unavailable'
+  | 'solar_ambiguous'
   | 'unauthorized'
   | 'degraded'
   | 'clarification_needed'
@@ -93,6 +113,7 @@ export type HomeStatusRefusalReason =
   | 'actuation_not_granted'
   | 'raw_substrate_identifier'
   | 'out_of_scope_capability'
+  | 'profile_tool_not_granted'
   | 'out_of_scope_intent'
   | 'invalid_question'
 
@@ -105,6 +126,12 @@ export interface HomeStatusClarificationCandidate {
 /** Resolved target door summary carried on door-targeted results. */
 export interface HomeStatusResolvedDoor {
   readonly doorId: PlatformResourceIdT
+  readonly displayName: string
+}
+
+/** Resolved target solar meter summary carried on solar-targeted results. */
+export interface HomeStatusResolvedSolarMeter {
+  readonly meterId: PlatformResourceIdT
   readonly displayName: string
 }
 
@@ -132,7 +159,8 @@ interface HomeStatusResultBase {
   readonly warnings: readonly ResponseWarningT[]
   readonly evidence: HomeStatusRunEvidence
   readonly resolvedDoor?: HomeStatusResolvedDoor | undefined
-  readonly sdkResult?: GetGarageDoorStateResult | undefined
+  readonly resolvedSolarMeter?: HomeStatusResolvedSolarMeter | undefined
+  readonly sdkResult?: GetGarageDoorStateResult | GetSolarGenerationResult | undefined
 }
 
 /** ONLY branch where `confirmedClosed` is `true` (fresh known closed). */
@@ -219,14 +247,65 @@ export interface HomeStatusContradictoryResult extends HomeStatusResultBase {
   readonly sdkResult: GetGarageDoorStateResult
 }
 
+export interface HomeStatusSolarFreshResult extends HomeStatusResultBase {
+  readonly kind: 'solar_fresh'
+  readonly confirmedClosed: false
+  readonly generationW: number
+  readonly generationKw: number
+  readonly rawReadingW: number
+  readonly observedAt: string
+  readonly resolvedSolarMeter: HomeStatusResolvedSolarMeter
+  readonly sdkResult: GetSolarGenerationResult
+}
+
+export interface HomeStatusSolarStaleResult extends HomeStatusResultBase {
+  readonly kind: 'solar_stale'
+  readonly confirmedClosed: false
+  readonly lastKnownGenerationW: number
+  readonly lastKnownGenerationKw: number
+  readonly rawReadingW: number
+  readonly observedAt: string
+  readonly resolvedSolarMeter: HomeStatusResolvedSolarMeter
+  readonly sdkResult: GetSolarGenerationResult
+}
+
+export interface HomeStatusSolarUnknownResult extends HomeStatusResultBase {
+  readonly kind: 'solar_unknown'
+  readonly confirmedClosed: false
+  readonly reasonCode: UnknownStateReasonT
+  readonly lastKnownObservedAt?: string
+  readonly resolvedSolarMeter: HomeStatusResolvedSolarMeter
+  readonly sdkResult: GetSolarGenerationResult
+}
+
+export interface HomeStatusSolarUnavailableResult extends HomeStatusResultBase {
+  readonly kind: 'solar_unavailable'
+  readonly confirmedClosed: false
+  readonly unavailableDependency: string
+  readonly reasonCode: UnavailableStateReasonT | 'resource_not_found'
+  readonly lastKnownObservedAt?: string
+  readonly resolvedSolarMeter: HomeStatusResolvedSolarMeter
+  readonly sdkResult: GetSolarGenerationResult
+}
+
+export interface HomeStatusSolarAmbiguousResult extends HomeStatusResultBase {
+  readonly kind: 'solar_ambiguous'
+  readonly confirmedClosed: false
+  readonly contradictionSource: 'conflicting_sensors' | 'ambiguous_topology'
+  readonly reasonCode?: AmbiguousStateReasonT
+  readonly resolvedSolarMeter: HomeStatusResolvedSolarMeter
+  readonly sdkResult: GetSolarGenerationResult
+}
+
 export interface HomeStatusUnauthorizedResult extends HomeStatusResultBase {
   readonly kind: 'unauthorized'
   readonly confirmedClosed: false
   readonly status: 401 | 403
   readonly problemCode: AgentSdkUnauthenticatedCode | AgentSdkDeniedCode
   readonly decidingControl: DecidingControlT
-  readonly resolvedDoor: HomeStatusResolvedDoor
-  readonly sdkResult: GetGarageDoorStateResult
+  readonly resolvedDoor?: HomeStatusResolvedDoor
+  readonly resolvedSolarMeter?: HomeStatusResolvedSolarMeter
+  readonly sdkResult: GetGarageDoorStateResult | GetSolarGenerationResult
 }
 
 export interface HomeStatusDegradedResult extends HomeStatusResultBase {
@@ -237,14 +316,16 @@ export interface HomeStatusDegradedResult extends HomeStatusResultBase {
   readonly problemCode?: AgentSdkDegradedUnavailableCode | 'validation.invalid_input'
   readonly unavailableDependency?: string
   readonly transportReason?: AgentSdkTransportErrorReason
-  readonly resolvedDoor: HomeStatusResolvedDoor
-  readonly sdkResult: GetGarageDoorStateResult
+  readonly resolvedDoor?: HomeStatusResolvedDoor
+  readonly resolvedSolarMeter?: HomeStatusResolvedSolarMeter
+  readonly sdkResult: GetGarageDoorStateResult | GetSolarGenerationResult
 }
 
 export interface HomeStatusClarificationNeededResult extends HomeStatusResultBase {
   readonly kind: 'clarification_needed'
   readonly confirmedClosed: false
   readonly candidateDoors: readonly HomeStatusClarificationCandidate[]
+  readonly candidateSolarMeters?: readonly HomeStatusResolvedSolarMeter[]
   readonly sdkResult?: undefined
 }
 
@@ -273,6 +354,11 @@ export type HomeStatusAgentResult =
   | HomeStatusUnknownResult
   | HomeStatusUnavailableResult
   | HomeStatusContradictoryResult
+  | HomeStatusSolarFreshResult
+  | HomeStatusSolarStaleResult
+  | HomeStatusSolarUnknownResult
+  | HomeStatusSolarUnavailableResult
+  | HomeStatusSolarAmbiguousResult
   | HomeStatusUnauthorizedResult
   | HomeStatusDegradedResult
   | HomeStatusClarificationNeededResult
@@ -287,18 +373,27 @@ export type HomeStatusProfileGrantValidationResult =
       readonly profileDigest: DigestT
       readonly grantedTool: 'garage.getDoorState'
       readonly grantedCapability: 'household.garage.read'
+      readonly grantedTools: readonly HomeStatusApprovedTool[]
+      readonly grantedCapabilities: readonly HomeStatusApprovedCapability[]
     }
   | {
       readonly ok: false
       readonly reasons: readonly string[]
     }
 
-/** Deterministic intent & door-target classification result. */
+/** Deterministic intent & resource-target classification result. */
 export type HomeStatusIntentResolution =
   | {
       readonly kind: 'query_door'
       readonly polarity: HomeStatusQuestionPolarity
       readonly door: HomeStatusDoorCatalogEntry
+    }
+  | {
+      readonly kind: 'query_solar'
+      readonly meter?: HomeStatusSolarMeterCatalogEntry
+      readonly clarificationReason?:
+        'multiple_meters_configured' | 'multiple_meters_matched' | 'unmatched_qualifier'
+      readonly candidateMeters?: readonly HomeStatusResolvedSolarMeter[]
     }
   | {
       readonly kind: 'clarification_needed'
@@ -315,4 +410,5 @@ export type HomeStatusIntentResolution =
 export interface HomeStatusAgentOptions {
   readonly sdk: HouseholdAgentSdk
   readonly doorCatalog: readonly HomeStatusDoorCatalogEntry[]
+  readonly solarMeterCatalog?: readonly HomeStatusSolarMeterCatalogEntry[]
 }

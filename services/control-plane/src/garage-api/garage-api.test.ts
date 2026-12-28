@@ -441,7 +441,10 @@ describe('Governed GET /v1/garage/doors/{doorId}/state API (Issue #35)', () => {
     expect(validateProjectedOpenApiDocument(projected, HOUSEHOLD_OPERATION_CATALOG)).toEqual([])
 
     const pathKeys = Object.keys(projected.paths)
-    expect(pathKeys).toEqual(['/v1/garage/doors/{doorId}/state'])
+    expect(pathKeys).toEqual([
+      '/v1/energy/solar/{meterId}/state',
+      '/v1/garage/doors/{doorId}/state',
+    ])
 
     const pathItem = projected.paths['/v1/garage/doors/{doorId}/state']
     expect(pathItem).toBeDefined()

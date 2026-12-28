@@ -465,6 +465,129 @@ export const HouseholdStateContract = z
     ],
   })
 
+export const SOLAR_GENERATION_STATE_ID = 'solar-generation-state' as const
+export const SOLAR_GENERATION_STATE_VERSION = '1.0.0' as const
+
+export const SolarGenerationKnownValue = z
+  .strictObject({
+    generation_w: z
+      .number()
+      .min(0)
+      .meta({
+        description:
+          'Established instantaneous solar photovoltaic generation in watts (>= 0). Bounded small negative inverter standby draw is clamped to 0 while raw_reading_w preserves the signed sensor value.',
+        examples: [4250, 0],
+      }),
+    generation_kw: z
+      .number()
+      .min(0)
+      .meta({
+        description: 'Established instantaneous solar photovoltaic generation in kilowatts (>= 0).',
+        examples: [4.25, 0],
+      }),
+    raw_reading_w: z.number().meta({
+      description:
+        'Signed instantaneous watt reading reported by the energy telemetry provider before inverter standby clamping.',
+      examples: [4250, 0, -12],
+    }),
+  })
+  .meta({
+    id: 'SolarGenerationKnownValue',
+    title: 'Solar generation known value',
+    description:
+      'Established instantaneous solar photovoltaic generation power in watts and kilowatts alongside the signed raw watt reading.',
+    'x-agent-guidance':
+      'Never report 0 W unless outcome is "known" and value.generation_w is 0. Missing, null, unparseable, future-skewed, or unavailable telemetry must never be represented as 0 W.',
+    examples: [
+      { generation_w: 4250, generation_kw: 4.25, raw_reading_w: 4250 },
+      { generation_w: 0, generation_kw: 0, raw_reading_w: 0 },
+      { generation_w: 0, generation_kw: 0, raw_reading_w: -12 },
+    ],
+  })
+
+const EXAMPLE_SOLAR_RESOURCE = {
+  kind: 'device' as const,
+  id: 'energy:solar-main',
+  sensitivity: 'non-sensitive' as const,
+  home_id: 'home:primary',
+  capability_class: 'capability:energy_telemetry',
+}
+
+export const SolarGenerationStateOutcome = createHouseholdStateOutcomeSchema(
+  SolarGenerationKnownValue,
+  SolarGenerationKnownValue,
+  {
+    id: 'SolarGenerationStateOutcome',
+    title: 'Solar generation state outcome',
+    description:
+      'Deterministic, read-only solar photovoltaic generation outcome keeping known (fresh/stale), unknown, unavailable, and ambiguous strictly distinct.',
+    'x-sensitivity': 'non-sensitive',
+    'x-agent-guidance':
+      'Never report 0 W unless outcome is "known" and value.generation_w is 0. If freshness.status is "stale", disclose staleness and observed_at. If outcome is "unknown", "unavailable", or "ambiguous", state so explicitly and never fabricate 0 W.',
+    examples: [
+      {
+        outcome: 'known',
+        resource: EXAMPLE_SOLAR_RESOURCE,
+        value: { generation_w: 4250, generation_kw: 4.25, raw_reading_w: 4250 },
+        freshness: {
+          status: 'fresh',
+          observed_at: '2026-08-06T12:00:00Z',
+          received_at: '2026-08-06T12:00:01Z',
+          max_age_seconds: 60,
+        },
+      },
+      {
+        outcome: 'unavailable',
+        resource: EXAMPLE_SOLAR_RESOURCE,
+        unavailable_dependency: 'energy-telemetry-provider',
+        reason_code: 'dependency_unreachable',
+        detail: 'Energy telemetry provider did not respond within the read timeout.',
+        evaluated_at: '2026-08-06T12:00:05Z',
+      },
+    ],
+  },
+)
+
+export const SolarGenerationStateContract = z
+  .strictObject({
+    contract_id: z.literal(SOLAR_GENERATION_STATE_ID).meta({
+      description: 'Stable contract identifier.',
+      examples: [SOLAR_GENERATION_STATE_ID],
+    }),
+    contract_version: z.literal(SOLAR_GENERATION_STATE_VERSION).meta({
+      description: 'Exact semantic version of this contract.',
+      examples: [SOLAR_GENERATION_STATE_VERSION],
+    }),
+    domain: z.literal('solar_generation').meta({
+      description: 'Household read-only state domain identifier.',
+      examples: ['solar_generation'],
+    }),
+    state: SolarGenerationStateOutcome,
+  })
+  .meta({
+    id: 'SolarGenerationStateContract',
+    title: 'Solar generation state contract',
+    description: 'Versioned canonical read-only solar generation observation document.',
+    examples: [
+      {
+        contract_id: SOLAR_GENERATION_STATE_ID,
+        contract_version: SOLAR_GENERATION_STATE_VERSION,
+        domain: 'solar_generation',
+        state: {
+          outcome: 'known',
+          resource: EXAMPLE_SOLAR_RESOURCE,
+          value: { generation_w: 4250, generation_kw: 4.25, raw_reading_w: 4250 },
+          freshness: {
+            status: 'fresh',
+            observed_at: '2026-08-06T12:00:00Z',
+            received_at: '2026-08-06T12:00:01Z',
+            max_age_seconds: 60,
+          },
+        },
+      },
+    ],
+  })
+
 export type GarageDoorKnownPositionT = z.infer<typeof GarageDoorKnownPosition>
 export type GarageDoorPositionT = z.infer<typeof GarageDoorPosition>
 export type StateFreshnessStatusT = z.infer<typeof StateFreshnessStatus>
@@ -476,5 +599,9 @@ export type AmbiguousStateReasonT = z.infer<typeof AmbiguousStateReason>
 export type GarageDoorKnownValueT = z.infer<typeof GarageDoorKnownValue>
 export type GarageDoorStateOutcomeT = z.infer<typeof GarageDoorStateOutcome>
 export type HouseholdStateContractT = z.infer<typeof HouseholdStateContract>
+export type SolarGenerationKnownValueT = z.infer<typeof SolarGenerationKnownValue>
+export type SolarGenerationStateOutcomeT = z.infer<typeof SolarGenerationStateOutcome>
+export type SolarGenerationStateContractT = z.infer<typeof SolarGenerationStateContract>
 
 SemVer.parse(HOUSEHOLD_STATE_VERSION)
+SemVer.parse(SOLAR_GENERATION_STATE_VERSION)

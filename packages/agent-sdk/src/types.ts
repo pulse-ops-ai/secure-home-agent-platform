@@ -5,7 +5,12 @@
  * governed run-attribution context, transport abstraction, and the strict
  * non-collapsed discriminated outcome union (`GetGarageDoorStateResult`).
  */
-import { type GarageDoorStateParams, type GetGarageDoorState } from '@secure-home/api-contracts'
+import {
+  type GarageDoorStateParams,
+  type GetGarageDoorState,
+  type GetSolarGeneration,
+  type SolarMeterParams,
+} from '@secure-home/api-contracts'
 import {
   type CorrelationIdT,
   type GarageDoorStateOutcomeT,
@@ -14,6 +19,9 @@ import {
   type PlatformResourceIdT,
   type ProblemDetailsT,
   type ResponseWarningT,
+  type SolarGenerationStateOutcomeT,
+  type SolarGenerationStateResourceResponse,
+  type SolarGenerationStateResourceResponseT,
   type StateFreshnessT,
 } from '@secure-home/contracts'
 
@@ -63,6 +71,11 @@ export interface GetGarageDoorStateInput {
   readonly doorId: PlatformResourceIdT
 }
 
+/** Narrow input contract for `getSolarGeneration`. */
+export interface GetSolarGenerationInput {
+  readonly meterId: PlatformResourceIdT
+}
+
 /** Read-only transport request passed to an `AgentSdkTransport`. */
 export interface AgentSdkTransportRequest {
   readonly method: 'GET'
@@ -93,6 +106,15 @@ export interface GetGarageDoorStateOkResult extends AgentSdkResultBase {
   readonly status: 200
   readonly response: GarageDoorStateResourceResponseT
   readonly outcome: GarageDoorStateOutcomeT
+  readonly freshness?: StateFreshnessT
+  readonly warnings: readonly ResponseWarningT[]
+}
+
+export interface GetSolarGenerationOkResult extends AgentSdkResultBase {
+  readonly kind: 'ok'
+  readonly status: 200
+  readonly response: SolarGenerationStateResourceResponseT
+  readonly outcome: SolarGenerationStateOutcomeT
   readonly freshness?: StateFreshnessT
   readonly warnings: readonly ResponseWarningT[]
 }
@@ -184,9 +206,22 @@ export type GetGarageDoorStateResult =
   | GetGarageDoorStateTransportErrorResult
 
 /**
- * Execution-profile-ready capability declaration for the single approved
- * read-only garage-door state operation derived strictly from
- * `GetGarageDoorState` (`@secure-home/api-contracts`).
+ * Exhaustive, non-collapsed discriminated union returned by
+ * `HouseholdAgentSdk.getSolarGeneration`.
+ */
+export type GetSolarGenerationResult =
+  | GetSolarGenerationOkResult
+  | GetGarageDoorStateUnauthenticatedResult
+  | GetGarageDoorStateDeniedResult
+  | GetGarageDoorStateAmbiguousTopologyResult
+  | GetGarageDoorStateNotFoundResult
+  | GetGarageDoorStateInvalidInputResult
+  | GetGarageDoorStateDegradedUnavailableResult
+  | GetGarageDoorStateTransportErrorResult
+
+/**
+ * Execution-profile-ready capability declaration for the approved read-only
+ * garage-door state operation derived strictly from `GetGarageDoorState`.
  */
 export interface GarageDoorStateToolDeclaration {
   readonly operationId: (typeof GetGarageDoorState)['operationId']
@@ -206,13 +241,47 @@ export interface GarageDoorStateToolDeclaration {
   readonly outputSchema: typeof GarageDoorStateResourceResponse
 }
 
+/**
+ * Execution-profile-ready capability declaration for the approved read-only
+ * solar generation operation derived strictly from `GetSolarGeneration`.
+ */
+export interface SolarGenerationStateToolDeclaration {
+  readonly operationId: (typeof GetSolarGeneration)['operationId']
+  readonly method: (typeof GetSolarGeneration)['method']
+  readonly path: (typeof GetSolarGeneration)['path']
+  readonly summary: string
+  readonly description: string
+  readonly capability: (typeof GetSolarGeneration)['capability']
+  readonly sensitivity: (typeof GetSolarGeneration)['sensitivity']
+  readonly sideEffect: (typeof GetSolarGeneration)['sideEffect']
+  readonly confirmation: (typeof GetSolarGeneration)['confirmation']
+  readonly idempotency: (typeof GetSolarGeneration)['idempotency']
+  readonly degradedMode: (typeof GetSolarGeneration)['degradedMode']
+  readonly mcp: (typeof GetSolarGeneration)['mcp']
+  readonly errorResponses: (typeof GetSolarGeneration)['errorResponses']
+  readonly inputSchema: typeof SolarMeterParams
+  readonly outputSchema: typeof SolarGenerationStateResourceResponse
+}
+
+export type AgentSdkApprovedToolDeclaration =
+  GarageDoorStateToolDeclaration | SolarGenerationStateToolDeclaration
+
 /** Frozen capability catalog exported for execution profiles and policy checks. */
 export interface AgentSdkCapabilityCatalog {
   readonly sdkName: '@secure-home/agent-sdk'
-  readonly capabilities: readonly [(typeof GetGarageDoorState)['capability']]
-  readonly operations: readonly [(typeof GetGarageDoorState)['operationId']]
-  readonly allowlistedToolNames: readonly [(typeof GetGarageDoorState)['operationId']]
-  readonly tools: readonly [GarageDoorStateToolDeclaration]
+  readonly capabilities: readonly [
+    (typeof GetGarageDoorState)['capability'],
+    (typeof GetSolarGeneration)['capability'],
+  ]
+  readonly operations: readonly [
+    (typeof GetGarageDoorState)['operationId'],
+    (typeof GetSolarGeneration)['operationId'],
+  ]
+  readonly allowlistedToolNames: readonly [
+    (typeof GetGarageDoorState)['operationId'],
+    (typeof GetSolarGeneration)['operationId'],
+  ]
+  readonly tools: readonly [GarageDoorStateToolDeclaration, SolarGenerationStateToolDeclaration]
 }
 
 /** Options accepted by `createHouseholdAgentSdk`. */
@@ -237,4 +306,8 @@ export interface HouseholdAgentSdk {
     input: GetGarageDoorStateInput,
     context?: AgentSdkCallContext,
   ): Promise<GetGarageDoorStateResult>
+  getSolarGeneration(
+    input: GetSolarGenerationInput,
+    context?: AgentSdkCallContext,
+  ): Promise<GetSolarGenerationResult>
 }

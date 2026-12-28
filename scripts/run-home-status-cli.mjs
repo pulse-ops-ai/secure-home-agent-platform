@@ -105,6 +105,12 @@ const RAW_SUBSTRATE_SENTINELS = Object.freeze([
   'cover.ambiguous_garage_b',
   'lock.front_door',
   'camera.front_porch',
+  'energy.solar_generation_w',
+  'home_w',
+  'battery_w',
+  'soc_pct',
+  'reserve_pct',
+  'grid_export',
 ])
 
 /**
@@ -301,6 +307,158 @@ export const DEFAULT_WALKTHROUGH_STEPS = Object.freeze([
   }),
   Object.freeze({
     input: 'Check cover.main_garage_door',
+    expectOutcomeKind: 'answer',
+    expectTurnKind: 'refused_ungranted',
+    expectConfirmedClosed: false,
+    expectReads: 0,
+  }),
+  Object.freeze({
+    input: '/quit',
+    expectOutcomeKind: 'exit',
+  }),
+])
+
+/**
+ * Deterministic walkthrough exercising BOTH garage-door AND solar-generation
+ * questions in the same interactive session (R0 v1.1.0), all solar telemetry
+ * scenarios, authz denial (0 upstream reads), and battery/load refusals over
+ * real loopback HTTP.
+ */
+export const SOLAR_WALKTHROUGH_STEPS = Object.freeze([
+  Object.freeze({
+    section: 'Step 0 — Select Home Status Agent (R0 v1.1.0)',
+    input: '/agent home-status',
+    expectOutcomeKind: 'agent_selected',
+  }),
+  Object.freeze({
+    section: 'Step 1 — Garage + Solar in the Same Interactive Session',
+    input: 'Is my garage closed?',
+    expectOutcomeKind: 'answer',
+    expectTurnKind: 'fresh_closed',
+    expectConfirmedClosed: true,
+    expectReads: 'positive',
+  }),
+  Object.freeze({
+    input: 'How much solar am I generating right now?',
+    expectOutcomeKind: 'answer',
+    expectTurnKind: 'solar_fresh',
+    expectConfirmedClosed: false,
+    expectReads: 'positive',
+  }),
+  Object.freeze({
+    input: '/audit',
+    expectOutcomeKind: 'audit',
+  }),
+  Object.freeze({
+    section: 'Solar Scenario 2 — Confirmed Zero Generation (Nighttime 0 W)',
+    input: '/scenario solar-zero',
+    expectOutcomeKind: 'scenario_selected',
+  }),
+  Object.freeze({
+    input: 'How much solar am I generating right now?',
+    expectOutcomeKind: 'answer',
+    expectTurnKind: 'solar_fresh',
+    expectConfirmedClosed: false,
+    expectReads: 'positive',
+  }),
+  Object.freeze({
+    section: 'Solar Scenario 3 — Missing/Null Solar Telemetry (unknown, NEVER 0 W)',
+    input: '/scenario solar-missing',
+    expectOutcomeKind: 'scenario_selected',
+  }),
+  Object.freeze({
+    input: 'How much solar am I generating right now?',
+    expectOutcomeKind: 'answer',
+    expectTurnKind: 'solar_unknown',
+    expectConfirmedClosed: false,
+    expectWarning: 'state.unknown',
+    expectReads: 'positive',
+  }),
+  Object.freeze({
+    section: 'Solar Scenario 4 — Stale Solar Observation (known + stale + freshness.stale)',
+    input: '/scenario solar-stale',
+    expectOutcomeKind: 'scenario_selected',
+  }),
+  Object.freeze({
+    input: 'What is my current solar generation?',
+    expectOutcomeKind: 'answer',
+    expectTurnKind: 'solar_stale',
+    expectConfirmedClosed: false,
+    expectWarning: 'freshness.stale',
+    expectReads: 'positive',
+  }),
+  Object.freeze({
+    section: 'Solar Scenario 5 — Future Timestamp Skew (unknown, NEVER fresh)',
+    input: '/scenario solar-future-skew',
+    expectOutcomeKind: 'scenario_selected',
+  }),
+  Object.freeze({
+    input: 'How many watts of solar am I producing?',
+    expectOutcomeKind: 'answer',
+    expectTurnKind: 'solar_unknown',
+    expectConfirmedClosed: false,
+    expectWarning: 'state.unknown',
+    expectReads: 'positive',
+  }),
+  Object.freeze({
+    section: 'Solar Scenario 6 — Telemetry Provider Unavailable (HTTP 500 -> unavailable)',
+    input: '/scenario solar-unavailable',
+    expectOutcomeKind: 'scenario_selected',
+  }),
+  Object.freeze({
+    input: 'How much solar am I generating right now?',
+    expectOutcomeKind: 'answer',
+    expectTurnKind: 'solar_unavailable',
+    expectConfirmedClosed: false,
+    expectWarning: 'state.unavailable',
+    expectReads: 'positive',
+  }),
+  Object.freeze({
+    section: 'Solar Scenario 7 — Authorization Denied (Real HTTP 403, Zero Upstream Reads)',
+    input: '/scenario solar-authz-denied',
+    expectOutcomeKind: 'scenario_selected',
+  }),
+  Object.freeze({
+    input: 'How much solar am I generating right now?',
+    expectOutcomeKind: 'answer',
+    expectTurnKind: 'unauthorized',
+    expectConfirmedClosed: false,
+    expectReads: 0,
+  }),
+  Object.freeze({
+    section: 'Solar Scenario 8 — Malformed Upstream JSON (unavailable, NEVER 0 W)',
+    input: '/scenario solar-malformed',
+    expectOutcomeKind: 'scenario_selected',
+  }),
+  Object.freeze({
+    input: 'How much solar am I generating right now?',
+    expectOutcomeKind: 'answer',
+    expectTurnKind: 'solar_unavailable',
+    expectConfirmedClosed: false,
+    expectWarning: 'state.unavailable',
+    expectReads: 'positive',
+  }),
+  Object.freeze({
+    section: 'Solar Scenario 9 — Battery/Solar Control & Excluded Load Refusals (0 Reads)',
+    input: '/scenario solar-generating',
+    expectOutcomeKind: 'scenario_selected',
+  }),
+  Object.freeze({
+    input: 'Export my battery',
+    expectOutcomeKind: 'answer',
+    expectTurnKind: 'refused_ungranted',
+    expectConfirmedClosed: false,
+    expectReads: 0,
+  }),
+  Object.freeze({
+    input: 'Change backup reserve to 30%',
+    expectOutcomeKind: 'answer',
+    expectTurnKind: 'refused_ungranted',
+    expectConfirmedClosed: false,
+    expectReads: 0,
+  }),
+  Object.freeze({
+    input: 'What is my household load right now?',
     expectOutcomeKind: 'answer',
     expectTurnKind: 'refused_ungranted',
     expectConfirmedClosed: false,
@@ -717,7 +875,8 @@ function createTtyLineReader(input, output) {
 const USAGE_LINES = Object.freeze([
   'Usage: pnpm run demo:home-status [-- [options]]',
   'Options:',
-  '  --walkthrough        Run scripted walkthrough covering all 9 scenarios over real HTTP',
+  '  --walkthrough        Run scripted walkthrough covering all 9 garage scenarios over real HTTP',
+  '  --solar-walkthrough  Run scripted walkthrough covering garage + solar generation scenarios over real HTTP',
   '  --scenario <name>    Initial synthetic household scenario (default: closed)',
   '  --agent <id>         Pre-select an agent at startup (e.g. home-status)',
   '  --help, -h           Show this help message',
@@ -725,6 +884,7 @@ const USAGE_LINES = Object.freeze([
 
 export function parseCliArgs(argv) {
   let walkthrough = false
+  let solarWalkthrough = false
   let initialScenario = 'closed'
   let initialAgentId = undefined
   let help = false
@@ -773,6 +933,10 @@ export function parseCliArgs(argv) {
       walkthrough = true
       continue
     }
+    if (arg === '--solar-walkthrough') {
+      solarWalkthrough = true
+      continue
+    }
     if (arg === '--help' || arg === '-h') {
       help = true
       continue
@@ -806,17 +970,24 @@ export function parseCliArgs(argv) {
     return { ok: false, error: `Unknown argument "${String(arg)}".` }
   }
 
-  if (walkthrough && initialAgentId !== undefined) {
+  if ((walkthrough || solarWalkthrough) && initialAgentId !== undefined) {
     return {
       ok: false,
       error:
-        'Conflicting options: "--walkthrough" cannot be combined with "--agent" because walkthrough exercises explicit agent selection from an unselected state.',
+        'Conflicting options: walkthrough modes cannot be combined with "--agent" because walkthrough exercises explicit agent selection from an unselected state.',
+    }
+  }
+  if (walkthrough && solarWalkthrough) {
+    return {
+      ok: false,
+      error: 'Conflicting options: choose either "--walkthrough" or "--solar-walkthrough".',
     }
   }
 
   return {
     ok: true,
     walkthrough,
+    solarWalkthrough,
     initialScenario,
     initialAgentId,
     help,
@@ -909,22 +1080,25 @@ export async function runHomeStatusCli(argv = process.argv.slice(2), streams = {
       ...(args.initialAgentId !== undefined ? { initialAgentId: args.initialAgentId } : {}),
     })
 
-    if (args.walkthrough) {
+    if (args.walkthrough || args.solarWalkthrough) {
+      const steps = args.solarWalkthrough ? SOLAR_WALKTHROUGH_STEPS : DEFAULT_WALKTHROUGH_STEPS
       for (const line of formatWelcomeLines(session.getStatus())) {
         writeLine(line)
       }
       writeLine(
-        `Control-plane loopback endpoint: ${serverClient.baseUrl}/v1/garage/doors/{doorId}/state`,
+        `Control-plane loopback endpoints: ${serverClient.baseUrl}/v1/garage/doors/{doorId}/state & ${serverClient.baseUrl}/v1/energy/solar/{meterId}/state`,
       )
       writeLine(
-        'Mode: deterministic walkthrough across all 9 required synthetic scenarios + refusals',
+        args.solarWalkthrough
+          ? 'Mode: deterministic solar + garage walkthrough across all solar telemetry scenarios & refusals'
+          : 'Mode: deterministic walkthrough across all 9 required synthetic scenarios + refusals',
       )
       writeLine('')
 
       const failures = []
       let httpTurns = 0
 
-      for (const step of DEFAULT_WALKTHROUGH_STEPS) {
+      for (const step of steps) {
         if (signalAborted) {
           return { exitCode: 0, outputLines }
         }
@@ -1003,6 +1177,9 @@ export async function runHomeStatusCli(argv = process.argv.slice(2), streams = {
           `Unexpected non-read-only HA commands detected: ${metrics.receivedHaCommandTypes.join(', ')}`,
         )
       }
+      if (metrics.zeroActuationGridwise === false) {
+        failures.push('Unexpected non-GET or non-/status/current Gridwise request detected.')
+      }
       if (leaks.length > 0) {
         failures.push(`Sensitive leakage detected in CLI output: ${leaks.join(', ')}`)
       }
@@ -1013,7 +1190,9 @@ export async function runHomeStatusCli(argv = process.argv.slice(2), streams = {
           `Turns=${String(session.getHistory().length)} | ` +
           `RealHTTPRequests=${String(httpTurns)} | ` +
           `TotalSubstrateReads=${String(metrics.totalSubstrateReads)} | ` +
+          `TotalSolarReads=${String(metrics.totalSolarReads ?? 0)} | ` +
           `ZeroActuationHA=${String(metrics.zeroActuationCommands)} | ` +
+          `ZeroActuationGridwise=${String(metrics.zeroActuationGridwise ?? true)} | ` +
           `ZeroLeakage=${String(leaks.length === 0)}`,
       )
       writeLine(

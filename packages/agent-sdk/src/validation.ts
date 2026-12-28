@@ -2,7 +2,11 @@
  * Fail-closed client-side validation, baseUrl normalization, correlation and
  * run-attribution validation, and secret redaction for `@secure-home/agent-sdk`.
  */
-import { GetGarageDoorState, validateOperationInput } from '@secure-home/api-contracts'
+import {
+  GetGarageDoorState,
+  GetSolarGeneration,
+  validateOperationInput,
+} from '@secure-home/api-contracts'
 import {
   CorrelationId,
   SemVer,
@@ -452,8 +456,12 @@ export function resolveCallContext(
     readonly defaultTimeoutMs: number
     readonly defaultRunAttribution?: AgentSdkRunAttribution
     readonly idGenerator: () => CorrelationIdT
+    readonly operationId?: string
+    readonly operationPath?: string
   },
 ): ResolvedCallContextResult {
+  const opId = defaults.operationId ?? GetGarageDoorState.operationId
+  const opPath = defaults.operationPath ?? GetGarageDoorState.path
   const fallbackRequestId = safeGenerateId(defaults.idGenerator)
   const fallbackCorrelationId = safeGenerateId(defaults.idGenerator)
   const fallbackCorrelation: AgentSdkCorrelation = Object.freeze({
@@ -480,7 +488,7 @@ export function resolveCallContext(
         ? { runAttribution: defaults.defaultRunAttribution }
         : {}),
       problem: createValidationProblem(
-        `Request failed client-side context validation for operation "${GetGarageDoorState.operationId}".`,
+        `Request failed client-side context validation for operation "${opId}".`,
         [
           {
             path: 'context',
@@ -491,7 +499,7 @@ export function resolveCallContext(
         {
           requestId: fallbackCorrelation.requestId,
           correlationId: fallbackCorrelation.correlationId,
-          instance: GetGarageDoorState.path,
+          instance: opPath,
         },
       ),
     })
@@ -629,12 +637,12 @@ export function resolveCallContext(
       correlation,
       ...(runAttribution !== undefined ? { runAttribution } : {}),
       problem: createValidationProblem(
-        `Request failed client-side context validation for operation "${GetGarageDoorState.operationId}".`,
+        `Request failed client-side context validation for operation "${opId}".`,
         fieldErrors,
         {
           requestId: correlation.requestId,
           correlationId: correlation.correlationId,
-          instance: GetGarageDoorState.path,
+          instance: opPath,
         },
       ),
     })
@@ -803,6 +811,162 @@ export function buildGarageDoorStateUrl(
   doorId: PlatformResourceIdT,
 ): string {
   return `${normalizedBaseUrl}/v1/garage/doors/${encodeURIComponent(doorId)}/state`
+}
+
+export type SolarGenerationInputValidationResult =
+  | { readonly ok: true; readonly meterId: PlatformResourceIdT }
+  | { readonly ok: false; readonly problem: ProblemDetailsT }
+
+/**
+ * Strictly validates `GetSolarGenerationInput` locally via
+ * `validateOperationInput(GetSolarGeneration, { params: input })` BEFORE any
+ * transport call, rejecting raw substrate entity IDs, prototype keys, and path
+ * traversal segments fail-closed.
+ */
+export function validateSolarGenerationInput(
+  rawInput: unknown,
+  correlation: AgentSdkCorrelation,
+): SolarGenerationInputValidationResult {
+  const problemCorrelation: ProblemCorrelation = {
+    requestId: correlation.requestId,
+    correlationId: correlation.correlationId,
+    instance: GetSolarGeneration.path,
+  }
+
+  if (!isPlainRecord(rawInput)) {
+    return Object.freeze({
+      ok: false,
+      problem: createValidationProblem(
+        `Request failed contract validation for operation "${GetSolarGeneration.operationId}".`,
+        [
+          {
+            path: 'params',
+            code: 'invalid_type',
+            message: 'Input must be a plain object containing only { meterId }.',
+          },
+        ],
+        problemCorrelation,
+      ),
+    })
+  }
+
+  if (findForbiddenPrototypeKeys(rawInput).length > 0) {
+    return Object.freeze({
+      ok: false,
+      problem: createValidationProblem(
+        `Request failed contract validation for operation "${GetSolarGeneration.operationId}".`,
+        [
+          {
+            path: 'params',
+            code: 'forbidden_key',
+            message: 'Input must not contain prototype keys.',
+          },
+        ],
+        problemCorrelation,
+      ),
+    })
+  }
+
+  const rawMeterId = rawInput['meterId']
+  const isRawSubstrateId =
+    typeof rawMeterId === 'string' && RAW_SUBSTRATE_ENTITY_ID_RE.test(rawMeterId)
+  const isForbiddenMeterIdValue =
+    typeof rawMeterId === 'string' && FORBIDDEN_PROTOTYPE_KEYS.has(rawMeterId)
+  const hasTraversalSegment = typeof rawMeterId === 'string' && rawMeterId.includes('..')
+
+  const validated = validateOperationInput(
+    GetSolarGeneration,
+    { params: rawInput },
+    problemCorrelation,
+  )
+
+  if (!validated.ok) {
+    const fieldErrors: ProblemFieldErrorT[] = (validated.problem.field_errors ?? []).map((fe) => ({
+      path: fe.path,
+      code: fe.code,
+      message: redactSensitiveMessage(fe.message),
+    }))
+    if (isRawSubstrateId && !fieldErrors.some((fe) => fe.path === 'params.meterId')) {
+      fieldErrors.push({
+        path: 'params.meterId',
+        code: 'invalid_format',
+        message:
+          'meterId must be a canonical provider-neutral platform resource identifier, not a raw device-substrate entity identifier.',
+      })
+    }
+    return Object.freeze({
+      ok: false,
+      problem: createValidationProblem(validated.problem.detail, fieldErrors, problemCorrelation),
+    })
+  }
+
+  if (isForbiddenMeterIdValue) {
+    return Object.freeze({
+      ok: false,
+      problem: createValidationProblem(
+        `Request failed contract validation for operation "${GetSolarGeneration.operationId}".`,
+        [
+          {
+            path: 'params.meterId',
+            code: 'forbidden_key',
+            message: 'meterId must not be a reserved JavaScript prototype key.',
+          },
+        ],
+        problemCorrelation,
+      ),
+    })
+  }
+
+  if (isRawSubstrateId) {
+    return Object.freeze({
+      ok: false,
+      problem: createValidationProblem(
+        `Request failed contract validation for operation "${GetSolarGeneration.operationId}".`,
+        [
+          {
+            path: 'params.meterId',
+            code: 'invalid_format',
+            message:
+              'meterId must be a canonical provider-neutral platform resource identifier, not a raw device-substrate entity identifier.',
+          },
+        ],
+        problemCorrelation,
+      ),
+    })
+  }
+
+  if (hasTraversalSegment) {
+    return Object.freeze({
+      ok: false,
+      problem: createValidationProblem(
+        `Request failed contract validation for operation "${GetSolarGeneration.operationId}".`,
+        [
+          {
+            path: 'params.meterId',
+            code: 'invalid_format',
+            message: 'meterId must not contain path traversal segments.',
+          },
+        ],
+        problemCorrelation,
+      ),
+    })
+  }
+
+  return Object.freeze({
+    ok: true,
+    meterId: validated.value.params.meterId,
+  })
+}
+
+/**
+ * Constructs the canonical single-resource URL for `GetSolarGeneration` with
+ * zero query parameters and strict path-segment encoding.
+ */
+export function buildSolarGenerationUrl(
+  normalizedBaseUrl: string,
+  meterId: PlatformResourceIdT,
+): string {
+  return `${normalizedBaseUrl}/v1/energy/solar/${encodeURIComponent(meterId)}/state`
 }
 
 /** Extracts the lowercased media type token (without `; charset=...` parameters). */

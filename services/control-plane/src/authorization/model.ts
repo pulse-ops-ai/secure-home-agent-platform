@@ -437,6 +437,7 @@ const CAPABILITY_SENSITIVITY_FLOOR: ReadonlyMap<string, ResourceSensitivityT> = 
   ['capability:climate', 'non-sensitive'],
   ['capability:lighting', 'non-sensitive'],
   ['capability:sensor', 'non-sensitive'],
+  ['capability:energy_telemetry', 'non-sensitive'],
 ])
 
 const ACTION_ENTRIES: readonly HouseholdActionSpec[] = [
@@ -541,6 +542,12 @@ const ACTION_ENTRIES: readonly HouseholdActionSpec[] = [
     operationKind: 'actuate_safe',
     minimumSensitivity: 'non-sensitive',
     requiredCapabilityClass: 'capability:climate',
+  },
+  {
+    action: 'household.energy.solar.read',
+    operationKind: 'read',
+    minimumSensitivity: 'non-sensitive',
+    requiredCapabilityClass: 'capability:energy_telemetry',
   },
 ]
 

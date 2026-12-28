@@ -50,6 +50,8 @@ export type {
   ResolvedOperationQuery,
   SideEffectClass,
 } from './operation.js'
+export { GetSolarGeneration, SolarMeterParams } from './operations/energy-solar.js'
+export type { SolarMeterParamsT } from './operations/energy-solar.js'
 export {
   GarageDoorProjectionConfig,
   GarageDoorStateParams,

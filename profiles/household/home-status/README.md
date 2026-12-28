@@ -18,7 +18,8 @@ Issue #37).
 
 | File | Identity | Version | Routing class | Capability grant |
 | --- | --- | --- | --- | --- |
-| [`v1.0.0.json`](v1.0.0.json) | `household-home-status` | `1.0.0` | `R0` (local deterministic, zero model egress) | `garage.getDoorState` (`household.garage.read`) ONLY |
+| [`v1.0.0.json`](v1.0.0.json) | `household-home-status` | `1.0.0` | `R0` (local deterministic, zero model egress) | `garage.getDoorState` (`household.garage.read`) ONLY (immutable baseline) |
+| [`v1.1.0.json`](v1.1.0.json) | `household-home-status` | `1.1.0` | `R0` (local deterministic, zero model egress) | `garage.getDoorState` (`household.garage.read`) + `energy.getSolarGeneration` (`household.energy.solar.read`) |
 
 ## Why each grant is present
 
@@ -45,10 +46,10 @@ Issue #37).
 
 ## What this profile deliberately omits
 
-- **Zero actuation capabilities** — no garage open/close/toggle, no lock
+- **Zero actuation capabilities** — no garage open/close/toggle, no battery export/discharge/reserve/mode controls, no lock
   unlock/lock, no alarm arm/disarm, no Home Assistant service calls.
-- **Zero non-garage household reads** — no cameras, locks, alarms, presence
-  tracking, or access/audit history.
+- **Zero excluded household or energy reads** — no cameras, locks, alarms, presence
+  tracking, access/audit history, household load (`home_w`), circuit history, or personal utility data.
 - **Zero filesystem mounts or writes** (`mounts: []`).
 - **Zero external network egress** (`network.default: "deny"`,
   `granted_destinations: []`).

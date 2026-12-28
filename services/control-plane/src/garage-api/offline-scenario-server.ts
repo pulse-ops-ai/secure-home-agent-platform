@@ -30,9 +30,18 @@ import {
   type GarageDoorStateOutcomeT,
   type HouseholdResourceRefT,
   type PlatformResourceIdT,
+  type SolarGenerationStateOutcomeT,
 } from '@secure-home/contracts'
 import { type RequestContextStore } from '@secure-home/logging'
 
+import {
+  CountingSolarGenerationSubstrateReader,
+  FakeGridwiseServer,
+  GridwiseCredentialBox,
+  ReadOnlyGridwiseClient,
+  type FakeGridwiseMode,
+  type SolarGenerationSubstrateReader,
+} from '../gridwise/index.js'
 import { FakeHomeAssistantServer } from '../home-assistant/fake-server.js'
 import {
   HomeAssistantCredentialBox,
@@ -67,6 +76,13 @@ export interface OfflineScenarioDoorSummary {
   readonly canonicalEntityIds: readonly PlatformResourceIdT[]
 }
 
+export interface OfflineScenarioSolarMeterSummary {
+  readonly meterId: PlatformResourceIdT
+  readonly displayName: string
+  readonly aliases: readonly string[]
+  readonly canonicalEntityIds: readonly PlatformResourceIdT[]
+}
+
 export interface OfflineScenarioDescriptor {
   readonly id: string
   readonly number?: number
@@ -83,6 +99,7 @@ export interface OfflineScenarioSnapshot {
   readonly delegatedActorSub: string
   readonly sessionMode: OfflineScenarioSessionMode
   readonly doors: readonly OfflineScenarioDoorSummary[]
+  readonly solarMeters: readonly OfflineScenarioSolarMeterSummary[]
 }
 
 export interface OfflineScenarioAuditSummary {
@@ -97,8 +114,11 @@ export interface OfflineScenarioAuditSummary {
 
 export interface OfflineScenarioMetricsSnapshot {
   readonly totalSubstrateReads: number
+  readonly totalSolarReads: number
+  readonly gridwiseRequestCount: number
   readonly receivedHaCommandTypes: readonly string[]
   readonly zeroActuationCommands: boolean
+  readonly zeroActuationGridwise: boolean
 }
 
 export interface OfflineScenarioSwitchResult {
@@ -251,6 +271,67 @@ export const OFFLINE_SCENARIO_CATALOG: readonly OfflineScenarioDescriptor[] = Ob
     primary: false,
     aliases: Object.freeze(['buffered-audit']),
   }),
+  Object.freeze({
+    id: 'solar-generating',
+    title: 'Solar generating (fresh 4,250 W)',
+    description: 'Main Solar Array generating 4,250 W (4.25 kW) with fresh observation.',
+    primary: false,
+    aliases: Object.freeze(['solar-fresh', 'solar']),
+  }),
+  Object.freeze({
+    id: 'solar-zero',
+    title: 'Solar confirmed zero (nighttime 0 W)',
+    description: 'Main Solar Array confirmed at 0 W (0 kW) with fresh nighttime observation.',
+    primary: false,
+    aliases: Object.freeze(['solar-night', 'solar-standby']),
+  }),
+  Object.freeze({
+    id: 'solar-missing',
+    title: 'Solar telemetry missing or null',
+    description:
+      'Energy telemetry provider returns null/missing solar_w (unknown; never fabricated as 0 W).',
+    primary: false,
+    aliases: Object.freeze(['solar-null', 'solar-unknown']),
+  }),
+  Object.freeze({
+    id: 'solar-stale',
+    title: 'Solar reading stale',
+    description:
+      'Main Solar Array last observed 3,100 W 15 minutes ago (known + stale + freshness.stale).',
+    primary: false,
+    aliases: Object.freeze(['solar-old']),
+  }),
+  Object.freeze({
+    id: 'solar-future-skew',
+    title: 'Solar future timestamp skew',
+    description:
+      'Solar observation timestamp skewed 30 seconds into the future (unknown; never fresh).',
+    primary: false,
+    aliases: Object.freeze(['solar-skew']),
+  }),
+  Object.freeze({
+    id: 'solar-unavailable',
+    title: 'Solar telemetry provider unavailable',
+    description:
+      'Energy telemetry provider returning HTTP 500 TelemetryUnavailable (unavailable; never 0 W).',
+    primary: false,
+    aliases: Object.freeze(['solar-offline', 'solar-500']),
+  }),
+  Object.freeze({
+    id: 'solar-authz-denied',
+    title: 'Solar authorization denied',
+    description:
+      'Session delegated to unauthorized caller (user:neighbor) — control plane enforces HTTP 403 with zero upstream telemetry reads.',
+    primary: false,
+    aliases: Object.freeze(['solar-denied']),
+  }),
+  Object.freeze({
+    id: 'solar-malformed',
+    title: 'Solar malformed upstream response',
+    description: 'Energy telemetry provider returning malformed JSON (unavailable; never 0 W).',
+    primary: false,
+    aliases: Object.freeze(['solar-bad-json']),
+  }),
 ])
 
 export function resolveOfflineScenarioId(rawScenarioId: string): string | undefined {
@@ -299,6 +380,45 @@ function buildDoorSummaries(
       })
     }),
   )
+}
+
+function buildSolarMeterSummaries(
+  topology: HouseholdTopology,
+  meterIds: readonly string[],
+): readonly OfflineScenarioSolarMeterSummary[] {
+  return Object.freeze(
+    meterIds.map((meterId) => {
+      const device = topology.devices.find((d) => d.id === meterId)
+      if (device === undefined) {
+        throw new Error(`Missing demo topology solar meter "${meterId}"`)
+      }
+      return Object.freeze({
+        meterId: device.id,
+        displayName: device.name,
+        aliases: Object.freeze([...device.aliases]),
+        canonicalEntityIds: Object.freeze([...(device.entity_ids ?? [])]),
+      })
+    }),
+  )
+}
+
+function resolveGridwiseModeForScenario(scenarioId: string): FakeGridwiseMode {
+  switch (scenarioId) {
+    case 'solar-zero':
+      return { kind: 'zero' }
+    case 'solar-missing':
+      return { kind: 'null_solar' }
+    case 'solar-stale':
+      return { kind: 'stale', solarW: 3100, ageSeconds: 900 }
+    case 'solar-future-skew':
+      return { kind: 'future_skew', solarW: 3100, skewSeconds: 30 }
+    case 'solar-unavailable':
+      return { kind: 'http_500' }
+    case 'solar-malformed':
+      return { kind: 'malformed_json' }
+    default:
+      return { kind: 'generating', solarW: 4250 }
+  }
 }
 
 function waitForConnectionState(
@@ -439,6 +559,50 @@ class CorrelatedGarageDoorSubstrateReader implements GarageDoorSubstrateReader {
       this.#readsByCorrelation.delete(oldest)
     }
     this.#readsByCorrelation.set(corrId, 1)
+  }
+}
+
+class CorrelatedSolarGenerationSubstrateReader implements SolarGenerationSubstrateReader {
+  readonly #inner: CountingSolarGenerationSubstrateReader
+  readonly #readsByCorrelation = new Map<string, number>()
+  #contextStore: RequestContextStore | undefined
+
+  public constructor(inner: CountingSolarGenerationSubstrateReader) {
+    this.#inner = inner
+  }
+
+  public attachContextStore(contextStore: RequestContextStore): void {
+    this.#contextStore = contextStore
+  }
+
+  public readSolarGenerationState(
+    resource: HouseholdResourceRefT,
+  ): Promise<SolarGenerationStateOutcomeT> {
+    const corrId = this.#contextStore?.get()?.correlationId
+    if (corrId !== undefined) {
+      const existing = this.#readsByCorrelation.get(corrId)
+      if (existing !== undefined) {
+        this.#readsByCorrelation.set(corrId, existing + 1)
+      } else {
+        while (this.#readsByCorrelation.size >= MAX_CORRELATION_READ_ENTRIES) {
+          const oldest = this.#readsByCorrelation.keys().next().value
+          if (oldest === undefined) {
+            break
+          }
+          this.#readsByCorrelation.delete(oldest)
+        }
+        this.#readsByCorrelation.set(corrId, 1)
+      }
+    }
+    return this.#inner.readSolarGenerationState(resource)
+  }
+
+  public getReadCountForCorrelation(correlationId: string): number {
+    return this.#readsByCorrelation.get(correlationId) ?? 0
+  }
+
+  public getTotalReadCount(): number {
+    return this.#inner.getMetrics().readSolarGenerationStateCalls
   }
 }
 
@@ -586,6 +750,7 @@ export async function startOfflineScenarioServer(
   }
 
   const haAuth = `synth-ha-cli-${randomBytes(16).toString('hex')}`
+  const gridwiseAuth = `synth-gridwise-cli-${randomBytes(16).toString('hex')}`
   let lastPushMs = Date.parse(options.initialNowIso ?? '2026-08-06T12:00:00.000Z')
   let logicalNowMs = lastPushMs + 5_000
   const now = (): Date => new Date(logicalNowMs)
@@ -603,8 +768,14 @@ export async function startOfflineScenarioServer(
     haVersion: '2026.8.0-interactive-cli-offline',
     initialStates: haSpecToArray(initialHaSpec),
   })
+  const gridwiseServer = new FakeGridwiseServer({
+    acceptedTokens: [gridwiseAuth],
+    initialMode: { kind: 'generating', solarW: 4250 },
+    now,
+  })
 
   const { url: haUrl } = await haServer.start()
+  const { baseUrl: gridwiseBaseUrl } = await gridwiseServer.start()
   const haClient = new ReadOnlyHomeAssistantClient({
     config: {
       url: haUrl,
@@ -619,6 +790,16 @@ export async function startOfflineScenarioServer(
     },
     now,
   })
+  const gridwiseClient = new ReadOnlyGridwiseClient({
+    config: {
+      baseUrl: gridwiseBaseUrl,
+      credential: new GridwiseCredentialBox(gridwiseAuth),
+      timeoutMs: 1_500,
+      maxAgeSeconds: 60,
+      maxFutureSkewSeconds: 5,
+    },
+    now,
+  })
 
   let controlPlane: RunningGovernedControlPlane | undefined
   try {
@@ -630,9 +811,12 @@ export async function startOfflineScenarioServer(
       'door:garage-left',
       'door:garage-right',
     ])
+    const solarMeterSummaries = buildSolarMeterSummaries(topology, ['energy:solar-main'])
 
     const countingReader = new CountingGarageDoorSubstrateReader(haClient)
     const correlatedReader = new CorrelatedGarageDoorSubstrateReader(countingReader)
+    const countingSolarReader = new CountingSolarGenerationSubstrateReader(gridwiseClient)
+    const correlatedSolarReader = new CorrelatedSolarGenerationSubstrateReader(countingSolarReader)
     const issuer = createSyntheticTokenIssuer({
       algorithm: 'EdDSA',
       now,
@@ -647,6 +831,7 @@ export async function startOfflineScenarioServer(
       },
       topology,
       reader: correlatedReader,
+      solarReader: correlatedSolarReader,
       authorization: {
         kind: 'openfga_reference',
         tuples: createGovernedDemoAuthorizationTuples(),
@@ -657,6 +842,7 @@ export async function startOfflineScenarioServer(
       clock: now,
     })
     correlatedReader.attachContextStore(controlPlane.contextStore)
+    correlatedSolarReader.attachContextStore(controlPlane.contextStore)
 
     let haDisconnected = false
     let releaseAuthHold: (() => void) | undefined
@@ -664,7 +850,7 @@ export async function startOfflineScenarioServer(
     let activeSessionToken = ''
 
     const mintSessionTokenForScenario = (scenarioId: string): string => {
-      if (scenarioId === 'authz-denied') {
+      if (scenarioId === 'authz-denied' || scenarioId === 'solar-authz-denied') {
         return issuer.issueDelegatedAgentToken({
           sub: HOME_STATUS_PRINCIPAL_SUB,
           actorSub: 'user:neighbor',
@@ -775,13 +961,18 @@ export async function startOfflineScenarioServer(
         }
       }
 
+      gridwiseServer.setMode(resolveGridwiseModeForScenario(scenarioId))
+
       const sessionMode: OfflineScenarioSessionMode =
-        scenarioId === 'authz-denied'
+        scenarioId === 'authz-denied' || scenarioId === 'solar-authz-denied'
           ? 'delegated_unauthorized_neighbor'
           : scenarioId === 'authz-undelegated'
             ? 'autonomous_undelegated_agent'
             : 'delegated_homeowner'
-      const delegatedActorSub = scenarioId === 'authz-denied' ? 'user:neighbor' : 'user:homeowner'
+      const delegatedActorSub =
+        scenarioId === 'authz-denied' || scenarioId === 'solar-authz-denied'
+          ? 'user:neighbor'
+          : 'user:homeowner'
       const doors = scenarioId === 'multi-door' ? multiDoorSummaries : singleDoorSummaries
 
       activeSessionToken = mintSessionTokenForScenario(scenarioId)
@@ -792,6 +983,7 @@ export async function startOfflineScenarioServer(
         delegatedActorSub,
         sessionMode,
         doors,
+        solarMeters: solarMeterSummaries,
       })
 
       return Object.freeze({
@@ -815,6 +1007,7 @@ export async function startOfflineScenarioServer(
         await cp.close(reason)
         await haClient.close()
         await haServer.stop()
+        await gridwiseServer.stop()
       })()
       return closePromise
     }
@@ -831,10 +1024,13 @@ export async function startOfflineScenarioServer(
         const events = await cp.auditSink.queryByCorrelationId(correlationId)
         const authzEvent = events.find((event) => event.event_type === 'household.authz.decided')
         const bufferHealth = await cp.auditSink.getHealth()
+        const combinedReadCount =
+          correlatedReader.getReadCountForCorrelation(correlationId) +
+          correlatedSolarReader.getReadCountForCorrelation(correlationId)
         return Object.freeze({
           correlationId,
           eventTypes: Object.freeze(events.map((event) => event.event_type)),
-          substrateReadCount: correlatedReader.getReadCountForCorrelation(correlationId),
+          substrateReadCount: combinedReadCount,
           ...(authzEvent !== undefined && authzEvent.event_type === 'household.authz.decided'
             ? {
                 authorizationOutcome: authzEvent.outcome,
@@ -851,10 +1047,14 @@ export async function startOfflineScenarioServer(
         const zeroActuationCommands = receivedHaCommandTypes.every((cmd) =>
           READ_ONLY_HA_COMMAND_SET.has(cmd),
         )
+        const zeroActuationGridwise = gridwiseServer.hasOnlyAllowedReadOnlyRequests()
         return Object.freeze({
           totalSubstrateReads: correlatedReader.getTotalReadCount(),
+          totalSolarReads: correlatedSolarReader.getTotalReadCount(),
+          gridwiseRequestCount: gridwiseServer.getRequestCount(),
           receivedHaCommandTypes,
           zeroActuationCommands,
+          zeroActuationGridwise,
         })
       },
       close,
@@ -865,6 +1065,7 @@ export async function startOfflineScenarioServer(
     }
     await haClient.close().catch(() => undefined)
     await haServer.stop().catch(() => undefined)
+    await gridwiseServer.stop().catch(() => undefined)
     throw error
   }
 }

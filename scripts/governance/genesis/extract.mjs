@@ -371,6 +371,8 @@ const SLICE1_RETAINED_OPENSPEC = new Set([
   'openspec/changes/pi-reproducible-infrastructure/proposal.md',
   'openspec/changes/pi-reproducible-infrastructure/specs/pi-reproducible-infrastructure/spec.md',
   'openspec/changes/pi-reproducible-infrastructure/tasks.md',
+  'openspec/changes/solar-generation-slice/assurance.md',
+  'openspec/changes/solar-generation-slice/proposal.md',
   'openspec/changes/typed-audit-events/assurance.md',
   'openspec/changes/typed-audit-events/design.md',
   'openspec/changes/typed-audit-events/proposal.md',
