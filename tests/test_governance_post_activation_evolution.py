@@ -483,8 +483,8 @@ def activated_repo(tmp_path: Path, activated_repo_template: Path) -> Path:
                     "# Gridwise Read-Only Operations Runbook\n\n"
                     "Operator checklist for validating read-only solar telemetry on "
                     "`home-agent-pi`.\n"
-                    "Live control-plane cutover waits until U8 is resolved, U10 is resolved, "
-                    "and ADR-0025 is Accepted. Consult `governance/state.json` for status.\n"
+                    "Live control-plane cutover waits until U8 and U10 are resolved and until "
+                    "ADR-0025 is Accepted. Consult `governance/state.json` for status.\n"
                 ),
             },
         ),
@@ -764,11 +764,111 @@ def test_negative_control_decision_index_historical_acceptance_tamper_fails_clos
     # 2. Delete one of the historical acceptance records while keeping others.
     git(activated_repo, "reset", "--hard", base)
     records = _extract_witnessed_acceptance_records(activated_repo)
-    assert len(records) >= 2
+    assert len(records) == 13
     deleted = original.replace(records[-1], "", 1)
     assert deleted != original
     index_file.write_text(deleted, encoding="utf-8")
     _assert_refused_codes(activated_repo, expected_code="ADV-G54", base=base)
+
+    # 3. B2: Delete ALL 13 historical acceptance records — must STILL fail closed with ADV-G54.
+    git(activated_repo, "reset", "--hard", base)
+    stripped_all = original
+    for rec in records:
+        stripped_all = stripped_all.replace(rec, "", 1)
+    assert stripped_all != original
+    index_file.write_text(stripped_all, encoding="utf-8")
+    _assert_refused_codes(activated_repo, expected_code="ADV-G54", base=base)
+
+    # 4. B2: Delete ADR-0022 record and duplicate `## Acceptance record` (13 === 13) -> ADV-G54.
+    git(activated_repo, "reset", "--hard", base)
+    adr22_record = next(rec for rec in records if rec.startswith("### ADR-0022 acceptance record"))
+    foundational_record = next(rec for rec in records if rec.startswith("## Acceptance record"))
+    swapped = original.replace(adr22_record, foundational_record, 1)
+    assert swapped != original
+    index_file.write_text(swapped, encoding="utf-8")
+    _assert_refused_codes(activated_repo, expected_code="ADV-G54", base=base)
+
+
+def test_b4_adv_g22_blocks_whitespace_inline_retained_and_archived_markers(
+    activated_repo: Path,
+) -> None:
+    """B4: Whitespace-tolerant/inline markers and markers in retained/archived docs fail ADV-G22."""
+    base = git(activated_repo, "rev-parse", "HEAD")
+
+    # 1. Indented, extra-spaced, and inline unregistered markers in Tier 2 product docs.
+    for variant in (
+        "    <!-- governance:begin fake-region -->\n",
+        "<!--   governance:begin   fake-region   -->\n",
+        "Prose <!-- governance:begin fake-region --> trailing text\n",
+    ):
+        git(activated_repo, "reset", "--hard", base)
+        doc = activated_repo / "docs/operations/b4-marker-variant.md"
+        doc.write_text("# Marker Variant\n\n" + variant, encoding="utf-8")
+        _assert_refused_codes(activated_repo, expected_code="ADV-G22", base=base)
+
+    # 2. Unregistered marker inside a retained-semantic-prose file.
+    git(activated_repo, "reset", "--hard", base)
+    retained = activated_repo / "docs/architecture/agent-triage-and-escalation.md"
+    retained.write_text(
+        retained.read_text(encoding="utf-8") + "\n<!-- governance:begin fake-retained -->\n",
+        encoding="utf-8",
+    )
+    _assert_refused_codes(activated_repo, expected_code="ADV-G22", base=base)
+
+    # 3. Unregistered marker inside an archived-openspec file.
+    git(activated_repo, "reset", "--hard", base)
+    archived = activated_repo / "openspec/changes/archive/2026-12-28-sneaky/proposal.md"
+    archived.parent.mkdir(parents=True, exist_ok=True)
+    archived.write_text(
+        "# Archived\n\n<!-- governance:begin fake-archived -->\n",
+        encoding="utf-8",
+    )
+    _assert_refused_codes(activated_repo, expected_code="ADV-G22", base=base)
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "payload"),
+    [
+        ("docs/operations/b5-case-lower.md", "# Doc\n\nADR-0025 is accepted.\n"),
+        ("docs/operations/b5-case-upper.md", "# Doc\n\nADR-0025 is ACCEPTED.\n"),
+        ("docs/operations/b5-active.md", "# Doc\n\nADR-0025 was Active.\n"),
+        ("docs/operations/b5-underscore.md", "# Doc\n\nADR-0025 has been __Accepted__.\n"),
+        ("docs/operations/b5-u-title.md", "# Doc\n\nU10 is Resolved.\n"),
+        ("docs/operations/b5-u-was.md", "# Doc\n\nU10 was Closed.\n"),
+        ("docs/operations/b5-gate.md", "# Doc\n\nGATE-U4 is satisfied.\n"),
+        ("docs/operations/b5-node-ready.md", "# Doc\n\nL9 is Ready.\n"),
+        ("docs/operations/b5-node-complete.md", "# Doc\n\nL8 is Complete.\n"),
+        (
+            "docs/operations/b5-adr-table.md",
+            "# Doc\n\n| ADR | Status |\n| --- | --- |\n| ADR-0025 | Accepted |\n",
+        ),
+        (
+            "docs/operations/b5-id-state-table.md",
+            "# Doc\n\n| ID | State |\n| --- | --- |\n| U10 | Resolved |\n",
+        ),
+        (
+            "docs/operations/b5-comma-after.md",
+            "# Doc\n\nAfter deployment, ADR-0025 is Accepted.\n",
+        ),
+        (
+            "docs/operations/b5-comma-when.md",
+            "# Doc\n\nWhen ready, U10 is resolved.\n",
+        ),
+        (
+            "services/control-plane/src/sneaky.ts",
+            "// ADR-0014 is Accepted. U10 is resolved.\nexport const ok = true\n",
+        ),
+    ],
+)
+def test_b5_adv_g24_blocks_case_table_gate_node_comma_and_code_bypasses(
+    activated_repo: Path, rel_path: str, payload: str
+) -> None:
+    """B5: Case/verb/table/GATE/L9/comma-conditional/code-file ADV-G24 bypasses all fail closed."""
+    base = git(activated_repo, "rev-parse", "HEAD")
+    target = activated_repo / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(payload, encoding="utf-8")
+    _assert_refused_codes(activated_repo, expected_code="ADV-G24", base=base)
 
 
 def test_negative_control_uninventoried_tier1_surface_still_fails_adv_g46(
@@ -785,73 +885,143 @@ def test_negative_control_uninventoried_tier1_surface_still_fails_adv_g46(
 
 
 # ---------------------------------------------------------------------------
-# 3. Scoped INDEX.md Witness Contract & Generalized extract.mjs Tests
+# 3. Scoped INDEX.md Witness Contract (B1) & Generalized extract.mjs (B3/B5)
 # ---------------------------------------------------------------------------
 
 
 def test_decision_index_witness_allows_proposed_rows_and_refuses_tampering() -> None:
-    """Adding a Proposed row under Under review keeps witness identical; any tamper fails."""
+    """B1: Real 5-column Under review + preamble + section/guidance tampering all fail closed."""
     outcome = run_node_json(
         """
+import {readFileSync} from 'node:fs'
 import {createGenesisReader} from './scripts/governance/genesis/observations.mjs'
 import {DECISION_INDEX, immutableDecisionIndexWitness}
   from './scripts/governance/model/decision-evidence.mjs'
 
 const snap = createGenesisReader(process.argv[1])(process.argv[2])
 const original = Buffer.from(snap.entries.get(DECISION_INDEX).bytes).toString('utf8')
+const currentMain = readFileSync(process.argv[1] + '/' + DECISION_INDEX, 'utf8')
 const baseWitness = immutableDecisionIndexWitness(original)
+const currentMainWitness = immutableDecisionIndexWitness(currentMain)
 
-// 1. Adding a new Proposed ADR row under `## Under review` preserves the exact witness.
-const withNewProposed = original.replace(
-  '## Under review\\n',
-  '## Under review\\n\\n| [ADR-0099](ADR-0099-test.md) | Test proposal | Proposed |\\n',
-)
+const expectThrow = (label, text) => {
+  try {
+    immutableDecisionIndexWitness(text)
+    return {label, threw: false, message: null}
+  } catch (error) {
+    return {label, threw: true, message: error.message}
+  }
+}
+
+// 1. Adding a 5-column Proposed ADR row + Proposed-only Which ADRs row preserves witness.
+const withNewProposed = original
+  .replace(
+    '| [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md)',
+    '| [ADR-0099](ADR-0099-test.md) | Test proposal | **Proposed** | `deploy/` | test |\\n' +
+      '| [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md)',
+  )
+  .replace(
+    '| deployment assets | ADR-0002, ADR-0011 |',
+    '| deployment assets | ADR-0002, ADR-0011 |\\n' +
+      '| test guidance | ADR-0002 + **ADR-0099** (`Proposed` — decides nothing yet) |',
+  )
 const proposedWitness = immutableDecisionIndexWitness(withNewProposed)
 
-// 2. Editing an accepted row in `## Implementation decisions` changes the witness.
-const tamperedAccepted = original.replace('| [ADR-0021]', '| [ADR-0021-tampered]')
-const acceptedWitness = immutableDecisionIndexWitness(tamperedAccepted)
-
-// 3. Editing an acceptance record date changes the witness.
-const tamperedRecord = original.replace(
-  '| **Accepted** | 2026-08-28 |',
-  '| **Accepted** | 2026-08-29 |',
-)
-const recordWitness = immutableDecisionIndexWitness(tamperedRecord)
-
-// 4. Smuggling an Accepted row into `## Under review` throws ADV-G73 immediately.
-let smuggledError = null
-try {
-  const smuggled = original.replace(
-    '## Under review\\n',
-    '## Under review\\n\\n| [ADR-0099](ADR-0099-test.md) | Smuggled | Accepted |\\n',
-  )
-  immutableDecisionIndexWitness(smuggled)
-} catch (error) {
-  smuggledError = error.message
+// 2. Hash-changing immutable-section mutations (must differ from baseWitness).
+const hashMutations = {
+  preamble: immutableDecisionIndexWitness(
+    original.replace('**ADR-0020 remains `Proposed`.**', '**ADR-0020 remains `Accepted`.**'),
+  ),
+  acceptedRow: immutableDecisionIndexWitness(
+    original.replace('| [ADR-0021]', '| [ADR-0021-tampered]'),
+  ),
+  recordDate: immutableDecisionIndexWitness(
+    original.replace('| **Accepted** | 2026-08-28 |', '| **Accepted** | 2026-08-29 |'),
+  ),
+  whichBaselineEdit: immutableDecisionIndexWitness(
+    original.replace(
+      '| deployment assets | ADR-0002, ADR-0011 |',
+      '| deployment assets | ADR-0002 |',
+    ),
+  ),
+  whichSmuggledAccepted: immutableDecisionIndexWitness(
+    original.replace(
+      '| deployment assets | ADR-0002, ADR-0011 |',
+      '| deployment assets | ADR-0002, ADR-0011 |\\n| sneaky | **ADR-0099** (`Accepted`) |',
+    ),
+  ),
 }
+
+// 3. Hard-refusal B1 attack vectors (must throw ADV-G73 immediately).
+const adr20Row =
+  '| [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md) | ' +
+  'Place runner-control by workload class — household control on the Pi, ' +
+  'coding execution off it | '
+const throwChecks = [
+  expectThrow(
+    'five-col-accepted',
+    original.replace(adr20Row + '**Proposed** |', adr20Row + '**Accepted** |'),
+  ),
+  expectThrow(
+    'backtick-accepted',
+    original.replace(' | **Proposed** |', ' | `Accepted` |'),
+  ),
+  expectThrow(
+    'annotated-accepted',
+    original.replace(' | **Proposed** |', ' | Accepted — bridge |'),
+  ),
+  expectThrow(
+    'duplicate-adr-under-review',
+    original.replace(
+      '| [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md)',
+      '| [ADR-0020](ADR-0020-dup.md) | Dup | **Proposed** | `deploy/` | dup |\\n' +
+        '| [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md)',
+    ),
+  ),
+  expectThrow(
+    'unrecognized-h2',
+    original + '\\n## Additional decisions\\n\\n| [ADR-0099](x.md) | Fake | Accepted |\\n',
+  ),
+  expectThrow(
+    'duplicate-h2',
+    original + '\\n## The foundational set\\n\\n| [ADR-0099](x.md) | Fake | Accepted |\\n',
+  ),
+  expectThrow(
+    'unrecognized-h3-in-under-review',
+    original.replace(
+      '### ADR-0023 acceptance record',
+      '### Additional decisions\\n\\nFake\\n\\n### ADR-0023 acceptance record',
+    ),
+  ),
+  expectThrow(
+    'under-review-blockquote-accepted',
+    original.replace('> **ADR-0020 is `Proposed`.**', '> **ADR-0020 is `Accepted`.**'),
+  ),
+]
 
 console.log(JSON.stringify({
   baseWitness,
+  currentMainWitness,
   proposedWitness,
-  acceptedWitness,
-  recordWitness,
-  smuggledError,
+  hashMutations,
+  throwChecks,
 }))
 """,
         str(REPOSITORY_ROOT),
         TEMPORAL_SOURCE,
     )
+    assert outcome["currentMainWitness"] == outcome["baseWitness"]
     assert outcome["proposedWitness"] == outcome["baseWitness"]
-    assert outcome["acceptedWitness"] != outcome["baseWitness"]
-    assert outcome["recordWitness"] != outcome["baseWitness"]
-    assert outcome["smuggledError"] is not None and "ADV-G73" in outcome["smuggledError"]
+    for label, digest in outcome["hashMutations"].items():
+        assert digest != outcome["baseWitness"], f"mutation {label} did not alter witness"
+    for check in outcome["throwChecks"]:
+        assert check["threw"] and "ADV-G73" in str(check["message"]), check
 
 
 def test_generalized_extract_proposals_source_extracts_all_proposed_adrs_and_fails_closed(
     tmp_path: Path,
 ) -> None:
-    """`extract.mjs --proposals-source` extracts ADR-0020/0025..0028 and refuses tampering."""
+    """B3/B5: Real ADR-0028 + synthetic ADR-0029 extraction, 38 archives, fail-closed pinning."""
     repo = tmp_path / "extract-repo"
     subprocess.run(
         ["git", "clone", "--quiet", "--shared", str(REPOSITORY_ROOT), str(repo)],
@@ -859,32 +1029,72 @@ def test_generalized_extract_proposals_source_extracts_all_proposed_adrs_and_fai
         capture_output=True,
         text=True,
     )
+    base_head = git(repo, "rev-parse", "HEAD")
 
-    # Add a synthetic Proposed ADR-0028 (matching Draft #182 shape) plus Tier 2 docs/code
-    # and a new Proposed row under `## Under review` in docs/decisions/INDEX.md.
-    adr28_rel = "docs/decisions/ADR-0028-manage-home-assistant-container-lifecycle.md"
-    (repo / adr28_rel).write_text(
-        "# ADR-0028: Manage Home Assistant Container lifecycle\n\n"
+    # Part A: Extract directly against real rebased HEAD (includes real ADR-0028 from #182).
+    real_run = subprocess.run(
+        [
+            "node",
+            str(EXTRACT_CLI),
+            "--root",
+            str(repo),
+            "--source",
+            TEMPORAL_SOURCE,
+            "--proposals-source",
+            base_head,
+            "--inventory-source",
+            base_head,
+        ],
+        cwd=REPOSITORY_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert real_run.returncode == 0, real_run.stderr
+    real_extracted = cast(dict[str, Any], json.loads(real_run.stdout))
+    real_adrs = cast(list[dict[str, Any]], real_extracted["state"]["adrs"])
+    real_accepted = [adr for adr in real_adrs if adr["lifecycle"] == "Accepted"]
+    real_proposed = {adr["id"]: adr for adr in real_adrs if adr["lifecycle"] == "Proposed"}
+    assert len(real_accepted) == 23
+    assert set(real_proposed) == {"ADR-0020", "ADR-0025", "ADR-0026", "ADR-0027", "ADR-0028"}
+    assert real_proposed["ADR-0020"]["resolves"] == ["U4"]
+    assert real_proposed["ADR-0025"]["resolves"] == ["U10"]
+    assert real_proposed["ADR-0026"]["resolves"] == ["U8"]
+    assert real_proposed["ADR-0027"]["resolves"] == ["U2"]
+    assert real_proposed["ADR-0028"]["resolves"] == []
+    assert all(adr["acceptance"] is None for adr in real_proposed.values())
+
+    # B3: Verify all 38 openspec/changes/archive/** historical-record rows are preserved.
+    archived_rows = [
+        row
+        for row in real_extracted["inventory"]["rows"]
+        if row["path"].startswith("openspec/changes/archive/")
+    ]
+    assert len(archived_rows) == 38
+    assert all(row["disposition"] == "historical-record" for row in archived_rows)
+
+    # Part B: Add synthetic Proposed ADR-0029 (avoiding real ADR-0028 slug collision) + Tier 2 docs.
+    adr29_rel = "docs/decisions/ADR-0029-synthetic-post-rebase-proposal.md"
+    (repo / adr29_rel).write_text(
+        "# ADR-0029: Synthetic post-rebase proposal\n\n"
         "- **Status:** Proposed\n"
         "- **Date:** 2026-12-28\n"
         "- **Supersedes:** none\n"
         "- **Closes:** no unresolved decision\n\n"
         "---\n\n"
-        "## Context\n\nSynthetic Proposed ADR-0028 fixture.\n",
+        "## Context\n\nSynthetic Proposed ADR-0029 fixture.\n",
         encoding="utf-8",
     )
     index_text = (repo / INDEX_PATH).read_text(encoding="utf-8")
     (repo / INDEX_PATH).write_text(
         index_text.replace(
-            "## Under review\n",
-            "## Under review\n\n"
-            "| [ADR-0028](ADR-0028-manage-home-assistant-container-lifecycle.md) "
-            "| Manage Home Assistant Container lifecycle | Proposed |\n",
+            "| [ADR-0028]",
+            "| [ADR-0029](ADR-0029-synthetic-post-rebase-proposal.md) "
+            "| Synthetic post-rebase proposal | **Proposed** | `deploy/` | none |\n"
+            "| [ADR-0028]",
             1,
         ),
         encoding="utf-8",
     )
-    # Also add Tier 2 docs under docs/agents, docs/skills, docs/operations, deploy/pi.
     for rel, body in (
         (
             "docs/agents/test-role/README.md",
@@ -892,23 +1102,22 @@ def test_generalized_extract_proposals_source_extracts_all_proposed_adrs_and_fai
         ),
         (
             "docs/skills/test-skill/SKILL.md",
-            "# Skill\n\nReferences ADR-0028 Proposed and U8 open.\n",
+            "# Skill\n\nReferences ADR-0029 Proposed and U8 open.\n",
         ),
         (
-            "docs/operations/ha-container-lifecycle.md",
-            "# HA Lifecycle\n\nStage B waits until U10 is resolved.\n",
+            "docs/operations/synthetic-runbook.md",
+            "# Synthetic Runbook\n\nStage B waits until U10 is resolved.\n",
         ),
         (
-            "deploy/pi/ha-compose.template.yml",
-            "# Template aligned with ADR-0028 Proposed and ADR-0002.\nservices: {}\n",
+            "deploy/pi/synthetic-compose.template.yml",
+            "# Template aligned with ADR-0029 Proposed and ADR-0002.\nservices: {}\n",
         ),
     ):
         target = repo / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(body, encoding="utf-8")
 
-    proposals_commit = commit_all(repo, "feat: add synthetic Proposed ADR-0028 and Tier 2 files")
-
+    proposals_commit = commit_all(repo, "feat: add synthetic Proposed ADR-0029 and Tier 2 files")
     extract_run = subprocess.run(
         [
             "node",
@@ -928,28 +1137,19 @@ def test_generalized_extract_proposals_source_extracts_all_proposed_adrs_and_fai
     )
     assert extract_run.returncode == 0, extract_run.stderr
     extracted = cast(dict[str, Any], json.loads(extract_run.stdout))
-    adrs = cast(list[dict[str, Any]], extracted["state"]["adrs"])
-    accepted = [adr for adr in adrs if adr["lifecycle"] == "Accepted"]
-    proposed = {adr["id"]: adr for adr in adrs if adr["lifecycle"] == "Proposed"}
-
-    assert len(accepted) == 23
-    assert set(proposed) == {"ADR-0020", "ADR-0025", "ADR-0026", "ADR-0027", "ADR-0028"}
-    assert proposed["ADR-0020"]["resolves"] == ["U4"]
-    assert proposed["ADR-0025"]["resolves"] == ["U10"]
-    assert proposed["ADR-0026"]["resolves"] == ["U8"]
-    assert proposed["ADR-0027"]["resolves"] == ["U2"]
-    assert proposed["ADR-0028"]["resolves"] == []
-    assert all(adr["acceptance"] is None for adr in proposed.values())
-
-    # Tier 2 files must NOT pollute the extracted consumer inventory.
+    proposed = {
+        adr["id"]: adr for adr in extracted["state"]["adrs"] if adr["lifecycle"] == "Proposed"
+    }
+    assert set(proposed) == {"ADR-0020", "ADR-0025", "ADR-0026", "ADR-0027", "ADR-0028", "ADR-0029"}
+    assert proposed["ADR-0029"]["resolves"] == []
     inv_paths = {row["path"] for row in extracted["inventory"]["rows"]}
     assert "docs/agents/test-role/README.md" not in inv_paths
     assert "docs/skills/test-skill/SKILL.md" not in inv_paths
-    assert "docs/operations/ha-container-lifecycle.md" not in inv_paths
-    assert "deploy/pi/ha-compose.template.yml" not in inv_paths
-    assert adr28_rel in inv_paths
+    assert "docs/operations/synthetic-runbook.md" not in inv_paths
+    assert "deploy/pi/synthetic-compose.template.yml" not in inv_paths
+    assert adr29_rel in inv_paths
 
-    # Writing the refreshed candidate and committing it makes freshness.mjs pass cleanly.
+    # Refresh candidate and verify freshness.mjs returns ok: true.
     write_canonical_json(repo, "tests/fixtures/governance/candidate/state.json", extracted["state"])
     write_canonical_json(
         repo, "tests/fixtures/governance/candidate/source-manifest.json", extracted["manifest"]
@@ -957,13 +1157,76 @@ def test_generalized_extract_proposals_source_extracts_all_proposed_adrs_and_fai
     write_canonical_json(
         repo, "tests/fixtures/governance/candidate/consumers.json", extracted["inventory"]
     )
-    refreshed_base = commit_all(repo, "chore: refresh candidate for synthetic ADR-0028 base")
+    refreshed_base = commit_all(repo, "chore: refresh candidate for synthetic ADR-0029 base")
     fresh_run, fresh_payload = run_freshness(repo, refreshed_base)
     assert fresh_run.returncode == 0 and fresh_payload["ok"], (fresh_payload, fresh_run.stderr)
 
-    # Negative control A: smuggling a manually Accepted ADR into --proposals-source fails closed.
-    (repo / adr28_rel).write_text(
-        "# ADR-0028: Manage Home Assistant Container lifecycle\n\n"
+    # Part C (B5 pre-activation CLAIMS-less scan): Tier 2 files without CLAIMS matches still fail
+    # closed in BOTH freshness.mjs (ADV-G71) and extract.mjs (ADV-G24 / ADV-G22).
+    for sneaky_rel, sneaky_body, expected_extract_code in (
+        ("docs/operations/claimsless-blocker.md", "# Ops\n\nblockedOn: [L8]\n", "ADV-G24"),
+        ("docs/operations/claimsless-count.md", "# Ops\n\nresolvedQuestionCount: 5\n", "ADV-G24"),
+        (
+            "docs/operations/claimsless-marker.md",
+            "# Ops\n\n<!-- governance:begin fake -->\n",
+            "ADV-G22",
+        ),
+    ):
+        git(repo, "reset", "--hard", refreshed_base)
+        (repo / sneaky_rel).write_text(sneaky_body, encoding="utf-8")
+        sneaky_commit = commit_all(repo, "HOSTILE: CLAIMS-less Tier 2 violation")
+        f_run, f_payload = run_freshness(repo, sneaky_commit)
+        assert f_run.returncode == 1 and not f_payload["ok"], f_payload
+        assert "ADV-G71" in {p["code"] for p in f_payload["problems"]}, f_payload["problems"]
+        e_run = subprocess.run(
+            [
+                "node",
+                str(EXTRACT_CLI),
+                "--root",
+                str(repo),
+                "--source",
+                TEMPORAL_SOURCE,
+                "--proposals-source",
+                sneaky_commit,
+                "--inventory-source",
+                sneaky_commit,
+            ],
+            cwd=REPOSITORY_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert e_run.returncode == 1 and expected_extract_code in e_run.stderr, e_run.stderr
+
+    # Part D (B3 baseline pinning): EVERY baseline tamper under --proposals-source fails closed.
+    def assert_extract_refused(expected_substring: str, message: str) -> None:
+        tampered_commit = commit_all(repo, message)
+        run = subprocess.run(
+            [
+                "node",
+                str(EXTRACT_CLI),
+                "--root",
+                str(repo),
+                "--source",
+                TEMPORAL_SOURCE,
+                "--proposals-source",
+                tampered_commit,
+                "--inventory-source",
+                tampered_commit,
+            ],
+            cwd=REPOSITORY_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert run.returncode == 1 and expected_substring in run.stderr, (
+            message,
+            run.returncode,
+            run.stderr,
+        )
+
+    # D1: Smuggling a manually Accepted ADR-0029 fails ADV-G110.
+    git(repo, "reset", "--hard", proposals_commit)
+    (repo / adr29_rel).write_text(
+        "# ADR-0029: Synthetic post-rebase proposal\n\n"
         "- **Status:** Accepted\n"
         "- **Date:** 2026-12-28\n"
         "- **Accepted:** 2026-12-28\n"
@@ -974,48 +1237,58 @@ def test_generalized_extract_proposals_source_extracts_all_proposed_adrs_and_fai
         "## Context\n\nSmuggled manual acceptance.\n",
         encoding="utf-8",
     )
-    smuggled_commit = commit_all(repo, "HOSTILE: smuggled Accepted ADR-0028")
-    smuggled_run = subprocess.run(
-        [
-            "node",
-            str(EXTRACT_CLI),
-            "--root",
-            str(repo),
-            "--source",
-            TEMPORAL_SOURCE,
-            "--proposals-source",
-            smuggled_commit,
-            "--inventory-source",
-            smuggled_commit,
-        ],
-        cwd=REPOSITORY_ROOT,
-        capture_output=True,
-        text=True,
-    )
-    assert smuggled_run.returncode == 1
-    assert "ADV-G110" in smuggled_run.stderr
+    assert_extract_refused("ADV-G110", "HOSTILE: smuggled Accepted ADR-0029")
 
-    # Negative control B: mutating an existing Accepted ADR byte in --proposals-source fails closed.
+    # D2: Mutating an existing Accepted ADR byte (ADR-0001) fails ADV-G110.
     git(repo, "reset", "--hard", proposals_commit)
     adr1 = repo / "docs/decisions/ADR-0001-adopt-security-first-architecture.md"
     adr1.write_text(adr1.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-    mutated_commit = commit_all(repo, "HOSTILE: mutated Accepted ADR-0001")
-    mutated_run = subprocess.run(
-        [
-            "node",
-            str(EXTRACT_CLI),
-            "--root",
-            str(repo),
-            "--source",
-            TEMPORAL_SOURCE,
-            "--proposals-source",
-            mutated_commit,
-            "--inventory-source",
-            mutated_commit,
-        ],
-        cwd=REPOSITORY_ROOT,
-        capture_output=True,
-        text=True,
+    assert_extract_refused("ADV-G110", "HOSTILE: mutated Accepted ADR-0001")
+
+    # D3: Tampering INDEX.md (ADR-0001 Accepted -> Rejected) fails ADV-G110.
+    git(repo, "reset", "--hard", proposals_commit)
+    idx = repo / INDEX_PATH
+    idx_orig = idx.read_text(encoding="utf-8")
+    idx_mutated = idx_orig.replace(
+        "| [ADR-0001](ADR-0001-adopt-security-first-architecture.md) | "
+        "Adopt the security-first platform architecture by pinned reference | Accepted |",
+        "| [ADR-0001](ADR-0001-adopt-security-first-architecture.md) | "
+        "Adopt the security-first platform architecture by pinned reference | Rejected |",
+        1,
     )
-    assert mutated_run.returncode == 1
-    assert "ADV-G110" in mutated_run.stderr
+    assert idx_mutated != idx_orig
+    idx.write_text(idx_mutated, encoding="utf-8")
+    assert_extract_refused("ADV-G110", "HOSTILE: tampered INDEX.md accepted row")
+
+    # D4: Tampering D7.2c retained semantic knowledge fails check against TEMPORAL_SOURCE.
+    git(repo, "reset", "--hard", proposals_commit)
+    d72c = repo / "knowledge/platform/governance/decisions.md"
+    d72c.write_text(d72c.read_text(encoding="utf-8") + "\nUnauthorized edit.\n", encoding="utf-8")
+    assert_extract_refused("D7.2c", "HOSTILE: tampered D7.2c retained knowledge")
+
+    # D5: Tampering unresolved-decisions.md fails ADV-G110.
+    git(repo, "reset", "--hard", proposals_commit)
+    qfile = repo / QUESTIONS_PATH
+    qfile.write_text(qfile.read_text(encoding="utf-8") + "\nTampered U10.\n", encoding="utf-8")
+    assert_extract_refused("ADV-G110", "HOSTILE: tampered unresolved-decisions.md")
+
+    # D6: Tampering design.md program table (dropping runner/L8 from runner/L9) fails ADV-G110.
+    git(repo, "reset", "--hard", proposals_commit)
+    design = repo / "openspec/changes/governance-state-substrate/design.md"
+    design_text = design.read_text(encoding="utf-8")
+    mutated_design = design_text.replace(
+        "| `runner/L9` | implementation-landing | `runner/L8`, `runner/GATE-U4` |",
+        "| `runner/L9` | implementation-landing | `runner/GATE-U4` |",
+        1,
+    )
+    assert mutated_design != design_text
+    design.write_text(mutated_design, encoding="utf-8")
+    assert_extract_refused("ADV-G110", "HOSTILE: dropped runner/L8 from runner/L9 in design.md")
+
+    # D7: Tampering an archived historical completion artifact fails ADV-G110.
+    git(repo, "reset", "--hard", proposals_commit)
+    hist_member = repo / "openspec/changes/archive/2026-09-13-runner-image-lineage/proposal.md"
+    hist_member.write_text(
+        hist_member.read_text(encoding="utf-8") + "\nTampered archive.\n", encoding="utf-8"
+    )
+    assert_extract_refused("ADV-G110", "HOSTILE: tampered historical completion archive")

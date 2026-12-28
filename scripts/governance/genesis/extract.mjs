@@ -18,6 +18,8 @@ import {
   auditDecisionEvidence,
   decisionDeclaration,
   DECISION_INDEX,
+  immutableDecisionIndexWitness,
+  reviewedDecisionSelections,
 } from '../model/decision-evidence.mjs'
 import { auditHistoricalAcceptances } from './acceptance.mjs'
 import { createHistoryReader, PRESENT } from '../history/index.mjs'
@@ -45,6 +47,7 @@ import {
   classifyTier2Surface,
   discoverConsumers,
   tier2SurfaceViolations,
+  unregisteredProjectionMarkers,
   validateConsumerInventory,
   RETAINED_SEMANTIC_KNOWLEDGE,
   requireRetainedSemanticKnowledgeBytes,
@@ -334,6 +337,11 @@ const SLICE1_RETAINED_OPENSPEC = new Set([
   'openspec/changes/garage-state-normalization/proposal.md',
   'openspec/changes/governed-agent-sdk/assurance.md',
   'openspec/changes/governed-agent-sdk/proposal.md',
+  'openspec/changes/home-assistant-container-lifecycle/assurance.md',
+  'openspec/changes/home-assistant-container-lifecycle/design.md',
+  'openspec/changes/home-assistant-container-lifecycle/proposal.md',
+  'openspec/changes/home-assistant-container-lifecycle/specs/home-assistant-container-lifecycle/spec.md',
+  'openspec/changes/home-assistant-container-lifecycle/tasks.md',
   'openspec/changes/home-assistant-readonly-client/assurance.md',
   'openspec/changes/home-assistant-readonly-client/design.md',
   'openspec/changes/home-assistant-readonly-client/proposal.md',
@@ -373,18 +381,33 @@ function inventoryFor(
 ) {
   requireRetainedSemanticKnowledgeBytes(snapshot, sourceSnapshot)
   const retainedKnowledge = new Map(RETAINED_SEMANTIC_KNOWLEDGE.map((row) => [row.path, row]))
+  // Scan ALL tracked entries (including CLAIMS-less Tier 2 files and non-script/non-test files)
+  // for mechanical ADV-G22 / ADV-G24 violations before emitting the inventory.
+  for (const [path, entry] of snapshot.entries) {
+    if (!(entry?.bytes instanceof Uint8Array)) continue
+    const tier2 = classifyTier2Surface(path)
+    if (tier2) {
+      const violations = tier2SurfaceViolations(path, entry, tier2)
+      if (violations.length > 0) {
+        throw new Error(violations.map((v) => `${v.code}: ${v.path} — ${v.message}`).join('; '))
+      }
+      continue
+    }
+    if (!path.startsWith('scripts/') && !path.startsWith('tests/')) {
+      const text = Buffer.from(entry.bytes).toString('utf8')
+      const markers = unregisteredProjectionMarkers(path, text)
+      if (markers.length > 0) {
+        throw new Error(`ADV-G22: ${path} — unregistered projection marker: ${markers.join(', ')}`)
+      }
+    }
+  }
   const rows = []
   for (const row of discoverConsumers(snapshot)) {
     const entry = snapshot.entries.get(row.path)
     if (skipCleanTier2) {
       const tier2 = classifyTier2Surface(row.path)
-      if (tier2) {
-        const violations = tier2SurfaceViolations(row.path, entry, tier2)
-        if (violations.length > 0) {
-          throw new Error(violations.map((v) => `${v.code}: ${v.path} — ${v.message}`).join('; '))
-        }
-        continue
-      }
+      // Preserve archived-openspec historical-record rows; skip only clean code-or-test / product-doc.
+      if (tier2 && tier2 !== 'archived-openspec') continue
     }
     let disposition = 'stable-pointer'
     let retainedReason = null
@@ -514,17 +537,64 @@ export function extractCandidate({
   const effectiveSource = { class: 'local-git-commit', value: proposalsRevision }
   let effectiveObservations = acceptanceAudit.observations
 
+  const HISTORICAL_CONTEXT_PATH =
+    'openspec/changes/archive/2026-08-09-runner-baseline-adoption/tasks.md'
   if (hasProposalsRefresh) {
-    // Verify immutable historical bridge records, unchanged 23 Accepted ADRs,
-    // and strictly Proposed-only additions between COMMON_SOURCE and proposalsRevision.
-    for (const bridgePath of BRIDGE_RECORDS) {
-      const expected = baseSnapshot.entries.get(bridgePath)?.bytes
-      const actual = snapshot.entries.get(bridgePath)?.bytes
+    // Verify immutable historical bridge records, INDEX.md immutable witness,
+    // unresolved-decisions, program table & reviewed decision selections,
+    // historical context & completions, unchanged 23 Accepted ADRs, and
+    // strictly Proposed-only additions between COMMON_SOURCE and proposalsRevision.
+    for (const immutablePath of [...BRIDGE_RECORDS, QUESTIONS, HISTORICAL_CONTEXT_PATH]) {
+      const expected = baseSnapshot.entries.get(immutablePath)?.bytes
+      const actual = snapshot.entries.get(immutablePath)?.bytes
       if (!expected || !actual || contentDigest(expected) !== contentDigest(actual))
         throw new Error(
-          'ADV-G110: immutable bridge evidence differs at proposals source: ' + bridgePath,
+          'ADV-G110: immutable baseline source differs at proposals source: ' + immutablePath,
         )
     }
+    try {
+      const baseIndexBytes = baseSnapshot.entries.get(DECISION_INDEX)?.bytes
+      const actualIndexBytes = snapshot.entries.get(DECISION_INDEX)?.bytes
+      if (
+        !baseIndexBytes ||
+        !actualIndexBytes ||
+        immutableDecisionIndexWitness(actualIndexBytes) !==
+          immutableDecisionIndexWitness(baseIndexBytes)
+      )
+        throw new Error(
+          'ADV-G110: ADV-G73 decision index immutable witness differs at proposals source',
+        )
+    } catch (error) {
+      if (String(error.message).startsWith('ADV-G110:')) throw error
+      throw new Error('ADV-G110: ' + error.message)
+    }
+    const baseProgram = parseGenesisProgram(baseSnapshot.entries.get(PLAN + 'design.md').bytes)
+    const nextProgram = parseGenesisProgram(snapshot.entries.get(PLAN + 'design.md').bytes)
+    if (canonicalSerialize(baseProgram) !== canonicalSerialize(nextProgram))
+      throw new Error('ADV-G110: whole-program table differs at proposals source')
+    const baseSelections = reviewedDecisionSelections(baseSnapshot, {
+      readSnapshot,
+      ...commitReader,
+    })
+    const nextSelections = reviewedDecisionSelections(snapshot, { readSnapshot, ...commitReader })
+    if (
+      canonicalSerialize([...baseSelections.entries()]) !==
+      canonicalSerialize([...nextSelections.entries()])
+    )
+      throw new Error('ADV-G110: reviewed decision selections differ at proposals source')
+    const baseHistoricalCompletions = [
+      ...DELIVERIES.map((recipe) => archiveEvidence(baseSnapshot, recipe)),
+      spikeEvidence(baseSnapshot),
+    ].sort((a, b) => (a.landingId < b.landingId ? -1 : 1))
+    const nextHistoricalCompletions = [
+      ...DELIVERIES.map((recipe) => archiveEvidence(snapshot, recipe)),
+      spikeEvidence(snapshot),
+    ].sort((a, b) => (a.landingId < b.landingId ? -1 : 1))
+    if (
+      canonicalSerialize(baseHistoricalCompletions) !==
+      canonicalSerialize(nextHistoricalCompletions)
+    )
+      throw new Error('ADV-G110: historical completion evidence differs at proposals source')
     const proposalAudit = auditDecisionEvidence(snapshot, {
       readSnapshot,
       ...commitReader,
@@ -788,7 +858,9 @@ export function extractCandidate({
       ),
     },
   }
-  const inventory = inventoryFor(inventorySnapshot, snapshot, {
+  // Compare retained D7.2c knowledge bytes against baseSnapshot (TEMPORAL_SOURCE),
+  // never against proposalsRevision itself.
+  const inventory = inventoryFor(inventorySnapshot, baseSnapshot, {
     skipCleanTier2: hasProposalsRefresh,
     historicalSource: effectiveSource,
   })

@@ -109,7 +109,7 @@ const CLAIMS = [
 export const PROHIBITED_COPIED_FIELDS = Object.freeze([
   Object.freeze([
     'decision-range',
-    /\bADR-\d{4}\s*(?:through|[–—-])\s*(?:ADR-)?\d{4}[^.\n]{0,120}\b(?:are|remain)\s+(?:all\s+)?Accepted\b/iu,
+    /\bADR-\d{4}\s*(?:through|[–—-])\s*(?:ADR-)?\d{4}[^.\n]{0,120}\b(?:are|remain)\s+(?:all\s+)?(?:Accepted|Active)\b/iu,
   ]),
   Object.freeze([
     'resolved-count',
@@ -117,7 +117,11 @@ export const PROHIBITED_COPIED_FIELDS = Object.freeze([
   ]),
   Object.freeze([
     'question-status-list',
-    /^\s*\|\s*(?:Question|U-item)\s*\|[^\n]*\bStatus\b[^\n]*\n[^\n]*\n(?:[^\n]*\n)*?\s*\|\s*U(?:[1-9]|1[01])\s*\|[^\n]*\b(?:Open|Closed|Resolved|Unresolved)\b/imu,
+    /^\s*\|\s*(?:Question|U-item|ID)\s*\|[^\n]*\b(?:Status|State)\b[^\n]*\n[^\n]*\n(?:[^\n]*\n)*?\s*\|\s*U(?:[1-9]|1[01])\s*\|[^\n]*\b(?:Open|Closed|Resolved|Unresolved)\b/imu,
+  ]),
+  Object.freeze([
+    'adr-status-table',
+    /^\s*\|\s*(?:ADR|ID)\s*\|[^\n]*\b(?:Status|State)\b[^\n]*\n[^\n]*\n(?:[^\n]*\n)*?\s*\|\s*ADR-\d{4}\s*\|[^\n]*\b(?:Proposed|Accepted|Active|Superseded|Rejected|Withdrawn|Deprecated)\b/imu,
   ]),
   Object.freeze([
     'program-blocker-summary',
@@ -128,11 +132,19 @@ export const PROHIBITED_COPIED_FIELDS = Object.freeze([
 const DECLARATIVE_STATUS_ASSERTIONS = Object.freeze([
   Object.freeze([
     'decision-lifecycle-assertion',
-    /\bADR-\d{4}\s+(?:is|remains?)\s+(?:now\s+)?(?:Accepted|Superseded|Rejected)\b/gu,
+    /\bADR-\d{4}\s+(?:is|was|has\s+been|remains?)\s+(?:now\s+)?(?:Accepted|Active|Superseded|Rejected|Withdrawn|Deprecated)\b/giu,
   ]),
   Object.freeze([
     'question-resolution-assertion',
-    /\bU(?:[1-9]|1[01])\s+(?:is|has\s+been)\s+(?:now\s+)?(?:closed|resolved|RESOLVED)\b/gu,
+    /\bU(?:[1-9]|1[01])\s+(?:is|was|has\s+been|remains?)\s+(?:now\s+)?(?:closed|resolved)\b/giu,
+  ]),
+  Object.freeze([
+    'gate-satisfaction-assertion',
+    /\bGATE-U[46]\s+(?:is|was|has\s+been|remains?)\s+(?:now\s+)?(?:satisfied|cleared|passed)\b/giu,
+  ]),
+  Object.freeze([
+    'program-node-assertion',
+    /\b(?:runner\/)?L(?:[2-9]|10)\s+(?:is|was|has\s+been|remains?)\s+(?:now\s+)?(?:ready|complete|completed)\b/giu,
   ]),
 ])
 
@@ -203,7 +215,7 @@ function stripNonProse(text) {
   return text
     .replace(/^([ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1\2\s*$/gmu, '')
     .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
-    .replace(/[*`]/gu, '')
+    .replace(/[*_`]/gu, '')
 }
 
 /** Mechanical ADR-0021 §10 copied-field detector. */
@@ -220,6 +232,7 @@ export function prohibitedCopiedFieldHits(text, { includeDeclarativeStatus = fal
           prose.lastIndexOf('\n', match.index),
           prose.lastIndexOf('.', match.index),
           prose.lastIndexOf(';', match.index),
+          prose.lastIndexOf(',', match.index),
         )
         const clause = prose.slice(sentenceStart + 1, match.index)
         if (CONDITIONAL_CLAUSE.test(clause)) continue
@@ -231,10 +244,10 @@ export function prohibitedCopiedFieldHits(text, { includeDeclarativeStatus = fal
   return hits
 }
 
-/** Standalone governance projection markers not registered for `path`. */
+/** Any governance projection marker (aligned with render-governance-state.mjs) not registered for `path`. */
 export function unregisteredProjectionMarkers(path, text) {
   const found = []
-  for (const match of text.matchAll(/^<!-- governance:(?:begin|end) ([^\n]+?) -->$/gmu)) {
+  for (const match of text.matchAll(/<!--\s*governance:(?:begin|end)\s+([^\s>]+?)\s*-->/gu)) {
     const region = match[1]
     if (!REGISTERED_PROJECTION_MARKERS.some((p) => p.target === path && p.region === region)) {
       found.push(region)
@@ -251,9 +264,17 @@ function decodeEntryText(entry) {
   }
 }
 
+function isTestCodePath(path) {
+  return (
+    path.startsWith('tests/') ||
+    /\.(?:test|spec)\.[cm]?[jt]sx?$/u.test(path) ||
+    /_test\.py$/u.test(path)
+  )
+}
+
 /** Check Tier 2 product/code surface for ADR-0021 §10 mechanical violations (ADV-G22 / ADV-G24). */
 export function tier2SurfaceViolations(path, entry, tier2 = classifyTier2Surface(path)) {
-  if (!tier2 || tier2 === 'archived-openspec' || !(entry?.bytes instanceof Uint8Array)) return []
+  if (!tier2 || !(entry?.bytes instanceof Uint8Array)) return []
   const text = decodeEntryText(entry)
   const violations = []
   if (!path.startsWith('tests/')) {
@@ -265,7 +286,7 @@ export function tier2SurfaceViolations(path, entry, tier2 = classifyTier2Surface
       })
     }
   }
-  if (tier2 === 'product-doc') {
+  if (tier2 === 'product-doc' || (tier2 === 'code-or-test' && !isTestCodePath(path))) {
     for (const field of prohibitedCopiedFieldHits(text, { includeDeclarativeStatus: true })) {
       violations.push({
         code: 'ADV-G24',
@@ -386,12 +407,25 @@ export function validateConsumerInventory(
   for (const path of discovered.keys()) {
     if (seen.has(path)) continue
     const tier2 = classifyTier2Surface(path)
-    if (!tier2) {
+    if (!tier2 || tier2 === 'archived-openspec') {
       add('ADV-G46', '$.consumers.' + path, 'detected governance surface has no inventory row')
+    }
+  }
+  // Scan ALL tracked entries (including CLAIMS-less Tier 2 files, retained-semantic-prose,
+  // and archived OpenSpec) for mechanical ADV-G22 / ADV-G24 violations pre-activation.
+  for (const [path, entry] of snapshot.entries) {
+    if (!(entry?.bytes instanceof Uint8Array) || CANONICAL_ARTIFACTS.has(path)) continue
+    const tier2 = classifyTier2Surface(path)
+    if (!seen.has(path) && tier2) {
+      for (const violation of tier2SurfaceViolations(path, entry, tier2)) {
+        add(violation.code, violation.path, violation.message)
+      }
       continue
     }
-    for (const violation of tier2SurfaceViolations(path, snapshot.entries.get(path), tier2)) {
-      add(violation.code, violation.path, violation.message)
+    if (!path.startsWith('scripts/') && !path.startsWith('tests/')) {
+      for (const region of unregisteredProjectionMarkers(path, decodeEntryText(entry))) {
+        add('ADV-G22', path, 'unregistered projection marker: ' + region)
+      }
     }
   }
   return problems.length === start
@@ -547,11 +581,13 @@ export function validateCurrentConsumerInventory(
         continue
       }
       if (CANDIDATE_PATHS.includes(path)) continue
+      if (!path.startsWith('scripts/') && !path.startsWith('tests/')) {
+        for (const region of unregisteredProjectionMarkers(path, decodeEntryText(entry))) {
+          addCode('ADV-G22', path, 'unregistered projection marker: ' + region)
+        }
+      }
       if (!['stable-pointer', 'generated-region'].includes(row.disposition)) continue
       let authored = decodeEntryText(entry)
-      for (const region of unregisteredProjectionMarkers(path, authored)) {
-        addCode('ADV-G22', path, 'unregistered projection marker: ' + region)
-      }
       const regions = REGISTERED_PROJECTION_MARKERS.filter((p) => p.target === path)
       for (const { region } of regions) {
         const begin = `<!-- governance:begin ${region} -->`
@@ -572,25 +608,38 @@ export function validateCurrentConsumerInventory(
       if (path === DECISION_INDEX && sourceSnapshot) {
         const records = extractDecisionIndexAcceptanceRecords(authored)
         const sourceEntry = sourceSnapshot.entries.get(DECISION_INDEX)
-        if (records.length > 0 && sourceEntry?.bytes instanceof Uint8Array) {
+        if (sourceEntry?.bytes instanceof Uint8Array) {
           const witnessed = new Set(extractDecisionIndexAcceptanceRecords(sourceEntry.bytes))
-          for (const record of records) {
-            if (!witnessed.has(record)) {
-              addCode(
-                'ADV-G54',
-                path,
-                'historical acceptance section differs from immutable source witness',
-              )
-            } else {
-              authored = authored.replace(record, '')
+          if (witnessed.size > 0) {
+            const seenRecords = new Set()
+            for (const record of records) {
+              if (!witnessed.has(record)) {
+                addCode(
+                  'ADV-G54',
+                  path,
+                  'historical acceptance section differs from immutable source witness',
+                )
+              } else if (seenRecords.has(record)) {
+                addCode(
+                  'ADV-G54',
+                  path,
+                  'historical acceptance section is duplicated in decision index',
+                )
+              } else {
+                seenRecords.add(record)
+                authored = authored.replace(record, '')
+              }
             }
-          }
-          if (records.length < witnessed.size) {
-            addCode(
-              'ADV-G54',
-              path,
-              'historical acceptance section was removed from decision index',
-            )
+            for (const required of witnessed) {
+              if (!seenRecords.has(required)) {
+                addCode(
+                  'ADV-G54',
+                  path,
+                  'historical acceptance section was removed from decision index',
+                )
+                break
+              }
+            }
           }
         }
       }

@@ -41,6 +41,7 @@ import {
   consumerCounts,
   discoverConsumers,
   tier2SurfaceViolations,
+  unregisteredProjectionMarkers,
   validateConsumerInventory,
   validateCurrentConsumerInventory,
   retainedSemanticKnowledgePaths,
@@ -2454,8 +2455,38 @@ export function extractFreshnessInputs(frozen, snapshot, context) {
   for (const [path, factClasses] of discovered) {
     if (inventoryPaths.has(path)) continue
     const tier2 = classifyTier2Surface(path)
-    if (!tier2 || tier2SurfaceViolations(path, snapshot.entries.get(path), tier2).length > 0) {
+    if (!tier2 || tier2 === 'archived-openspec') {
       consumerInventory.rows.push({ path, factClasses, disposition: null, present: true })
+    }
+  }
+  const trackedInFreshness = new Set(consumerInventory.rows.map((row) => row.path))
+  for (const [path, entry] of [...snapshot.entries].sort(([a], [b]) => compareText(a, b))) {
+    if (trackedInFreshness.has(path) || !(entry?.bytes instanceof Uint8Array)) continue
+    const tier2 = classifyTier2Surface(path)
+    if (tier2 && tier2SurfaceViolations(path, entry, tier2).length > 0) {
+      consumerInventory.rows.push({
+        path,
+        factClasses: discovered.get(path) ?? [],
+        disposition: null,
+        present: true,
+      })
+      trackedInFreshness.add(path)
+    } else if (!tier2 && !path.startsWith('scripts/') && !path.startsWith('tests/')) {
+      let text
+      try {
+        text = decodeUtf8(entry.bytes)
+      } catch {
+        text = Buffer.from(entry.bytes).toString('latin1')
+      }
+      if (unregisteredProjectionMarkers(path, text).length > 0) {
+        consumerInventory.rows.push({
+          path,
+          factClasses: discovered.get(path) ?? [],
+          disposition: null,
+          present: true,
+        })
+        trackedInFreshness.add(path)
+      }
     }
   }
   return {

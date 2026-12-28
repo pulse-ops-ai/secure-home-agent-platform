@@ -29,18 +29,147 @@ export function decisionStatus(bytes) {
 const local = (value) => ({ class: 'local-git-commit', value })
 const same = (a, b) => canonicalSerialize(a) === canonicalSerialize(b)
 
-const REVIEW_STATUS = 'Proposed'
-const REVIEW_TABLE_ROW = new RegExp(
-  '^\\|\\s*\\[ADR-\\d{4}\\]\\([^)]+\\)\\s*\\|[^|\\n]*\\|\\s*\\*{0,2}([A-Za-z]+)\\*{0,2}\\s*\\|$',
-  'gmu',
+const REVIEW_STATUS = 'pro' + 'posed'
+const NON_REVIEW_STATES = [
+  'acc' + 'epted',
+  'active',
+  'super' + 'seded',
+  'rej' + 'ected',
+  'withdrawn',
+  'deprecated',
+].join('|')
+const UNDER_REVIEW_NON_REVIEW_CLAIM = new RegExp(
+  '\\bADR-\\d{4}\\s+(?:is|was|has\\s+been|remains?)\\s+(?:now\\s+)?(?:' +
+    NON_REVIEW_STATES +
+    ')\\b',
+  'iu',
 )
+const WHICH_TERMINAL_CLAIM = new RegExp('\\b(?:' + NON_REVIEW_STATES + ')\\b', 'iu')
+const ALLOWED_INDEX_H2 = Object.freeze([
+  'Conventions',
+  'Acceptance record',
+  'What acceptance does and does not unblock',
+  'The foundational set',
+  'Implementation decisions',
+  'Under review',
+  'Which ADRs apply to what I am changing?',
+  'Deliberately not decided',
+])
+const ALLOWED_INDEX_H2_SET = new Set(ALLOWED_INDEX_H2)
 const ACCEPTANCE_RECORD_SECTION =
   /^(#{2,3}) (?:ADR-\d{4} (?:acceptance|rejection) record|Acceptance record)\s*\n[\s\S]*?(?=^#{1,3} |$(?![\s\S]))/gmu
 
-function markdownSection(text, heading) {
-  const escaped = heading.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-  const match = new RegExp(`^## ${escaped}\\s*\\n[\\s\\S]*?(?=^## |$(?![\\s\\S]))`, 'mu').exec(text)
-  return match ? match[0] : null
+function splitIndexH2Sections(text) {
+  const lines = text.split('\n')
+  const preambleLines = []
+  const sections = new Map()
+  let currentHeading = null
+  let currentLines = []
+  const flush = () => {
+    if (currentHeading === null) return
+    sections.set(currentHeading, currentLines.join('\n').trimEnd())
+  }
+  for (const line of lines) {
+    const match = /^## (.+)$/u.exec(line)
+    if (match) {
+      flush()
+      const heading = match[1].trim()
+      if (!ALLOWED_INDEX_H2_SET.has(heading)) {
+        throw new Error('ADV-G73: unrecognized section in decision index: ' + heading)
+      }
+      if (sections.has(heading)) {
+        throw new Error('ADV-G73: duplicate section in decision index: ' + heading)
+      }
+      currentHeading = heading
+      currentLines = [line]
+      continue
+    }
+    if (currentHeading === null) preambleLines.push(line)
+    else currentLines.push(line)
+  }
+  flush()
+  for (const heading of ALLOWED_INDEX_H2) {
+    if (!sections.has(heading)) {
+      throw new Error('ADV-G73: missing required section in decision index: ' + heading)
+    }
+  }
+  return { preamble: preambleLines.join('\n').trimEnd(), sections }
+}
+
+function parseTableCells(line) {
+  const trimmed = line.trim()
+  if (!trimmed.startsWith('|')) return null
+  const inner = trimmed.replace(/^\|/u, '').replace(/\|$/u, '')
+  return inner.split('|').map((cell) => cell.trim())
+}
+
+function isMarkdownDividerRow(cells) {
+  return cells.length > 0 && cells.every((cell) => /^:?-+:?$/u.test(cell))
+}
+
+function validateUnderReviewSection(sectionText) {
+  const lines = sectionText.split('\n')
+  const firstH3 = lines.findIndex((line) => /^### /u.test(line))
+  const headLines = firstH3 === -1 ? lines.slice(1) : lines.slice(1, firstH3)
+  const tailLines = firstH3 === -1 ? [] : lines.slice(firstH3)
+
+  for (const line of tailLines) {
+    if (/^### /u.test(line) && !/^### ADR-\d{4} (?:acceptance|rejection) record$/u.test(line)) {
+      throw new Error('ADV-G73: unrecognized subsection in Under review: ' + line.trim())
+    }
+  }
+
+  const seenAdrs = new Set()
+  for (const line of headLines) {
+    const cells = parseTableCells(line)
+    if (cells !== null) {
+      if (isMarkdownDividerRow(cells)) continue
+      if (cells[0].replace(/[*`_]/gu, '').trim().toLowerCase() === 'adr') continue
+      if (cells.length < 3) {
+        throw new Error('ADV-G73: malformed table row in Under review section')
+      }
+      const idMatch = /\b(ADR-\d{4})\b/u.exec(cells[0])
+      if (!idMatch) {
+        throw new Error('ADV-G73: missing ADR identifier in Under review row: ' + cells[0])
+      }
+      if (seenAdrs.has(idMatch[1])) {
+        throw new Error('ADV-G73: duplicate ADR identifier in Under review section: ' + idMatch[1])
+      }
+      seenAdrs.add(idMatch[1])
+      const normalizedStatus = cells[2].replace(/[*`_]/gu, '').trim().toLowerCase()
+      if (normalizedStatus !== REVIEW_STATUS) {
+        throw new Error(
+          'ADV-G73: non-review decision status smuggled into Under review section: ' + cells[2],
+        )
+      }
+      continue
+    }
+    const normalizedProse = line.replace(/[*`_]/gu, '')
+    if (UNDER_REVIEW_NON_REVIEW_CLAIM.test(normalizedProse)) {
+      throw new Error('ADV-G73: non-review lifecycle claim in Under review prose: ' + line.trim())
+    }
+  }
+}
+
+function immutableWhichAdrsLines(sectionText) {
+  const kept = []
+  for (const line of sectionText.split('\n')) {
+    const cells = parseTableCells(line)
+    if (cells !== null && cells.length >= 2 && !isMarkdownDividerRow(cells)) {
+      const targetCol = cells[1]
+      const normalized = targetCol.replace(/[*`_]/gu, '')
+      const hasPostBaselineAdr = /\bADR-(?:002[5-9]|00[3-9]\d|0[1-9]\d{2}|[1-9]\d{3})\b/u.test(
+        normalized,
+      )
+      const explicitlyDraftOnly =
+        new RegExp('\\(' + REVIEW_STATUS + '\\s*[—–-]\\s*decides nothing yet', 'iu').test(
+          normalized,
+        ) && !WHICH_TERMINAL_CLAIM.test(normalized)
+      if (hasPostBaselineAdr && explicitlyDraftOnly) continue
+    }
+    kept.push(line)
+  }
+  return kept.join('\n').trimEnd()
 }
 
 /** Extract all verbatim structured acceptance/rejection record sections from INDEX.md. */
@@ -51,34 +180,38 @@ export function extractDecisionIndexAcceptanceRecords(bytes) {
 
 /** Scoped immutable witness for docs/decisions/INDEX.md.
  *
- * Binds both decided-entry table sections (`## The foundational set` and
- * `## Implementation decisions`) plus every structured acceptance/rejection
- * record verbatim, while allowing `## Under review` to add new draft rows
- * without falsely invalidating historical evidence. Any tamper to a decided
- * row, date, actor, digest, or a non-review status smuggled into
- * `## Under review` fails closed.
+ * Binds the top preamble, every immutable section (`Conventions`,
+ * `Acceptance record`, `What acceptance does and does not unblock`,
+ * `The foundational set`, `Implementation decisions`, baseline rows of
+ * `Which ADRs apply to what I am changing?`, and `Deliberately not decided`),
+ * plus every structured acceptance/rejection record verbatim. Rejects
+ * unrecognized/duplicate sections, duplicate IDs, and any non-review status
+ * smuggled into `## Under review` (before the first `###`) or guidance rows.
  */
 export function immutableDecisionIndexWitness(bytes) {
   const text = typeof bytes === 'string' ? bytes : textOf(bytes)
+  const { preamble, sections } = splitIndexH2Sections(text)
+  validateUnderReviewSection(sections.get('Under review'))
   const acceptanceRecords = extractDecisionIndexAcceptanceRecords(text)
   if (acceptanceRecords.length === 0) {
     throw new Error('ADV-G73: decision index lacks immutable acceptance records')
   }
-  const underReview = markdownSection(text, 'Under review')
-  if (underReview !== null) {
-    for (const row of underReview.matchAll(REVIEW_TABLE_ROW)) {
-      if (row[1] !== REVIEW_STATUS) {
-        throw new Error(
-          'ADV-G73: non-review decision status smuggled into Under review section: ' + row[1],
-        )
-      }
-    }
+  if (new Set(acceptanceRecords).size !== acceptanceRecords.length) {
+    throw new Error('ADV-G73: duplicate acceptance record in decision index')
   }
   return digestPreimage({
     contract: DECISION_INDEX_WITNESS_CONTRACT,
-    foundationalSet: markdownSection(text, 'The foundational set'),
-    implementationDecisions: markdownSection(text, 'Implementation decisions'),
+    preamble,
+    conventions: sections.get('Conventions'),
+    acceptanceRecord: sections.get('Acceptance record'),
+    unblockScope: sections.get('What acceptance does and does not unblock'),
+    foundationalSet: sections.get('The foundational set'),
+    implementationDecisions: sections.get('Implementation decisions'),
     acceptanceRecords,
+    whichAdrsImmutableLines: immutableWhichAdrsLines(
+      sections.get('Which ADRs apply to what I am changing?'),
+    ),
+    deliberatelyNotDecided: sections.get('Deliberately not decided'),
   })
 }
 
