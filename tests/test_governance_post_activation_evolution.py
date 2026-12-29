@@ -30,6 +30,7 @@ registry activation:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -47,6 +48,7 @@ RENDER_STATE = REPOSITORY_ROOT / "scripts/render-governance-state.mjs"
 FRESHNESS_CLI = REPOSITORY_ROOT / "scripts/governance/genesis/freshness.mjs"
 EXTRACT_CLI = REPOSITORY_ROOT / "scripts/governance/genesis/extract.mjs"
 TEST_ENVELOPE = REPOSITORY_ROOT / "tests/fixtures/governance/genesis/envelope.mjs"
+FROZEN_LOADER = TEST_ENVELOPE.with_name("frozen.mjs")
 OBJECTS_HYDRATE = REPOSITORY_ROOT / "tests/fixtures/governance/genesis/objects.mjs"
 CANDIDATE_DIR = REPOSITORY_ROOT / "tests/fixtures/governance/candidate"
 
@@ -178,10 +180,39 @@ def write_canonical_json(root: Path, rel: str, payload: dict[str, Any]) -> None:
     (root / rel).write_text(result.stdout, encoding="utf-8")
 
 
-def _planning_checkpoint_revision() -> str:
-    manifest = cast(
-        dict[str, Any], json.loads((CANDIDATE_DIR / "source-manifest.json").read_text())
+def _load_frozen_candidate(root: Path = REPOSITORY_ROOT) -> tuple[dict[str, bytes], str]:
+    """Read frozen candidate bytes via the shared lifecycle-aware JS loader.
+
+    Works identically across pre-promotion (`tests/fixtures/governance/candidate/`),
+    promoted-unattested (`governance/`), and attested (`activationBaseCommit`)
+    layouts while keeping candidate files absent in promoted checkouts.
+    """
+    result = subprocess.run(
+        ["node", str(FROZEN_LOADER), str(root), "--evidence-only"],
+        cwd=REPOSITORY_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
     )
+    payload = cast(dict[str, Any], json.loads(result.stdout))
+    return (
+        {
+            name: base64.b64decode(payload[key], validate=True)
+            for name, key in (
+                ("state.json", "stateBytes"),
+                ("source-manifest.json", "manifestBytes"),
+                ("consumers.json", "consumersBytes"),
+            )
+        },
+        cast(str, payload["sourceLayout"]),
+    )
+
+
+def _planning_checkpoint_revision(manifest_bytes: bytes | None = None) -> str:
+    if manifest_bytes is None:
+        frozen, _layout = _load_frozen_candidate()
+        manifest_bytes = frozen["source-manifest.json"]
+    manifest = cast(dict[str, Any], json.loads(manifest_bytes.decode("utf-8")))
     historical = {
         "7a2d731837ea9f14cae09436ddb78e6e47607ee5",
         "fc1b9f4eef748f7cd0f6af7818bec94d3045f46e",
@@ -249,6 +280,8 @@ def _assert_refused_codes(
 @pytest.fixture(scope="module")
 def activated_repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Build ONE isolated synthetic activated repository with real witnessed INDEX records."""
+    frozen, layout = _load_frozen_candidate()
+    assert (CANDIDATE_DIR / "source-manifest.json").exists() is (layout == "pre-promotion")
     root = tmp_path_factory.mktemp("activated-evolution-template") / "repo"
     subprocess.run(
         ["git", "clone", "--quiet", "--shared", "--no-checkout", str(REPOSITORY_ROOT), str(root)],
@@ -256,17 +289,27 @@ def activated_repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
         capture_output=True,
         text=True,
     )
-    git(root, "checkout", "--quiet", "--detach", _planning_checkpoint_revision())
-    # Copy current governance model/CLI files and frozen candidate bundle into the pre-activation
-    # base commit so envelope.mjs + check-governance-state.mjs test the live remediation code.
-    for rel_dir in ("scripts/governance", "tests/fixtures/governance/candidate"):
-        src_dir = REPOSITORY_ROOT / rel_dir
-        for src in sorted(src_dir.rglob("*")):
-            if src.is_file():
-                rel = src.relative_to(REPOSITORY_ROOT)
-                target = root / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, target)
+    git(
+        root,
+        "checkout",
+        "--quiet",
+        "--detach",
+        _planning_checkpoint_revision(frozen["source-manifest.json"]),
+    )
+    # Copy current governance model/CLI files and the lifecycle-loaded frozen candidate bundle
+    # into the isolated pre-activation base commit so envelope.mjs + check-governance-state.mjs
+    # test the live remediation code without keeping candidate files in promoted checkouts.
+    src_dir = REPOSITORY_ROOT / "scripts/governance"
+    for src in sorted(src_dir.rglob("*")):
+        if src.is_file():
+            rel = src.relative_to(REPOSITORY_ROOT)
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target)
+    for member_name, member_bytes in frozen.items():
+        target = root / "tests/fixtures/governance/candidate" / member_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(member_bytes)
     for rel_script in (
         "scripts/check-governance-state.mjs",
         "scripts/check-governance-history.mjs",
@@ -891,18 +934,29 @@ def test_negative_control_uninventoried_tier1_surface_still_fails_adv_g46(
 
 def test_decision_index_witness_allows_proposed_rows_and_refuses_tampering() -> None:
     """B1: Real 5-column Under review + preamble + section/guidance tampering all fail closed."""
+    frozen, layout = _load_frozen_candidate()
+    checkpoint = _planning_checkpoint_revision(frozen["source-manifest.json"])
     outcome = run_node_json(
         """
 import {readFileSync} from 'node:fs'
 import {createGenesisReader} from './scripts/governance/genesis/observations.mjs'
-import {DECISION_INDEX, immutableDecisionIndexWitness}
-  from './scripts/governance/model/decision-evidence.mjs'
+import {
+  DECISION_INDEX,
+  extractDecisionIndexAcceptanceRecords,
+  immutableDecisionIndexWitness,
+} from './scripts/governance/model/decision-evidence.mjs'
 
-const snap = createGenesisReader(process.argv[1])(process.argv[2])
+const reader = createGenesisReader(process.argv[1])
+const snap = reader(process.argv[2])
 const original = Buffer.from(snap.entries.get(DECISION_INDEX).bytes).toString('utf8')
-const currentMain = readFileSync(process.argv[1] + '/' + DECISION_INDEX, 'utf8')
+const layout = process.argv[3]
+const checkpoint = process.argv[4]
+const prePromotionSource =
+  layout === 'pre-promotion'
+    ? readFileSync(process.argv[1] + '/' + DECISION_INDEX, 'utf8')
+    : Buffer.from(reader(checkpoint).entries.get(DECISION_INDEX).bytes).toString('utf8')
 const baseWitness = immutableDecisionIndexWitness(original)
-const currentMainWitness = immutableDecisionIndexWitness(currentMain)
+const prePromotionWitness = immutableDecisionIndexWitness(prePromotionSource)
 
 const expectThrow = (label, text) => {
   try {
@@ -910,6 +964,23 @@ const expectThrow = (label, text) => {
     return {label, threw: false, message: null}
   } catch (error) {
     return {label, threw: true, message: error.message}
+  }
+}
+
+let promotedChecks = null
+if (layout !== 'pre-promotion') {
+  const promotedText = readFileSync(process.argv[1] + '/' + DECISION_INDEX, 'utf8')
+  const sourceRecords = extractDecisionIndexAcceptanceRecords(
+    snap.entries.get(DECISION_INDEX).bytes,
+  )
+  const promotedRecords = extractDecisionIndexAcceptanceRecords(promotedText)
+  promotedChecks = {
+    witnessRefusal: expectThrow('promoted-rendered-index', promotedText),
+    hasLifecycleBegin: promotedText.includes('<!-- governance:begin decision-lifecycle -->'),
+    hasLifecycleEnd: promotedText.includes('<!-- governance:end decision-lifecycle -->'),
+    sourceRecordCount: sourceRecords.length,
+    promotedRecordCount: promotedRecords.length,
+    recordsExactMatch: JSON.stringify(promotedRecords) === JSON.stringify(sourceRecords),
   }
 }
 
@@ -1046,7 +1117,8 @@ const throwChecks = [
 
 console.log(JSON.stringify({
   baseWitness,
-  currentMainWitness,
+  prePromotionWitness,
+  promotedChecks,
   proposedWitness,
   hashMutations,
   throwChecks,
@@ -1054,9 +1126,20 @@ console.log(JSON.stringify({
 """,
         str(REPOSITORY_ROOT),
         TEMPORAL_SOURCE,
+        layout,
+        checkpoint,
     )
-    assert outcome["currentMainWitness"] == outcome["baseWitness"]
+    assert outcome["prePromotionWitness"] == outcome["baseWitness"]
     assert outcome["proposedWitness"] == outcome["baseWitness"]
+    if layout != "pre-promotion":
+        promoted = outcome["promotedChecks"]
+        assert promoted is not None
+        assert promoted["witnessRefusal"]["threw"] is True
+        assert "ADV-G73" in str(promoted["witnessRefusal"]["message"])
+        assert promoted["hasLifecycleBegin"] and promoted["hasLifecycleEnd"]
+        assert promoted["sourceRecordCount"] == 13
+        assert promoted["promotedRecordCount"] == 13
+        assert promoted["recordsExactMatch"] is True
     for label, digest in outcome["hashMutations"].items():
         assert digest != outcome["baseWitness"], f"mutation {label} did not alter witness"
     for check in outcome["throwChecks"]:
@@ -1067,6 +1150,8 @@ def test_generalized_extract_proposals_source_extracts_all_proposed_adrs_and_fai
     tmp_path: Path,
 ) -> None:
     """B3/B5: Real ADR-0028 + synthetic ADR-0029 extraction, 38 archives, fail-closed pinning."""
+    frozen, layout = _load_frozen_candidate()
+    checkpoint = _planning_checkpoint_revision(frozen["source-manifest.json"])
     repo = tmp_path / "extract-repo"
     subprocess.run(
         ["git", "clone", "--quiet", "--shared", str(REPOSITORY_ROOT), str(repo)],
@@ -1074,6 +1159,94 @@ def test_generalized_extract_proposals_source_extracts_all_proposed_adrs_and_fai
         capture_output=True,
         text=True,
     )
+    if layout != "pre-promotion":
+        promoted_head = git(repo, "rev-parse", "HEAD")
+        # In a promoted checkout, pre-activation extract.mjs MUST reject promoted HEAD
+        # because unresolved-decisions.md carries post-promotion rendered projections.
+        promoted_extract = subprocess.run(
+            [
+                "node",
+                str(EXTRACT_CLI),
+                "--root",
+                str(repo),
+                "--source",
+                TEMPORAL_SOURCE,
+                "--proposals-source",
+                promoted_head,
+                "--inventory-source",
+                promoted_head,
+            ],
+            cwd=REPOSITORY_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert promoted_extract.returncode == 1
+        assert "ADV-G110" in promoted_extract.stderr, promoted_extract.stderr
+
+        # Verify the promoted checkout's rendered output separately via the shipped renderer.
+        if layout == "attested-activation-base":
+            render_check = run_render(REPOSITORY_ROOT, "check")
+            assert render_check.returncode == 0, (render_check.stdout, render_check.stderr)
+        else:
+            pre_promo_base: str | None = None
+            for rev in git(
+                REPOSITORY_ROOT, "rev-list", "--first-parent", "-n", "20", "HEAD"
+            ).split():
+                has_state = bool(git(REPOSITORY_ROOT, "ls-tree", rev, "--", REGISTRY_PATH))
+                has_intent = bool(
+                    git(
+                        REPOSITORY_ROOT,
+                        "ls-tree",
+                        rev,
+                        "--",
+                        "openspec/changes/governance-state-substrate/ACTIVATION-INTENT.md",
+                    )
+                )
+                has_candidate = bool(
+                    git(
+                        REPOSITORY_ROOT,
+                        "ls-tree",
+                        rev,
+                        "--",
+                        "tests/fixtures/governance/candidate/state.json",
+                    )
+                )
+                if not has_state and not has_intent and has_candidate:
+                    pre_promo_base = rev
+                    break
+            assert pre_promo_base is not None
+            fresh_run, fresh_payload = run_freshness(REPOSITORY_ROOT, pre_promo_base)
+            assert fresh_run.returncode == 0 and fresh_payload["ok"], (
+                fresh_payload,
+                fresh_run.stderr,
+            )
+            fresh_result = fresh_payload["result"]
+            prep_check = subprocess.run(
+                [
+                    "node",
+                    str(RENDER_STATE),
+                    "--root",
+                    str(REPOSITORY_ROOT),
+                    "--prepare",
+                    "--check",
+                    "--base",
+                    pre_promo_base,
+                    "--bundle",
+                    fresh_result["candidateFreezeIdentity"]["bundleSha256"],
+                    "--freshness-digest",
+                    fresh_result["activationFreshnessDigest"],
+                ],
+                cwd=REPOSITORY_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            assert prep_check.returncode == 0, (prep_check.stdout, prep_check.stderr)
+        unresolved_text = (REPOSITORY_ROOT / QUESTIONS_PATH).read_text(encoding="utf-8")
+        assert "<!-- governance:begin question-summary -->" in unresolved_text
+        assert "<!-- governance:begin resolution-banners -->" in unresolved_text
+
+        # Ground pre-activation extraction tests at the verified pre-promotion checkpoint.
+        git(repo, "checkout", "--quiet", "--detach", checkpoint)
     base_head = git(repo, "rev-parse", "HEAD")
 
     # Part A: Extract directly against real rebased HEAD (includes real ADR-0028 from #182).

@@ -7389,7 +7389,21 @@ def test_adv_g87_source_manifest_must_be_available_strict_and_canonical(
         outside.write_bytes(source.read_bytes())
         source.unlink()
         source.symlink_to(outside)
-    assert_refused(attested_genesis, "ADV-G87", path=REGISTRY_PATH)
+    result, payload = run_checker(attested_genesis, REGISTRY_PATH)
+    assert result.returncode == 1 and result.stderr == "", (payload, result.stderr)
+    assert any(p["code"] == "ADV-G87" for p in payload["problems"]), payload
+    if case == "symlink":
+        assert any(
+            p["code"] == "ADV-G87" and "governance/genesis-source-manifest.json" in p["message"]
+            for p in payload["problems"]
+        ), payload
+        if checker_enforcement_mode(CHECKER.read_bytes()) == "final-8.5":
+            assert any(
+                p["code"] == "ADV-G46"
+                and p["path"] == "$.checkout"
+                and "governance/genesis-source-manifest.json" in p["message"]
+                for p in payload["problems"]
+            ), payload
 
 
 @pytest.mark.parametrize("case", ["changed", "deleted", "extra", "executable", "symlink"])
@@ -7414,10 +7428,18 @@ def test_adv_g86_historical_waivers_do_not_waive_existing_archive_members(
         member.unlink()
         member.symlink_to(outside)
     result, payload = run_checker(attested_genesis, REGISTRY_PATH)
-    assert result.returncode == 1, (payload, result.stderr)
+    assert result.returncode == 1 and result.stderr == "", (payload, result.stderr)
     assert any(
         problem["code"] in {"ADV-G80", "ADV-G84", "ADV-G85"} for problem in payload["problems"]
     ), payload
+    if case == "symlink":
+        rel_member = "openspec/changes/archive/2026-09-13-runner-control-orchestration/proposal.md"
+        assert any(rel_member in p["message"] for p in payload["problems"]), payload
+        if checker_enforcement_mode(CHECKER.read_bytes()) == "final-8.5":
+            assert any(
+                p["code"] == "ADV-G46" and p["path"] == "$.checkout" and rel_member in p["message"]
+                for p in payload["problems"]
+            ), payload
 
 
 @pytest.fixture
@@ -8261,6 +8283,7 @@ def test_mut_g16_raw_typed_records_do_not_satisfy_prerequisites_without_envelope
 MUT_G16_CHECKER_MODES = {
     "cbdc4eb2eb41fc6289866eacc0fb89d60ac7b26cc6d8ecc7cf1d937177100567": "pre-8.5",
     "14cda66ce944af9a120adb8168378d8f737e6738619235cd072c9f78dd967a4f": "final-8.5",
+    "0971d3d257def4983857853c58c70f97064ce014b64807f7373f07632dd02e69": "final-8.5",
 }
 MUT_G16_DELETED_CONSUMERS = (
     "openspec/changes/archive/2026-09-13-runner-image-lineage/assurance.md",
@@ -8666,9 +8689,17 @@ def test_adv_g83_mut_g16_fully_rehashed_genesis_cannot_replace_ordinary_transiti
         node["delivery"]["completion"] = None
     write_state(root, state, REGISTRY_PATH)
     # No historical completion or genesis envelope exists in the ordinary base;
-    # it must not carry a manifest claiming those absent historical completions.
+    # it must not carry a manifest claiming those absent historical completions
+    # or genesis historical acceptance sections in INDEX.md.
     (root / "governance/genesis-source-manifest.json").unlink()
     migrate_test_activation_surfaces(root, frozen, state)
+    witnessed_index = (root / "docs/decisions/INDEX.md").read_bytes()
+    (root / "docs/decisions/INDEX.md").write_text(
+        "# TEST decision index\n\n"
+        "<!-- governance:begin decision-lifecycle -->\n"
+        "<!-- governance:end decision-lifecycle -->\n",
+        encoding="utf-8",
+    )
     base = commit_registry(
         root, state, "current-valid ordinary registry without genesis exception", render=True
     )
@@ -8676,6 +8707,7 @@ def test_adv_g83_mut_g16_fully_rehashed_genesis_cannot_replace_ordinary_transiti
     assert state["attestations"] == {"genesis": {}}
     assert all(not (root / "tests/fixtures/governance/candidate" / p).exists() for p in frozen)
     (root / "governance/genesis-source-manifest.json").write_bytes(frozen["source-manifest.json"])
+    (root / "docs/decisions/INDEX.md").write_bytes(witnessed_index)
     commit_registry(
         root, forged, "HOSTILE fully rehashed post-genesis historical fallback", render=True
     )
