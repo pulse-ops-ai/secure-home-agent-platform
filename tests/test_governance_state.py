@@ -9677,9 +9677,7 @@ def test_isolated_genesis_decouples_product_evolution_while_preserving_adv_g46(
     )
     product_spec = repo_copy / "openspec/changes/product-probe/proposal.md"
     product_spec.parent.mkdir(parents=True, exist_ok=True)
-    product_spec.write_text(
-        "# Proposal\n\nFollows accepted ADR-0012 while U1, U8, U9 remain open.\n"
-    )
+    product_spec.write_text("# Proposal\n\nGoverned by ADR-0012.\n")
     git(repo_copy, "add", "-A")
     git(repo_copy, "commit", "-qm", "TEST ordinary product evolution outside governance")
 
@@ -9706,6 +9704,101 @@ def test_isolated_genesis_decouples_product_evolution_while_preserving_adv_g46(
         p["code"] == "ADV-G46" and "uninventoried-claim.md" in p["path"]
         for p in bad_payload["problems"]
     ), bad_payload
+
+
+def test_active_inventory_rejects_uninventoried_openspec_governance_claim(
+    tmp_path: Path,
+) -> None:
+    """Active openspec/changes/<id>/** files remain Tier 1: an uninventoried
+    governance-state claim is rejected with ADV-G46 against the active inventory."""
+    repo_copy = tmp_path / "openspec-claim-repo"
+    subprocess.run(
+        ["git", "clone", "--quiet", "--shared", str(REPOSITORY_ROOT), str(repo_copy)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    git(repo_copy, "config", "user.name", "fixture")
+    git(repo_copy, "config", "user.email", "fixture@example.invalid")
+    git(repo_copy, "config", "commit.gpgsign", "false")
+    probe_rel = "openspec/changes/product-probe/proposal.md"
+    product_spec = repo_copy / probe_rel
+    product_spec.parent.mkdir(parents=True, exist_ok=True)
+    product_spec.write_text(
+        "# Proposal\n\nFollows accepted ADR-0012 while U1, U8, U9 remain open.\n"
+    )
+    git(repo_copy, "add", probe_rel)
+    git(repo_copy, "commit", "-qm", "HOSTILE uninventoried OpenSpec governance claim")
+
+    # Validate against the checkout's active inventory via the production
+    # inventory validator (works identically pre-promotion, promoted-unattested,
+    # and post-attestation).
+    frozen, layout = frozen_candidate(REPOSITORY_ROOT)
+    active_consumers = (
+        repo_copy / "governance/consumers.json"
+        if (repo_copy / "governance/consumers.json").is_file()
+        else repo_copy / "tests/fixtures/governance/candidate/consumers.json"
+    )
+    active_state = (
+        repo_copy / "governance/state.json"
+        if (repo_copy / "governance/state.json").is_file()
+        else repo_copy / "tests/fixtures/governance/candidate/state.json"
+    )
+    assert active_consumers.is_file() and active_state.is_file()
+    frozen_consumers_path = tmp_path / "frozen-consumers.json"
+    frozen_consumers_path.write_bytes(frozen["consumers.json"])
+    probe_script = (
+        "import { readFileSync } from 'node:fs';\n"
+        "import { pathToFileURL } from 'node:url';\n"
+        "const [root, consumersPath, statePath, frozenPath] = process.argv.slice(1);\n"
+        "const modUrl = (rel) => pathToFileURL(root + '/' + rel).href;\n"
+        "const consumersMod = await import(modUrl('scripts/governance/model/consumers.mjs'));\n"
+        "const obsMod = await import(modUrl('scripts/governance/genesis/observations.mjs'));\n"
+        "const problems = [];\n"
+        "consumersMod.validateCurrentConsumerInventory(\n"
+        "  readFileSync(consumersPath),\n"
+        "  JSON.parse(readFileSync(frozenPath, 'utf8')),\n"
+        "  JSON.parse(readFileSync(statePath, 'utf8')),\n"
+        "  obsMod.readCheckoutSnapshot(root),\n"
+        "  problems,\n"
+        ");\n"
+        "process.stdout.write(JSON.stringify(problems));\n"
+    )
+    val_run = subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            probe_script,
+            str(repo_copy),
+            str(active_consumers),
+            str(active_state),
+            str(frozen_consumers_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"},
+    )
+    problems = json.loads(val_run.stdout)
+    expected_path = f"$.consumers.{probe_rel}"
+    assert any(p.get("code") == "ADV-G46" and p.get("path") == expected_path for p in problems), (
+        problems
+    )
+
+    # On an attested checkout, the evidence-only frozen loader itself enforces
+    # validateCurrentConsumerInventory and refuses the same path with ADV-G46.
+    if layout == "attested-activation-base":
+        loader_run = subprocess.run(
+            ["node", str(FROZEN_LOADER), str(repo_copy), "--evidence-only"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"},
+        )
+        assert loader_run.returncode == 1, (loader_run.stdout, loader_run.stderr)
+        assert "ADV-G46" in loader_run.stderr and expected_path in loader_run.stderr, (
+            loader_run.stderr
+        )
 
 
 # D7.3a: explicit preparation composes proof, never substitutes for attestation.
