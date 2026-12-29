@@ -111,7 +111,7 @@
     },
     {
       "disposition": "stable-pointer",
-      "factClasses": ["program-state", "question-resolution"],
+      "factClasses": ["decision-lifecycle", "program-state", "question-resolution"],
       "generatedRegions": [],
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
@@ -286,7 +286,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0001-adopt-security-first-architecture.md",
@@ -298,7 +298,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md",
@@ -310,7 +310,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0003-use-framework-neutral-runner-profiles.md",
@@ -322,7 +322,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0004-treat-agents-as-clients.md",
@@ -334,7 +334,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0005-separate-capability-authorization-and-safety.md",
@@ -346,7 +346,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0006-separate-agent-implementation-profile-run-and-automation.md",
@@ -358,7 +358,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0007-route-local-remote-and-cloud-execution-explicitly.md",
@@ -370,7 +370,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0008-use-openfga-for-relationships-and-deterministic-policy-for-safety.md",
@@ -382,7 +382,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md",
@@ -394,7 +394,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0010-use-okf-for-portable-knowledge-only.md",
@@ -406,7 +406,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0011-keep-coding-agent-images-provider-specific.md",
@@ -418,7 +418,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0012-adopt-typescript-nestjs-pnpm-implementation-stack.md",
@@ -430,7 +430,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0013-define-the-runner-adapter-spi.md",
@@ -442,7 +442,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0014-promote-durable-lessons-into-canonical-architecture-and-portable-knowledge.md",
@@ -454,7 +454,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0015-adopt-okf-v0-2-as-source-representation-only.md",
@@ -466,7 +466,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0016-hybrid-admission-assurance-for-prohibited-content.md",
@@ -478,7 +478,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0017-classify-asynchronous-effects-at-runner-boundaries.md",
@@ -490,7 +490,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0018-separate-attempt-durable-fact-and-finalization-identity.md",
@@ -502,7 +502,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0019-version-and-release-knowledge-sets-as-immutable-compositions.md",
@@ -523,7 +523,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0021-establish-machine-readable-governance-state.md",
@@ -535,7 +535,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0022-decouple-typescript-policy-enforcement-from-lint-engine.md",
@@ -547,7 +547,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0023-separate-governance-decision-dates-from-git-commit-timestamps.md",
@@ -559,11 +559,47 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/decisions/ADR-0024-permit-one-atomic-pre-registry-governance-acceptance-bridge.md",
       "retainedReason": "Immutable accepted contract or captured evidence at this exact source path; not a mutable current-state authority."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "program-state", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "docs/decisions/ADR-0025-select-home-assistant-credential-strategy.md",
+      "retainedReason": "Proposed decision text and its validated header mirror remain authored. This is neither acceptance nor a second live status authority."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "docs/decisions/ADR-0026-choose-household-openfga-topology.md",
+      "retainedReason": "Proposed decision text and its validated header mirror remain authored. This is neither acceptance nor a second live status authority."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "program-state", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "docs/decisions/ADR-0027-select-agent-run-workload-identity.md",
+      "retainedReason": "Proposed decision text and its validated header mirror remain authored. This is neither acceptance nor a second live status authority."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "docs/decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md",
+      "retainedReason": "Proposed decision text and its validated header mirror remain authored. This is neither acceptance nor a second live status authority."
     },
     {
       "disposition": "generated-region",
@@ -576,7 +612,7 @@
     },
     {
       "disposition": "stable-pointer",
-      "factClasses": ["question-resolution"],
+      "factClasses": ["decision-lifecycle", "question-resolution"],
       "generatedRegions": [],
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
@@ -598,7 +634,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/spikes/l6-copilot-cli/L6-Copilot-CLI-Spike-Findings.md",
@@ -610,7 +646,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "docs/spikes/l6-copilot-cli/README.md",
@@ -641,7 +677,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "knowledge/catalog.json",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "stable-pointer",
@@ -739,7 +775,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-09-runner-baseline-adoption/assurance.md",
@@ -751,7 +787,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-09-runner-baseline-adoption/design.md",
@@ -763,7 +799,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-09-runner-baseline-adoption/proposal.md",
@@ -775,7 +811,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-09-runner-baseline-adoption/specs/runner-adoption/spec.md",
@@ -787,7 +823,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-09-runner-baseline-adoption/tasks.md",
@@ -799,7 +835,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-10-runner-contract-corrections/assurance.md",
@@ -811,7 +847,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-10-runner-contract-corrections/proposal.md",
@@ -823,7 +859,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-10-runner-contract-corrections/tasks.md",
@@ -835,7 +871,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-10-runner-core/design.md",
@@ -847,7 +883,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-10-runner-core/proposal.md",
@@ -859,7 +895,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-10-runner-core/specs/runner-evidence-derivation/spec.md",
@@ -871,7 +907,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-10-runner-core/tasks.md",
@@ -883,7 +919,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-10-runner-domain-contracts/assurance.md",
@@ -895,7 +931,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-10-runner-domain-contracts/design.md",
@@ -907,7 +943,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-10-runner-domain-contracts/proposal.md",
@@ -919,7 +955,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-12-runner-early-terminal-record/assurance.md",
@@ -931,7 +967,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-08-12-runner-early-terminal-record/proposal.md",
@@ -943,7 +979,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-10-typescript-7-lint-engine-resilience/README.md",
@@ -955,7 +991,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-10-typescript-7-lint-engine-resilience/assurance.md",
@@ -967,7 +1003,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-10-typescript-7-lint-engine-resilience/design.md",
@@ -979,7 +1015,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-10-typescript-7-lint-engine-resilience/proposal.md",
@@ -991,7 +1027,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-10-typescript-7-lint-engine-resilience/reviews/1-aae33fdd217d.md",
@@ -1003,7 +1039,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-10-typescript-7-lint-engine-resilience/reviews/2-70680c1c3eea.md",
@@ -1015,7 +1051,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-10-typescript-7-lint-engine-resilience/reviews/3-cd019d42b873.md",
@@ -1027,7 +1063,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-10-typescript-7-lint-engine-resilience/specs/toolchain-authority/spec.md",
@@ -1039,7 +1075,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-10-typescript-7-lint-engine-resilience/tasks.md",
@@ -1051,7 +1087,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-13-runner-control-orchestration/assurance.md",
@@ -1063,7 +1099,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-13-runner-control-orchestration/design.md",
@@ -1075,7 +1111,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-13-runner-control-orchestration/proposal.md",
@@ -1087,7 +1123,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-13-runner-control-orchestration/specs/runner-lifecycle/spec.md",
@@ -1099,7 +1135,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-13-runner-control-orchestration/tasks.md",
@@ -1111,7 +1147,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-13-runner-image-lineage/assurance.md",
@@ -1123,7 +1159,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-13-runner-image-lineage/design.md",
@@ -1135,7 +1171,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-13-runner-image-lineage/proposal.md",
@@ -1147,7 +1183,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-13-runner-image-lineage/tasks.md",
@@ -1159,7 +1195,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-13-runner-platform-adapters/design.md",
@@ -1171,7 +1207,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-13-runner-platform-adapters/proposal.md",
@@ -1183,11 +1219,128 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/archive/2026-09-13-runner-platform-adapters/tasks.md",
       "retainedReason": "Immutable accepted contract or captured evidence at this exact source path; not a mutable current-state authority."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/caller-authentication/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["program-state", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/caller-authentication/design.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "program-state", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/caller-authentication/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/caller-authentication/specs/caller-authentication/spec.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/caller-authentication/tasks.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/control-plane-bootstrap/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "program-state", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/control-plane-bootstrap/design.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/control-plane-bootstrap/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/control-plane-bootstrap/tasks.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/garage-door-state-api/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/garage-door-state-api/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/garage-state-normalization/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/garage-state-normalization/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
     },
     {
       "disposition": "stable-pointer",
@@ -1204,7 +1357,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/changes/governance-state-substrate/bridge-verification.md",
@@ -1245,6 +1398,276 @@
       "migrationLanding": "PR-3",
       "path": "openspec/changes/governance-state-substrate/tasks.md",
       "retainedReason": "Governed execution plan and authorization receipts; preserve historical receipts and route current delivery answers to the query."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/governed-agent-sdk/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/governed-agent-sdk/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-assistant-container-lifecycle/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-assistant-container-lifecycle/design.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-assistant-container-lifecycle/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-assistant-container-lifecycle/specs/home-assistant-container-lifecycle/spec.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-assistant-container-lifecycle/tasks.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-assistant-readonly-client/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-assistant-readonly-client/design.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-assistant-readonly-client/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-assistant-readonly-client/tasks.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-status-agent/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-status-agent/design.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-status-agent/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-status-agent/specs/home-status-agent/spec.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/home-status-agent/tasks.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/household-authorization/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/household-authorization/design.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/household-authorization/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/household-authorization/tasks.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/household-domain-contracts/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/household-domain-contracts/design.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/household-domain-contracts/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/household-domain-contracts/specs/household-domain-contracts/spec.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/household-topology/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/household-topology/design.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/household-topology/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/interactive-home-status-cli/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/interactive-home-status-cli/design.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/interactive-home-status-cli/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
     },
     {
       "disposition": "stable-pointer",
@@ -1337,6 +1760,33 @@
       "retainedReason": "Promotion work plan; retain historical tasks and link current governance facts."
     },
     {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/offline-vertical-slice-qualification/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/offline-vertical-slice-qualification/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/offline-vertical-slice-qualification/specs/offline-vertical-slice-qualification/spec.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
       "disposition": "stable-pointer",
       "factClasses": ["decision-lifecycle", "question-resolution"],
       "generatedRegions": [],
@@ -1383,6 +1833,33 @@
     },
     {
       "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/pi-reproducible-infrastructure/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/pi-reproducible-infrastructure/specs/pi-reproducible-infrastructure/spec.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/pi-reproducible-infrastructure/tasks.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
       "factClasses": ["program-state"],
       "generatedRegions": [],
       "historicalIdentity": null,
@@ -1418,6 +1895,24 @@
       "retainedReason": "Frozen pre-activation / source-era PR-101 planning context; PR-3 deliberately leaves these bytes unchanged. After activation this is NOT a current governance authority: live decision lifecycle, question-resolution and program-state answers come only from governance/state.json / the canonical query. PR #101 remains separately governed and cannot be modified until the post-PR-3 handoff."
     },
     {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/solar-generation-slice/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/solar-generation-slice/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
       "disposition": "stable-pointer",
       "factClasses": ["question-resolution"],
       "generatedRegions": [],
@@ -1445,6 +1940,42 @@
       "retainedReason": "Completed cutover-lifecycle verification receipt, retained as source-era evidence rather than current governance authority."
     },
     {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/typed-audit-events/assurance.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/typed-audit-events/design.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/typed-audit-events/proposal.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": "PR-3",
+      "path": "openspec/changes/typed-audit-events/tasks.md",
+      "retainedReason": "Individually reviewed completed Slice 1 product change artifact carrying zero copied live governance assertions; subordinate to governance/state.json."
+    },
+    {
       "disposition": "stable-pointer",
       "factClasses": ["decision-lifecycle"],
       "generatedRegions": [],
@@ -1460,7 +1991,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "openspec/schemas/governed-spec-driven-v1/schema.yaml",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1469,7 +2000,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "openspec/schemas/governed-spec-driven-v1/templates/proposal.md",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1478,7 +2009,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "openspec/schemas/governed-spec-driven-v2/schema.yaml",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "historical-record",
@@ -1486,7 +2017,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/specs/runner-adoption/spec.md",
@@ -1498,7 +2029,7 @@
       "generatedRegions": [],
       "historicalIdentity": {
         "class": "local-git-commit",
-        "value": "c82fda72927464d813ec769aee53f4079ebe3b20"
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
       },
       "migrationLanding": "PR-3",
       "path": "openspec/specs/toolchain-authority/spec.md",
@@ -1519,26 +2050,8 @@
       "generatedRegions": [],
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
-      "path": "packages/knowledge-toolchain/src/attestation.ts",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
-    },
-    {
-      "disposition": "not-a-governance-consumer",
-      "factClasses": ["decision-lifecycle"],
-      "generatedRegions": [],
-      "historicalIdentity": null,
-      "migrationLanding": "PR-3",
-      "path": "packages/knowledge-toolchain/src/falsification.test.ts",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
-    },
-    {
-      "disposition": "not-a-governance-consumer",
-      "factClasses": ["decision-lifecycle"],
-      "generatedRegions": [],
-      "historicalIdentity": null,
-      "migrationLanding": "PR-3",
       "path": "packages/lint-config/policy.schema.json",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1547,7 +2060,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "pnpm-workspace.yaml",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "stable-pointer",
@@ -1560,7 +2073,7 @@
     },
     {
       "disposition": "stable-pointer",
-      "factClasses": ["decision-lifecycle", "question-resolution"],
+      "factClasses": ["question-resolution"],
       "generatedRegions": [],
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
@@ -1574,7 +2087,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "pyproject.toml",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "stable-pointer",
@@ -1601,7 +2114,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "scripts/check-knowledge.mjs",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1610,7 +2123,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "scripts/governance/genesis/README.md",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1619,7 +2132,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "scripts/governance/genesis/extract.mjs",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1628,7 +2141,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "scripts/governance/model/history.mjs",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1637,7 +2150,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "scripts/governance/model/validate.mjs",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1646,7 +2159,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "scripts/validate-scaffold.sh",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "stable-pointer",
@@ -1668,7 +2181,7 @@
     },
     {
       "disposition": "stable-pointer",
-      "factClasses": ["question-resolution"],
+      "factClasses": ["decision-lifecycle", "question-resolution"],
       "generatedRegions": [],
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
@@ -1690,35 +2203,8 @@
       "generatedRegions": [],
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
-      "path": "services/runner-control/src/conformance/adapter-spi.test.ts",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
-    },
-    {
-      "disposition": "not-a-governance-consumer",
-      "factClasses": ["question-resolution"],
-      "generatedRegions": [],
-      "historicalIdentity": null,
-      "migrationLanding": "PR-3",
-      "path": "services/runner-control/src/run-state/in-memory.ts",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
-    },
-    {
-      "disposition": "not-a-governance-consumer",
-      "factClasses": ["question-resolution"],
-      "generatedRegions": [],
-      "historicalIdentity": null,
-      "migrationLanding": "PR-3",
-      "path": "services/runner-control/src/run-state/ports.ts",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
-    },
-    {
-      "disposition": "not-a-governance-consumer",
-      "factClasses": ["decision-lifecycle"],
-      "generatedRegions": [],
-      "historicalIdentity": null,
-      "migrationLanding": "PR-3",
       "path": "tests/fixtures/governance/candidate/README.md",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1727,7 +2213,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "tests/fixtures/governance/candidate/consumers.json",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1736,7 +2222,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "tests/fixtures/governance/candidate/source-manifest.json",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1745,7 +2231,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "tests/fixtures/governance/candidate/state.json",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1754,7 +2240,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "tests/fixtures/governance/current/adr.md",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1763,7 +2249,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "tests/fixtures/governance/current/state.json",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1772,7 +2258,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "tests/fixtures/governance/current/unresolved.md",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1781,7 +2267,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "tests/fixtures/governance/genesis/delivery-preimage.json",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     },
     {
       "disposition": "not-a-governance-consumer",
@@ -1790,52 +2276,7 @@
       "historicalIdentity": null,
       "migrationLanding": "PR-3",
       "path": "tests/fixtures/governance/genesis/spike-preimage.json",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
-    },
-    {
-      "disposition": "not-a-governance-consumer",
-      "factClasses": ["decision-lifecycle"],
-      "generatedRegions": [],
-      "historicalIdentity": null,
-      "migrationLanding": "PR-3",
-      "path": "tests/set_release_oracle.py",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
-    },
-    {
-      "disposition": "not-a-governance-consumer",
-      "factClasses": ["decision-lifecycle"],
-      "generatedRegions": [],
-      "historicalIdentity": null,
-      "migrationLanding": "PR-3",
-      "path": "tests/test_governance_acceptance_audit.py",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
-    },
-    {
-      "disposition": "not-a-governance-consumer",
-      "factClasses": ["decision-lifecycle", "program-state", "question-resolution"],
-      "generatedRegions": [],
-      "historicalIdentity": null,
-      "migrationLanding": "PR-3",
-      "path": "tests/test_governance_state.py",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
-    },
-    {
-      "disposition": "not-a-governance-consumer",
-      "factClasses": ["decision-lifecycle", "question-resolution"],
-      "generatedRegions": [],
-      "historicalIdentity": null,
-      "migrationLanding": "PR-3",
-      "path": "tests/test_knowledge_catalog.py",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
-    },
-    {
-      "disposition": "not-a-governance-consumer",
-      "factClasses": ["decision-lifecycle"],
-      "generatedRegions": [],
-      "historicalIdentity": null,
-      "migrationLanding": "PR-3",
-      "path": "tests/test_openspec_scope2_sequence.py",
-      "retainedReason": "Executable check, adversarial fixture, or authoring template; its literals exercise a contract rather than assert live governance state."
+      "retainedReason": "Executable check, adversarial fixture, generated contract schema, or authoring template; its literals exercise a contract rather than assert live governance state."
     }
   ]
 }

@@ -984,7 +984,7 @@ checker can actually prove it: a one-revision checker cannot detect that a value
   exemptions. The concrete union for 8.2/8.2a/8.3/8.4/8.5 is exactly 87 paths;
   8.5a/8.6 retain exact staged/committed scope equality. Mutated in-memory
   task/inventory inputs must independently demonstrate each refusal. Complete
-  tracked-file rediscovery must validate the corrected 182-row inventory and
+  tracked-file rediscovery must validate the corrected 231-row inventory and
   mechanically check D7.2's displayed disposition counts. Re-extraction must
   reproduce the freeze while state bytes and primitive/relationship identities
   remain unchanged; no test or owner attestation is added to the candidate.

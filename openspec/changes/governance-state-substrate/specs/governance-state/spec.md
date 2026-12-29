@@ -2127,9 +2127,9 @@ failure. Prohibited-copy enforcement SHALL operate over the enumerated
 Task 8.4's concrete path set SHALL equal exactly the frozen inventory's
 `stable-pointer` paths, with no duplicate, omitted pointer or non-pointer
 addition. The historical 38-path measurement SHALL NOT supply current scope.
-The current mechanically checked projection is 72 pointer rows, 10 retained
-semantic rows, 2 generated-region rows, 66 historical rows and 32 non-consumers:
-182 total. The concrete sorted unique task union for 8.2, 8.2a, 8.3, 8.4 and
+The current mechanically checked projection is 72 pointer rows, 69 retained
+semantic rows, 2 generated-region rows, 66 historical rows and 22 non-consumers:
+231 total. The concrete sorted unique task union for 8.2, 8.2a, 8.3, 8.4 and
 8.5 SHALL contain exactly 87 paths; staged and committed seam paths SHALL still
 equal that exact union. No glob or relaxed equality is permitted.
 
@@ -2202,7 +2202,7 @@ successful re-attestation nor a catalog digest SHALL replace the D7.2c witness.
 - **WHEN** the permanent scope regression runs with complete tracked-file discovery
 - **THEN** task 8.4 equals all 72 pointer paths, the task union is exactly 87
   paths, the four protected rows remain retained semantic prose, and displayed
-  counts equal the 182-row inventory
+  counts equal the 231-row inventory
 
 #### Scenario: An omitted pointer or smuggled non-pointer refuses
 
