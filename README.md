@@ -400,8 +400,7 @@ a transaction boundary that physical devices cannot honour.
 ├── docs/
 │   ├── architecture/      system context · trust boundaries · runner model ·
 │   │                      identity flow · routing · degraded mode · open questions
-│   ├── decisions/         ADR-0001 … ADR-0019, ADR-0021 … ADR-0024 (Accepted, immutable);
-│   │                       ADR-0020 remains Proposed
+│   ├── decisions/         ADRs — see docs/decisions/INDEX.md and governance/STATE.md
 │   └── operations/        runbooks — Pi bootstrap
 ├── services/              deployable backend processes — TypeScript
 │   ├── control-plane/     household API · authorization · safety policy ·
@@ -507,11 +506,11 @@ outright rather than leaving that as an unstated assumption.
 
 ## Decisions accepted
 
-All listed decisions are **`Accepted`** and now **immutable** — the foundational
-eleven on 2026-08-05, the implementation stack on 2026-08-06, the later runner
-and knowledge decisions, and ADR-0021 on 2026-08-28. ADR-0020 remains
-`Proposed`. Reverse or amend an accepted decision only by a superseding ADR.
-Acceptance records and the unblocked/still-blocked breakdown:
+All listed foundational and early implementation decisions are immutable once
+accepted — reverse or amend an accepted decision only by a superseding ADR.
+For current ADR lifecycle, acceptance records, and the live catalog of all
+decisions (including ADR-0020 and later proposals), consult
+[`governance/STATE.md`](governance/STATE.md) and
 [`docs/decisions/INDEX.md`](docs/decisions/INDEX.md).
 
 | | |

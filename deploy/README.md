@@ -36,7 +36,7 @@ run on the Pi.
 |---|---|
 | [`images/`](images/) | Runner image definitions, the gates-toolchain image, and `image-lock.yaml` — the validated lineage/pinning record |
 | [`pi/`](pi/) | Reviewable Pi 5 (`linux/arm64`) host-hardening templates (`docker-daemon.json`, `journald`, `nftables`, `sshd`, `apt`, `tmpfiles`, `noswap` `tmpfs` mount), declarative SHA-256 manifest (`host-baseline.manifest.json`), inert control-plane/OpenFGA Compose template, and operator scripts (`validate-config.sh`, `prepare-host.sh`, `verify-host-readiness.sh`, `check-drift.sh`, `backup-verify.sh`; offline fixture verified, not authorized for live launch) |
-| [`runtime/`](runtime/) | The boundary for **future** execution-runtime integration — taxonomy only; no runtime is selected (U4 open, L9 not landed) |
+| [`runtime/`](runtime/) | The boundary for **future** execution-runtime integration — taxonomy only; no runtime is selected (consult [`../governance/STATE.md`](../governance/STATE.md) for `U4` and `runner/L9` status) |
 | [`compose/`](compose/) | Future authorized Docker Compose definitions for the Pi control plane |
 | [`traefik/`](traefik/) | Local ingress and internal routing configuration |
 | [`tailscale/`](tailscale/) | Tailnet connectivity and ACL documentation |

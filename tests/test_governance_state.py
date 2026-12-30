@@ -9564,7 +9564,7 @@ def test_pr3_retained_knowledge_selector_uses_only_frozen_row_marker(case: str) 
     script = """
 import {loadFrozenCandidateForTest} from './tests/fixtures/governance/genesis/frozen.mjs'
 import {retainedSemanticKnowledgePaths} from './scripts/governance/model/consumers.mjs'
-const inventory=JSON.parse(loadFrozenCandidateForTest('.').consumersBytes)
+const inventory=JSON.parse(loadFrozenCandidateForTest('.', { evidenceOnly: true }).consumersBytes)
 const marker='Exact-byte-reviewed portable-knowledge source, governed separately by ADR-0016.'
 const rows=inventory.rows.filter(row=>row.disposition==='retained-semantic-prose')
 const selected=rows.filter(row=>row.retainedReason.startsWith(marker))
