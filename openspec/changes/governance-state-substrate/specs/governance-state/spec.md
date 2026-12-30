@@ -2521,21 +2521,34 @@ attestation preimages, under a governed trust root — SHALL require its own
 decision covering key custody, rotation, and revocation. Version one does not
 adopt it.
 
-The manual gate SHALL be sufficient only while both of these controls hold:
+The manual gate SHALL be sufficient while both of these controls hold:
 
-- `MAN-G01`: an independent human owner personally performs the attestation act;
-- `MAN-G02`: before attestation and again at merge, the owner records either
-  enforceable branch or ruleset protection requiring an owner-controlled path for
-  every update to `refs/heads/main`, with no applicable implementation-agent
-  bypass, or credential separation demonstrating that the implementation actor
-  and every credential available to it cannot update `refs/heads/main` through
-  any route. This includes PR merge, direct push, force-push, API ref update,
-  and ruleset or branch-protection bypass; proving only that an actor cannot
-  invoke a PR merge is insufficient.
+- `MAN-G01`: the human repository owner personally performs the attestation act;
+- `MAN-G02` (single-owner procedural activation approval and merge control,
+  pre-production posture): Secure Home is currently a personal, single-owner,
+  pre-production project. Technical credential separation, a dedicated
+  agent-free workstation, and workstation-wide or cross-device credential
+  revocation are NOT required for activation in this posture. The owner may use
+  their normal development workstation with existing GitHub CLI authentication,
+  SSH keys, and GitHub Apps active. Instead, before attestation and again at
+  merge, the implementation agent SHALL stop before real owner attestation and
+  final merge, and the owner SHALL explicitly confirm in activation PR metadata:
+  1. independent technical review of the frozen activation seam is complete;
+  2. existing GitHub branch/ruleset protections, required checks, and
+     provenance-branch protections remain active with no bypass actors;
+  3. the owner personally authorizes and performs `MAN-G01` attestation,
+     `MAN-G03` historical completion review, and final normal protected merge;
+     and
+  4. the owner explicitly accepts the residual risk that implementation agents
+     running in the normal developer environment may retain technical access
+     through existing developer credentials.
 
-If `MAN-G02` cannot be evidenced, the unsigned activation SHALL be refused. A
-future signed-attestation mechanism requires a separate decision; signing is not
-adopted by version one.
+`MAN-G02` under this single-owner procedural model SHALL NOT be represented as
+technically enforced credential separation or multi-party merge isolation. If
+explicit owner procedural confirmation or active branch/ruleset protection is
+absent, the unsigned activation SHALL be refused. Stronger technical credential
+separation (or a separate decision adopting detached cryptographic signing)
+SHALL be reconsidered before multi-user, commercial, or higher-risk deployment.
 
 The genesis attestation binds an `activationIdentity`. The ceremony SHALL
 therefore occur in the landing where that identity **exists** — the activation
@@ -2565,8 +2578,11 @@ The ceremony SHALL be ordered:
    converted, and every gate wired;
 5. the freshness gate is rerun immediately before the seam is staged, and its
    result is equivalent; the complete seam is then **frozen**;
-6. the repository owner establishes and records `MAN-G02` in activation review
-   evidence, and re-checks it at the merge gate;
+6. the implementation agent stops before real attestation, and the repository
+   owner records single-owner procedural approval (`MAN-G02`, including
+   explicit residual-risk acceptance and active branch-protection confirmation)
+   in activation PR metadata, and re-confirms active protections and merge
+   readiness at the merge gate;
 7. the repository owner reviews those exact frozen artifacts together with the
    allocated identity, and records `attestations.genesis` and
    `attestations.genesisCompletion`, including the equivalent freshness result;

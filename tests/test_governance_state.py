@@ -5315,7 +5315,7 @@ def _is_governance_harness_path(rel: str) -> bool:
 
 
 HISTORICAL_TEMPORAL_CHECKPOINT = "2beff9ce5ede1f5433a24af78376341654e330c0"
-CURRENT_PLANNING_CHECKPOINT = "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
+CURRENT_PLANNING_CHECKPOINT = "e838956d1a4cdb4baf54f5234b3dd61a7d205559"
 
 
 def isolated_genesis(

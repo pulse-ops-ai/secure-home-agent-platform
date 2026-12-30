@@ -1794,29 +1794,35 @@ registry appears, and it appears already protected.
   checking only the worktree is insufficient. Any path outside that union
   fails the freeze; this task has no authority to add, remove, or edit content.
 
-- [ ] **8.6a Human step: establish independent merge control (`MAN-G02`)**
+- [ ] **8.6a Human step: record single-owner procedural approval (`MAN-G02`)**
   <!-- agent-task: 8.6a paths=none checks=manual risk=trust-critical prerequisites=8.6 -->
 
-  Before the owner records either real genesis attestation, and again before
-  the activation landing is merged, the owner records in activation PR
-  metadata which enforceable condition prevents the implementation actor and
-  every credential available to it from updating `refs/heads/main`:
+  Secure Home is currently a personal, single-owner, pre-production project.
+  Under the amended `MAN-G02` procedural model, the owner may use their normal
+  development workstation with existing GitHub CLI authentication, SSH keys,
+  and GitHub Apps active — no dedicated agent-free computer, credential
+  revocation ceremony, or cross-device credential audit is required.
 
-  - branch or ruleset protection requiring an owner-controlled path for every
-    update to `refs/heads/main`, with no applicable implementation-agent bypass;
-    or
-  - credential separation demonstrating that the implementation actor and
-    every credential available to it cannot update `refs/heads/main` through any
-    route.
+  The implementation agent stops before real owner attestation (`8.7`) and
+  before final merge (`8.8`). Before recording either real genesis attestation,
+  the owner records a concise single-owner procedural approval note in
+  activation PR metadata confirming:
 
-  The protected operation includes PR merge, direct push, force-push, API ref
-  update, and ruleset or branch-protection bypass. Proving only that an actor
-  cannot invoke a PR merge is insufficient.
+  - independent technical review of the frozen activation seam is complete;
+  - existing GitHub branch/ruleset protections, required checks, and
+    provenance-branch protections remain active with zero bypass actors;
+  - the owner personally authorizes and performs `MAN-G01` attestation,
+    `MAN-G03` historical completion review, and final normal protected merge;
+    and
+  - the owner explicitly accepts the residual risk that implementation agents
+    in the normal developer environment may retain technical access through
+    existing developer credentials (this procedural approval is NOT represented
+    as technically enforced credential separation).
 
-  The evidence and the merge-time re-check are `MAN-G02`. If neither condition
-  is evidenced, the unsigned activation is refused: the owner must not record
-  the real attestations and the activation must not merge. A future signed
-  attestation path remains outside v1 and requires a separate decision.
+  If explicit owner confirmation or active branch/ruleset protection is absent,
+  the activation is refused. Stronger technical credential separation (and any
+  future detached signing mechanism) remain security enhancements to reconsider
+  before multi-user, commercial, or higher-risk deployment.
 
 - [ ] **8.7 Human step: record the two real genesis attestations**
   <!-- agent-task: 8.7 paths=governance/state.json checks=node,pytest,ci risk=trust-critical prerequisites=8.6a -->
@@ -1844,11 +1850,12 @@ registry appears, and it appears already protected.
   | **Recorded in** | **`governance/state.json`** — the `attestations` object, which 8.2 has already created |
   | Invalidated by | any change to a bound artifact; the ceremony restarts at 8.6 |
 
-  **Authorship and merge control are review gates, not machine checks**
+  **Authorship and procedural approval are review gates, not machine checks**
   (`MAN-G01` and `MAN-G02`). The offline checker proves shape, bindings,
   digests and subsequent immutability, and makes no claim about who authored
-  the envelope or who could merge around the owner; the `actor` string and
-  merge-control evidence are recorded assertions reviewed by the owner.
+  the envelope or who could merge; the `actor` string and single-owner
+  procedural approval note are explicit human records reviewed by the owner
+  (not represented as technical credential separation).
 
   The handoff is required only in this real populated envelope, never in the
   empty pre-attestation candidate. It is activation evidence, not a primitive;
@@ -1898,8 +1905,10 @@ registry appears, and it appears already protected.
       post-attestation head (8.8).
 - [ ] Human review confirmed the owner performed the attestation act — the
       checker does not and cannot establish authorship.
-- [ ] **`MAN-G02` was evidenced before attestation and re-checked at merge; an
-      unsigned activation was refused if independent merge control was absent.**
+- [ ] **`MAN-G02` single-owner procedural approval (including explicit
+      residual-risk acceptance and active branch-protection confirmation) was
+      recorded before attestation and re-confirmed at merge; the implementation
+      agent stopped before real attestation and final merge.**
 - [ ] **At the final merge gate, current `refs/heads/main`, the PR-3 current
       base SHA, and attested `activationBaseCommit` were equal.** A mismatch
       refused merge and required freshness, seam, freeze, attestation, and CI

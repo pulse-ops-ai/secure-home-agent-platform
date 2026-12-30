@@ -1494,19 +1494,26 @@ architecture or knowledge projection is required for these change-local details.
   revocation. Version one does not adopt it, and this control is named as manual
   rather than dressed as a hostile case the suite cannot actually run.
 
-- **MAN-G02** **Independent default-branch update control for unsigned
-  activation.** Before the owner records the real genesis attestations and again
-  at the activation merge gate, the owner records in activation PR metadata
-  enforceable evidence of either branch/ruleset protection requiring an
-  owner-controlled path for every update to `refs/heads/main`, with no
-  applicable implementation-agent bypass, or credential separation showing
-  that the implementation actor and every credential available to it cannot
-  update `refs/heads/main` through any route. The protected operation includes
-  PR merge, direct push, force-push, API ref update, and ruleset or
-  branch-protection bypass; proving only that an actor cannot invoke a PR merge
-  is insufficient. If neither condition is evidenced, the unsigned activation
-  is refused. This is a manual gate, not a registry field or authorization
-  grant; signing remains outside v1 and needs a separate decision.
+- **MAN-G02** **Single-owner procedural activation approval and merge control
+  (pre-production posture).** For Secure Home's current personal, single-owner,
+  pre-production stage, technical credential separation, a dedicated agent-free
+  workstation, and revoking existing developer credentials (GitHub CLI auth,
+  SSH keys, GitHub Apps) are not required. The implementation agent must stop
+  before real owner attestation (`8.7`) and final merge (`8.8`). Before
+  recording the real genesis attestations and again at the merge gate, the
+  owner records explicit procedural approval in activation PR metadata
+  confirming: independent technical review is complete, existing GitHub
+  branch/ruleset protections and required checks remain active with no bypass
+  actors, the owner personally performs `MAN-G01`/`MAN-G03` and the normal
+  protected merge, and the owner explicitly accepts the residual risk that
+  implementation agents in the normal developer environment may retain
+  technical access through existing developer credentials. This procedural
+  control must never be represented as technically enforced credential
+  separation. If explicit owner confirmation or active branch protection is
+  absent, activation is refused. This is a manual gate, not a registry field or
+  authorization grant; stronger technical credential separation (and any future
+  detached signing mechanism) remain security enhancements to reconsider before
+  multi-user, commercial, or higher-risk deployment.
 
 - **MAN-G03** **Semantic archive-to-landing association.** The repository owner
   personally reviews that the mechanically valid archived child change is the
