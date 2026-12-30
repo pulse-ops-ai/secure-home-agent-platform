@@ -1246,6 +1246,99 @@
   ],
   "externalReferences": [],
   "attestations": {
-    "genesis": {}
+    "genesis": {
+      "activationBaseCommit": "86b9f35caf93c37da4638e9a4ce99fda660d81a3",
+      "activationFreshness": {
+        "digest": "34ef4f8d91b5023e478207f550bc47feb5ccb78ba55b98424692c7c2de16ebfb",
+        "outcome": "equivalent"
+      },
+      "activationIdentity": {
+        "number": 131,
+        "repository": "pulse-ops-ai/secure-home-agent-platform",
+        "type": "github-pull-request"
+      },
+      "actor": "@mikegtech",
+      "at": "2026-12-30T13:44:29Z",
+      "authority": {
+        "type": "github-issue",
+        "repository": "pulse-ops-ai/secure-home-agent-platform",
+        "number": 106
+      },
+      "candidateFreezeIdentity": {
+        "bundleSha256": "aca07824a4303c5c9a67fa66744fe5487bb3d58ed997fd2e916f31b19c678bc8",
+        "members": [
+          {
+            "contentSha256": "8b9d46c1369bc037d56ca71e88dca243ae275417fb18b95bd3ffd5e0708b9700",
+            "path": "tests/fixtures/governance/candidate/consumers.json"
+          },
+          {
+            "contentSha256": "884078f183df2ed792e6008dc15f055a0b31e4f3b428e54605097f4b2804d453",
+            "path": "tests/fixtures/governance/candidate/source-manifest.json"
+          },
+          {
+            "contentSha256": "320f14551842d4ae13c813b9d68feadf474738987c1da261eb448a3cdac04f94",
+            "path": "tests/fixtures/governance/candidate/state.json"
+          }
+        ],
+        "schemaVersion": 1,
+        "type": "governance-candidate-bundle"
+      },
+      "digest": "240d018383b78a9902a3dae250e9f9fcdd45cc487a3015c7143e9295f565dbcb",
+      "externalIndexHandoff": {
+        "canonicalRegistryPath": "governance/state.json",
+        "commentBodySha256": "61bd6d1c1353a0a00b5ef212f1f0f078ef37a91ac0734bd9ea232db9b1d51a7f",
+        "commentId": 5747024392,
+        "contract": "github-issue-conditional-handoff-v1",
+        "index": {
+          "number": 19,
+          "repository": "pulse-ops-ai/secure-home-agent-platform",
+          "type": "github-issue"
+        }
+      },
+      "outcome": "attested",
+      "relationshipEquivalenceDigest": "0ced88dc63bc09971855656fde990a281802a312384c06dec56428690745301e",
+      "seedDigest": "1cd77464095ce35761c4d5ec71af8b936414f30f1b9541a379b08528e0170169",
+      "sourceSnapshotIdentity": {
+        "class": "local-git-commit",
+        "value": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
+      }
+    },
+    "genesisCompletion": {
+      "actor": "@mikegtech",
+      "at": "2026-12-30T13:44:29Z",
+      "authority": {
+        "type": "github-issue",
+        "repository": "pulse-ops-ai/secure-home-agent-platform",
+        "number": 106
+      },
+      "envelopeDigest": "dbf55bfa57cfe7de5f70d81da93025af5a1d2a16cc637b5b47c50462639b5deb",
+      "members": [
+        {
+          "digest": "fa71b85f9475400a0a81989884edd2dc4f7d7b0687c51ec30d24d903fb23eacf",
+          "landingId": "runner/L2"
+        },
+        {
+          "digest": "dda94d269199f15b9a7f7d85e45bc950c4914827b88991c0da6ac1c83040eb46",
+          "landingId": "runner/L3"
+        },
+        {
+          "digest": "8441fad96049914ebb39888f091588c9840f12f3dc64444c6f96e622bb1f717d",
+          "landingId": "runner/L4"
+        },
+        {
+          "digest": "17c58ee7d0c6422d4a534d5c1ea7b814a3b427cd6d82181491ad0368ffca239a",
+          "landingId": "runner/L5"
+        },
+        {
+          "digest": "38e1caee1e3e4c8c89f9c6289140c525ac77821238f3b887950ab49d7ff55305",
+          "landingId": "runner/L6"
+        },
+        {
+          "digest": "8d98a619b9d495d9cca985c30e546555bf9201440b435bb23a7ab4021cecfd64",
+          "landingId": "runner/L7"
+        }
+      ],
+      "outcome": "attested"
+    }
   }
 }

@@ -220,6 +220,18 @@ jobs:
       # follows the setup step rather than sitting with the shell checks above.
       # NOT content admission — that is a separate step below, which hands real
       # bytes to the package that owns the content rules.
+      - name: Canonical governance state, projections, and consumer migration
+        run: node scripts/check-governance-state.mjs
+
+      - name: Governance history (explicit event base)
+        env:
+          EVENT_BASE: ${{ steps.context.outputs.base }}
+          EVENT_TARGET: ${{ steps.context.outputs.target }}
+        run: |
+          set -euo pipefail
+          # Missing, zero, or unresolvable event bases refuse; never infer one.
+          node scripts/check-governance-history.mjs --base "$EVENT_BASE" --target "$EVENT_TARGET"
+
       - name: Knowledge registry
         run: node scripts/check-knowledge.mjs
 
@@ -720,6 +732,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Verify checkout identity
         env:
