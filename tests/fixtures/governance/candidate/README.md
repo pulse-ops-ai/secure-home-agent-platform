@@ -1,6 +1,54 @@
 # Unattested governance candidate
 
-## Pre-activation candidate refresh — current review freeze
+## MAN-G02 procedural approval amendment — current review freeze
+
+Updates only the five `planningSources` preparation rows in
+`source-manifest.json` for the narrowly scoped `MAN-G02` (Task `8.6a`)
+single-owner procedural approval amendment in
+`openspec/changes/governance-state-substrate/`. All 28 ADRs (23 Accepted + 5
+Proposed), common temporal baseline S
+(`c82fda72927464d813ec769aee53f4079ebe3b20`), proposals/inventory snapshot
+(`aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62`), archive-stage M
+(`83e6cd8fa7d2d05ab246a39de039129b4056966d`), the immutable bridge records, the
+D7.2c retained semantic knowledge witness at S, all 231 consumer rows, all 72
+`stable-pointer` paths, and the exact 87-path activation seam remain unchanged.
+
+Exact amendment base: `10d3ecea8bb888f33a2abbcf8511b25995f1554f`.
+New five-artifact planning checkpoint:
+`e838956d1a4cdb4baf54f5234b3dd61a7d205559`.
+It supersedes `aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62` for the five
+preparation bindings while retaining `aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62`
+as `sourceSnapshotIdentity`. Preserve both in ancestry: **merge commit only**,
+no squash or rebase.
+
+| Member | Prior freeze SHA-256 | Refreshed SHA-256 |
+| --- | --- | --- |
+| `state.json` | `320f14551842d4ae13c813b9d68feadf474738987c1da261eb448a3cdac04f94` | `320f14551842d4ae13c813b9d68feadf474738987c1da261eb448a3cdac04f94` |
+| `consumers.json` | `8b9d46c1369bc037d56ca71e88dca243ae275417fb18b95bd3ffd5e0708b9700` | `8b9d46c1369bc037d56ca71e88dca243ae275417fb18b95bd3ffd5e0708b9700` |
+| `source-manifest.json` | `9a1403e12244768d3a9f63cb3d77f657e15b55baab6a182fc96985a0de78351c` | `884078f183df2ed792e6008dc15f055a0b31e4f3b428e54605097f4b2804d453` |
+
+Bundle changes from
+`da0a78687d2f7df28492b0cd1260586289d29188f253a68a73c6d9fd985279b0` to
+`aca07824a4303c5c9a67fa66744fe5487bb3d58ed997fd2e916f31b19c678bc8`.
+Exactly five `planningSources` preparation rows change; no other manifest
+field changes. `state.json`, `consumers.json`, empty `attestations.genesis = {}`,
+primitive digest
+`1cd77464095ce35761c4d5ec71af8b936414f30f1b9541a379b08528e0170169`, and
+relationship digest
+`519d03870ef373a17e7161e0ec29789e258d4e4c845951634eadd4c26379edef` remain
+unchanged. No canonical activation or owner attestation is performed.
+
+Reproduce the three candidate members through the read-only extractor:
+
+```sh
+node scripts/governance/genesis/extract.mjs --root . \
+  --source c82fda72927464d813ec769aee53f4079ebe3b20 \
+  --proposals-source aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62 \
+  --inventory-source e838956d1a4cdb4baf54f5234b3dd61a7d205559 \
+  --planning-source e838956d1a4cdb4baf54f5234b3dd61a7d205559
+```
+
+## Pre-activation candidate refresh — superseded review freeze
 
 Refreshes the unattested candidate bundle from `main` at
 `2c40f27dff26d9ed92ed6211b9ae0fbdcfd09efc` using the PR #184 generalized

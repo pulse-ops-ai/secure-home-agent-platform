@@ -1655,36 +1655,6 @@
       "revision": "7a2d731837ea9f14cae09436ddb78e6e47607ee5"
     },
     {
-      "blobOid": "6b19ee170c2437e486cc0badadd823169d059603",
-      "contentSha256": "476e82409abe04c66b1207aeca782255f31eaa9b4728411483a6eed19690cb50",
-      "path": "openspec/changes/governance-state-substrate/assurance.md",
-      "revision": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
-    },
-    {
-      "blobOid": "a473273e90bedff1f8e379b3a326e10b0b507967",
-      "contentSha256": "a9e4d7b2bfb135004abe4eb667bdce624962657857f2d2a0a5b3df1d055f8e85",
-      "path": "openspec/changes/governance-state-substrate/design.md",
-      "revision": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
-    },
-    {
-      "blobOid": "bfe36b282adb9628525eb6ba0bf25dee354c0924",
-      "contentSha256": "c0cd708b1cf2e27436c9e808e33c71f8cdc70e4888b7eee6718a01e4a76c11ab",
-      "path": "openspec/changes/governance-state-substrate/proposal.md",
-      "revision": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
-    },
-    {
-      "blobOid": "a6accb78cb52ef9dd25de6bfed4e3f412e1907a6",
-      "contentSha256": "f4b3e51ecc40ca18900a740ccce2bf98ab34d2ed116ff292712f024265d40163",
-      "path": "openspec/changes/governance-state-substrate/specs/governance-state/spec.md",
-      "revision": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
-    },
-    {
-      "blobOid": "a8fa7bc24ccbaafe16cc0787227c914a0a07e001",
-      "contentSha256": "e4c30956fda2bf80eaf8dd1ddf9a573319d6ebfe5b062702b68dd6ec82772cb8",
-      "path": "openspec/changes/governance-state-substrate/tasks.md",
-      "revision": "aca4b23f5b2fdd4e8b43a9235d9cb4e9f8ffab62"
-    },
-    {
       "blobOid": "72d1c7f2086316512b900852078f109196d9e4ec",
       "contentSha256": "0329294b018117b520a24bf0e87b74e1ebc4c15f6e3d4e06843dfa4b6ed95b8b",
       "path": "openspec/changes/governance-state-substrate/assurance.md",
@@ -1725,6 +1695,36 @@
       "contentSha256": "c58aafcc772bb6ae0cf78de9139a9a9935212d24e6278d3f5943963b98ca62b0",
       "path": "openspec/changes/governance-state-substrate/tasks.md",
       "revision": "c82fda72927464d813ec769aee53f4079ebe3b20"
+    },
+    {
+      "blobOid": "ec7780387230f672d5f31477b7599d21202457b1",
+      "contentSha256": "6470f985c3c961abf689ea11637466322c86dc38b993d75bb97fb8fe126c8429",
+      "path": "openspec/changes/governance-state-substrate/assurance.md",
+      "revision": "e838956d1a4cdb4baf54f5234b3dd61a7d205559"
+    },
+    {
+      "blobOid": "6cc2ad34cd688cda5065804c901d0a1fc122a1fd",
+      "contentSha256": "80784e114243d204301885f81e80a8c20a77bd7251cea3645cfb7eede7d31ade",
+      "path": "openspec/changes/governance-state-substrate/design.md",
+      "revision": "e838956d1a4cdb4baf54f5234b3dd61a7d205559"
+    },
+    {
+      "blobOid": "bfe36b282adb9628525eb6ba0bf25dee354c0924",
+      "contentSha256": "c0cd708b1cf2e27436c9e808e33c71f8cdc70e4888b7eee6718a01e4a76c11ab",
+      "path": "openspec/changes/governance-state-substrate/proposal.md",
+      "revision": "e838956d1a4cdb4baf54f5234b3dd61a7d205559"
+    },
+    {
+      "blobOid": "0746ab9478078f1500f42cee11949cd43b134796",
+      "contentSha256": "72d703a136ec3de4b5c0c3c52b3a1d6d0b870fb4abdfd6f18b852a542229a3df",
+      "path": "openspec/changes/governance-state-substrate/specs/governance-state/spec.md",
+      "revision": "e838956d1a4cdb4baf54f5234b3dd61a7d205559"
+    },
+    {
+      "blobOid": "a2fbdb7354da71352864d4f17e11b4cd3ee45b52",
+      "contentSha256": "e832b5a59e53b6a090953b62ce6f9e046c7925a76df24ce3128ec0e54ddbeb7f",
+      "path": "openspec/changes/governance-state-substrate/tasks.md",
+      "revision": "e838956d1a4cdb4baf54f5234b3dd61a7d205559"
     },
     {
       "blobOid": "72d4247b21acb3276b22d751cadd5be2c237f4a2",
