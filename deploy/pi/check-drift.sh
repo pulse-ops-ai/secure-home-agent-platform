@@ -31,6 +31,7 @@ MANIFEST_PATH="${REPO_ROOT}/deploy/pi/host-baseline.manifest.json"
 TARGET_ROOT="/"
 JSON_OUTPUT=0
 REQUIRE_SSH_HARDENING=0
+EXPECTED_STAGE=""
 
 usage() {
   cat <<'EOF'
@@ -39,6 +40,7 @@ Usage: bash deploy/pi/check-drift.sh [options]
 Options:
   --root <dir>              Target host root to inspect (default: /; non-/ enables offline staging inspection)
   --manifest <path>         Override host-baseline.manifest.json path
+  --stage <stage-a|full>    Assert expected provisioning stage (default: reads stage from provenance.json, else full)
   --require-ssh-hardening   Enforce optional ssh_hardening drop-in (deferred by default)
   --json                    Emit machine-readable JSON drift report
   -h, --help                Show this help text
@@ -55,6 +57,14 @@ while [ "$#" -gt 0 ]; do
     --manifest)
       [ "$#" -ge 2 ] || { printf 'Missing argument for --manifest\n' >&2; exit 2; }
       MANIFEST_PATH="$2"
+      shift 2
+      ;;
+    --stage)
+      [ "$#" -ge 2 ] || { printf 'Missing argument for --stage\n' >&2; exit 2; }
+      case "$2" in
+        stage-a|full) EXPECTED_STAGE="$2" ;;
+        *) printf 'Invalid --stage value: %s (expected stage-a or full)\n' "$2" >&2; exit 2 ;;
+      esac
       shift 2
       ;;
     --require-ssh-hardening)
@@ -95,12 +105,13 @@ if [ "$TARGET_ROOT" != "/" ]; then
   TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd -P)"
 fi
 
-python3 - "$MANIFEST_PATH" "$TARGET_ROOT" "$JSON_OUTPUT" "$REQUIRE_SSH_HARDENING" <<'PY'
+python3 - "$MANIFEST_PATH" "$TARGET_ROOT" "$JSON_OUTPUT" "$REQUIRE_SSH_HARDENING" "$EXPECTED_STAGE" <<'PY'
 import grp
 import hashlib
 import json
 import os
 import pwd
+import re
 import sys
 from pathlib import Path
 
@@ -108,6 +119,7 @@ manifest_path = Path(sys.argv[1])
 target_root = Path(sys.argv[2])
 json_mode = sys.argv[3] == "1"
 require_ssh = sys.argv[4] == "1"
+expected_stage_cli = sys.argv[5]
 is_staging = str(target_root) != "/"
 root_canonical = Path("/") if not is_staging else target_root.resolve(strict=True)
 # os.stat() exposes uid/gid even for non-root users on live /.
@@ -183,6 +195,8 @@ prov_path, prov_err = inspect_rooted_path("/opt/secure-home/provenance.json")
 prov_by_id = {}
 enabled_features: set[str] = set()
 prov_obj = None
+active_stage = expected_stage_cli or "full"
+recorded_ha_phase = "none"
 if prov_err:
     results.append(
         {
@@ -209,37 +223,40 @@ else:
         for feat in prov_obj.get("enabled_features") or []:
             if isinstance(feat, str):
                 enabled_features.add(feat)
+        prov_stage = prov_obj.get("stage", "full")
+        prov_ha_phase = prov_obj.get("ha_firewall_phase", "none")
+        if prov_stage in ("stage-a", "full") and not expected_stage_cli:
+            active_stage = prov_stage
+        if prov_ha_phase in ("none", "phase1", "phase2"):
+            recorded_ha_phase = prov_ha_phase
+
+        prov_issues = []
         if prov_obj.get("schema_version") != "1.0.0":
-            results.append(
-                {
-                    "kind": "provenance",
-                    "id": "provenance",
-                    "path": "/opt/secure-home/provenance.json",
-                    "status": "DRIFTED",
-                    "detail": f"unexpected schema_version={prov_obj.get('schema_version')!r}",
-                }
+            prov_issues.append(f"unexpected schema_version={prov_obj.get('schema_version')!r}")
+        if prov_obj.get("status") not in (None, "COMPLETE"):
+            prov_issues.append(f"non-complete provenance status={prov_obj.get('status')!r}")
+        if prov_stage not in ("stage-a", "full"):
+            prov_issues.append(f"invalid recorded stage={prov_stage!r}")
+        elif expected_stage_cli and prov_stage != expected_stage_cli:
+            prov_issues.append(
+                f"stage mismatch (expected={expected_stage_cli} recorded={prov_stage})"
             )
-        elif prov_obj.get("status") not in (None, "COMPLETE"):
-            results.append(
-                {
-                    "kind": "provenance",
-                    "id": "provenance",
-                    "path": "/opt/secure-home/provenance.json",
-                    "status": "DRIFTED",
-                    "detail": f"non-complete provenance status={prov_obj.get('status')!r}",
-                }
+        if prov_ha_phase not in ("none", "phase1", "phase2"):
+            prov_issues.append(f"invalid recorded ha_firewall_phase={prov_ha_phase!r}")
+        if prov_obj.get("manifest_sha256") != manifest_sha256:
+            prov_issues.append(
+                f"manifest_sha256 mismatch (host={str(prov_obj.get('manifest_sha256', ''))[:12]}.. "
+                f"repo={manifest_sha256[:12]}..)"
             )
-        elif prov_obj.get("manifest_sha256") != manifest_sha256:
+
+        if prov_issues:
             results.append(
                 {
                     "kind": "provenance",
                     "id": "provenance",
                     "path": "/opt/secure-home/provenance.json",
                     "status": "DRIFTED",
-                    "detail": (
-                        f"manifest_sha256 mismatch (host={str(prov_obj.get('manifest_sha256', ''))[:12]}.. "
-                        f"repo={manifest_sha256[:12]}..)"
-                    ),
+                    "detail": "; ".join(prov_issues),
                 }
             )
         else:
@@ -249,7 +266,11 @@ else:
                     "id": "provenance",
                     "path": "/opt/secure-home/provenance.json",
                     "status": "COMPLIANT",
-                    "detail": f"manifest_sha256={manifest_sha256[:12]}.. git_commit={str(prov_obj.get('git_commit', 'unknown'))[:12]}",
+                    "detail": (
+                        f"manifest_sha256={manifest_sha256[:12]}.. "
+                        f"stage={active_stage} ha_firewall_phase={recorded_ha_phase} "
+                        f"git_commit={str(prov_obj.get('git_commit', 'unknown'))[:12]}"
+                    ),
                 }
             )
         for item in prov_obj.get("files", []):
@@ -280,6 +301,17 @@ for dspec in manifest.get("directories", []):
             }
         )
         continue
+    if active_stage == "stage-a" and dspec.get("stage") == "stage-b" and not dpath.exists():
+        results.append(
+            {
+                "kind": "directory",
+                "id": dspec["path"],
+                "path": dspec["path"],
+                "status": "SKIPPED_STAGE_B",
+                "detail": "Stage B directory intentionally absent in stage-a",
+            }
+        )
+        continue
     if not dpath.is_dir():
         results.append(
             {
@@ -297,7 +329,9 @@ for dspec in manifest.get("directories", []):
     if actual_mode != dspec["mode"]:
         issues.append(f"mode expected={dspec['mode']} actual={actual_mode}")
     if check_owner:
-        expected_og = f"{dspec['owner']}:{dspec['group']}"
+        eff_owner = dspec.get("stage_a_owner", dspec["owner"]) if active_stage == "stage-a" else dspec["owner"]
+        eff_group = dspec.get("stage_a_group", dspec["group"]) if active_stage == "stage-a" else dspec["group"]
+        expected_og = f"{eff_owner}:{eff_group}"
         actual_og = owner_group_str(st)
         if actual_og != expected_og:
             issues.append(f"owner expected={expected_og} actual={actual_og}")
@@ -341,6 +375,18 @@ for entry in manifest.get("managed_files", []):
         )
         continue
 
+    if active_stage == "stage-a" and entry.get("stage") == "stage-b" and not fpath.exists():
+        results.append(
+            {
+                "kind": "file",
+                "id": fid,
+                "path": entry["target_path"],
+                "status": "SKIPPED_STAGE_B",
+                "detail": "Stage B managed file intentionally absent in stage-a",
+            }
+        )
+        continue
+
     if is_optional:
         feature_required = (feature == "ssh_hardening" and require_ssh) or (feature in enabled_features)
         if not feature_required and not fpath.exists():
@@ -370,7 +416,8 @@ for entry in manifest.get("managed_files", []):
     st = os.stat(fpath)
     actual_mode = f"{st.st_mode & 0o7777:04o}"
     try:
-        actual_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        raw_bytes = fpath.read_bytes()
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
     except PermissionError:
         results.append(
             {
@@ -424,6 +471,31 @@ for entry in manifest.get("managed_files", []):
                     f"parameterized file mutated (expected={str(pentry.get('installed_sha256', ''))[:12]}.. "
                     f"actual={actual_sha[:12]}..)"
                 )
+            if fid == "nftables-home-pi":
+                file_phase = pentry.get("ha_firewall_phase", recorded_ha_phase)
+                nft_active = "\n".join(
+                    ln for ln in raw_bytes.decode("utf-8", errors="replace").splitlines()
+                    if not ln.lstrip().startswith("#")
+                )
+                if file_phase == "none":
+                    if re.search(r"\bdport\s+(8123|5353|1900)\b|\bdport\s*\{\s*5353\s*,\s*1900\s*\}", nft_active):
+                        issues.append("ha_firewall_phase=none forbids active HA ports (8123/5353/1900)")
+                elif file_phase == "phase1":
+                    if not re.search(r'iifname\s*!=\s*"lo"\s+tcp\s+dport\s+8123\b.*drop', nft_active):
+                        issues.append("ha_firewall_phase=phase1 missing non-loopback 8123/tcp drop rule")
+                    if re.search(r"tcp\s+dport\s+8123\b.*accept", nft_active):
+                        issues.append("ha_firewall_phase=phase1 must not accept non-loopback 8123/tcp")
+                elif file_phase == "phase2":
+                    for label, pat in (
+                        ("LAN 8123/tcp accept", r"iifname\s+\$LAN_IFACE\s+ip\s+saddr\s+\$LAN_SUBNET\s+tcp\s+dport\s+8123\b.*accept"),
+                        ("Tailscale 8123/tcp accept", r"iifname\s+\$TAILSCALE_IFACE\s+ip\s+saddr\s+\$TAILSCALE_CGNAT\s+tcp\s+dport\s+8123\b.*accept"),
+                        ("LAN 5353/1900 udp accept", r"iifname\s+\$LAN_IFACE\s+ip\s+saddr\s+\$LAN_SUBNET\s+udp\s+dport\s*\{\s*5353\s*,\s*1900\s*\}.*accept"),
+                        ("LAN IPv6 fe80::/10 5353 udp accept", r"iifname\s+\$LAN_IFACE\s+ip6\s+saddr\s+fe80::/10\s+udp\s+dport\s+5353\b.*accept"),
+                    ):
+                        if not re.search(pat, nft_active):
+                            issues.append(f"ha_firewall_phase=phase2 missing {label}")
+                else:
+                    issues.append(f"invalid ha_firewall_phase={file_phase!r}")
 
     if issues:
         results.append(
@@ -436,18 +508,22 @@ for entry in manifest.get("managed_files", []):
             }
         )
     else:
+        detail = f"mode={actual_mode} sha256={actual_sha[:12]}.."
+        if fid == "nftables-home-pi":
+            detail = f"{detail} ha_firewall_phase={recorded_ha_phase}"
         results.append(
             {
                 "kind": "file",
                 "id": fid,
                 "path": entry["target_path"],
                 "status": "COMPLIANT",
-                "detail": f"mode={actual_mode} sha256={actual_sha[:12]}..",
+                "detail": detail,
             }
         )
 
 compliant = sum(1 for r in results if r["status"] == "COMPLIANT")
 skipped_optional = sum(1 for r in results if r["status"] == "SKIPPED_OPTIONAL")
+skipped_stage_b = sum(1 for r in results if r["status"] == "SKIPPED_STAGE_B")
 drifted = sum(1 for r in results if r["status"] == "DRIFTED")
 missing = sum(1 for r in results if r["status"] == "MISSING")
 unreadable = sum(1 for r in results if r["status"] == "UNREADABLE")
@@ -459,9 +535,12 @@ if json_mode:
             {
                 "overall": overall,
                 "staging_mode": is_staging,
+                "stage": active_stage,
+                "ha_firewall_phase": recorded_ha_phase,
                 "counts": {
                     "compliant": compliant,
                     "skipped_optional": skipped_optional,
+                    "skipped_stage_b": skipped_stage_b,
                     "drifted": drifted,
                     "missing": missing,
                     "unreadable": unreadable,
@@ -473,12 +552,13 @@ if json_mode:
     )
 else:
     mode_banner = f"staging={target_root}" if is_staging else "live=/"
-    print(f"== Configuration Drift Report ({mode_banner}) ==")
+    print(f"== Configuration Drift Report ({mode_banner}, stage={active_stage}, ha_firewall_phase={recorded_ha_phase}) ==")
     for r in results:
         print(f"  {r['status']:<16} [{r['kind']}] {r['path']} — {r['detail']}")
     print(
         f"\nSummary: COMPLIANT={compliant} | SKIPPED_OPTIONAL={skipped_optional} "
-        f"| DRIFTED={drifted} | MISSING={missing} | UNREADABLE={unreadable} => {overall}"
+        f"| SKIPPED_STAGE_B={skipped_stage_b} | DRIFTED={drifted} | MISSING={missing} "
+        f"| UNREADABLE={unreadable} => {overall}"
     )
 
 sys.exit(0 if overall == "COMPLIANT" else 1)

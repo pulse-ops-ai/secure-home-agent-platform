@@ -26,6 +26,7 @@ export PATH="/usr/sbin:/sbin:${PATH}"
 TARGET_ROOT="/"
 FIXTURE_ENV=""
 REQUIRE_SSH_HARDENING=0
+REQUESTED_STAGE=""
 
 usage() {
   cat <<'EOF'
@@ -34,6 +35,7 @@ Usage: bash deploy/pi/verify-host-readiness.sh [options]
 Options:
   --root <dir>              Inspect a staged root directory instead of / (offline fixture mode)
   --fixture-env <file>      Key=value fixture metadata file for offline tests (never sourced)
+  --stage <stage-a|full>    Verify Stage A or full host baseline (default: reads provenance.json, else full)
   --require-ssh-hardening   Enforce optional SSH pubkey-only hardening (deferred/INFO by default)
   -h, --help                Show this help text
 EOF
@@ -49,6 +51,14 @@ while [ "$#" -gt 0 ]; do
     --fixture-env)
       [ "$#" -ge 2 ] || { printf 'Missing argument for --fixture-env\n' >&2; exit 2; }
       FIXTURE_ENV="$2"
+      shift 2
+      ;;
+    --stage)
+      [ "$#" -ge 2 ] || { printf 'Missing argument for --stage\n' >&2; exit 2; }
+      case "$2" in
+        stage-a|full) REQUESTED_STAGE="$2" ;;
+        *) printf 'Invalid --stage value: %s (expected stage-a or full)\n' "$2" >&2; exit 2 ;;
+      esac
       shift 2
       ;;
     --require-ssh-hardening)
@@ -141,6 +151,8 @@ if [ "$TARGET_ROOT" != "/" ]; then
   symlink_escape_found=0
   for rel_seg in \
     etc etc/apt etc/apt/apt.conf.d etc/docker etc/systemd etc/systemd/journald.conf.d \
+    etc/systemd/system etc/systemd/system/nftables.service.d \
+    etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf \
     etc/ssh etc/ssh/sshd_config.d etc/nftables.conf etc/os-release etc/resolv.conf \
     opt opt/secure-home opt/secure-home/config opt/secure-home/provenance.json \
     opt/secure-home/provenance.incomplete.json \
@@ -172,6 +184,51 @@ unit_is_active() {
   fi
   command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit" 2>/dev/null
 }
+
+# Read non-secret stage/phase/interface metadata from provenance.json when available.
+EFFECTIVE_STAGE="${REQUESTED_STAGE:-full}"
+RECORDED_STAGE=""
+RECORDED_HA_PHASE="none"
+EFFECTIVE_LAN_IFACE="eth0"
+LAN_IFACE_INVALID_IN_PROV=""
+PROV_PRE_READ="$(host_path /opt/secure-home/provenance.json)"
+if [ -r "$PROV_PRE_READ" ] && command -v python3 >/dev/null 2>&1; then
+  prov_meta="$(python3 - "$PROV_PRE_READ" <<'PY'
+import json, re, sys
+try:
+    obj = json.loads(open(sys.argv[1], encoding="utf-8").read())
+except Exception:
+    print("|||")
+    sys.exit(0)
+iface_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$")
+st = obj.get("stage", "") if obj.get("stage") in ("stage-a", "full") else ""
+hp = obj.get("ha_firewall_phase", "") if obj.get("ha_firewall_phase") in ("none", "phase1", "phase2") else ""
+raw_li = obj.get("lan_iface")
+li = ""
+li_bad = ""
+if raw_li is not None:
+    if isinstance(raw_li, str) and raw_li != "lo" and iface_re.fullmatch(raw_li):
+        li = raw_li
+    else:
+        li_bad = "1"
+print(f"{st}|{hp}|{li}|{li_bad}")
+PY
+)"
+  IFS='|' read -r p_stage p_ha_phase p_lan_iface p_lan_iface_bad <<< "$prov_meta"
+  RECORDED_STAGE="$p_stage"
+  if [ -z "$REQUESTED_STAGE" ] && [ -n "$p_stage" ]; then
+    EFFECTIVE_STAGE="$p_stage"
+  fi
+  if [ -n "$p_ha_phase" ]; then
+    RECORDED_HA_PHASE="$p_ha_phase"
+  fi
+  if [ -n "$p_lan_iface" ]; then
+    EFFECTIVE_LAN_IFACE="$p_lan_iface"
+  fi
+  if [ "$p_lan_iface_bad" = "1" ]; then
+    LAN_IFACE_INVALID_IN_PROV="1"
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # 1. OS, Architecture, CPU, RAM & Kernel Memory Cgroup Controller
@@ -521,6 +578,20 @@ else
   fail "nftables.service is not active"
 fi
 
+nft_dropin="$(host_path /etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf)"
+if [ -r "$nft_dropin" ]; then
+  if grep -qE '^\[Service\]$' "$nft_dropin" \
+     && grep -qE '^ExecStop=$' "$nft_dropin" \
+     && grep -qE '^ExecStop=-/usr/sbin/nft delete table inet secure_home_host$' "$nft_dropin" \
+     && ! grep -vE '^[[:space:]]*(#|;|$)' "$nft_dropin" | grep -qE 'flush[[:space:]]+ruleset'; then
+    pass "nftables.service table-scoped ExecStop drop-in installed (10-secure-home-table-scoped.conf; prevents global flush ruleset)"
+  else
+    fail "/etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf is malformed (must clear ExecStop= and delete only inet secure_home_host)"
+  fi
+else
+  fail "Missing /etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf (Debian nftables.service ExecStop would run global 'nft flush ruleset')"
+fi
+
 nft_conf="$(host_path /etc/nftables.conf)"
 if [ -r "$nft_conf" ]; then
   if grep -qE 'policy[[:space:]]+drop' "$nft_conf" 2>/dev/null; then
@@ -530,6 +601,46 @@ if [ -r "$nft_conf" ]; then
   fi
   if [ "$OFFLINE_MODE" -eq 0 ] && grep -qE '^[[:space:]]*define[[:space:]]+LAN_SUBNET[[:space:]]*=[[:space:]]*192\.0\.2\.0/24\b' "$nft_conf" 2>/dev/null; then
     fail "/etc/nftables.conf still contains RFC 5737 placeholder 192.0.2.0/24 (substitute household LAN CIDR)"
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    phase_check="$(python3 - "$nft_conf" "$RECORDED_HA_PHASE" <<'PY'
+import re, sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+phase = sys.argv[2]
+active = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+if phase == "none":
+    if re.search(r"\bdport\s+(8123|5353|1900)\b|\bdport\s*\{\s*5353\s*,\s*1900\s*\}", active):
+        print("FAIL:active HA ports present under ha_firewall_phase=none")
+    else:
+        print("OK")
+elif phase == "phase1":
+    if not re.search(r'iifname\s*!=\s*"lo"\s+tcp\s+dport\s+8123\b.*drop', active):
+        print("FAIL:missing non-loopback 8123/tcp drop rule for phase1")
+    elif re.search(r"tcp\s+dport\s+8123\b.*accept", active):
+        print("FAIL:phase1 must not accept 8123/tcp")
+    else:
+        print("OK")
+elif phase == "phase2":
+    checks = (
+        r"iifname\s+\$LAN_IFACE\s+ip\s+saddr\s+\$LAN_SUBNET\s+tcp\s+dport\s+8123\b.*accept",
+        r"iifname\s+\$TAILSCALE_IFACE\s+ip\s+saddr\s+\$TAILSCALE_CGNAT\s+tcp\s+dport\s+8123\b.*accept",
+        r"iifname\s+\$LAN_IFACE\s+ip\s+saddr\s+\$LAN_SUBNET\s+udp\s+dport\s*\{\s*5353\s*,\s*1900\s*\}.*accept",
+        r"iifname\s+\$LAN_IFACE\s+ip6\s+saddr\s+fe80::/10\s+udp\s+dport\s+5353\b.*accept",
+    )
+    if all(re.search(p, active) for p in checks):
+        print("OK")
+    else:
+        print("FAIL:incomplete Stage A phase2 HA firewall rules")
+else:
+    print(f"FAIL:unknown phase {phase}")
+PY
+)"
+    if [ "$phase_check" = "OK" ]; then
+      pass "/etc/nftables.conf matches managed ha_firewall_phase=${RECORDED_HA_PHASE}"
+    else
+      fail "/etc/nftables.conf failed ha_firewall_phase=${RECORDED_HA_PHASE} check (${phase_check#FAIL:})"
+    fi
   fi
 else
   fail "/etc/nftables.conf is missing or unreadable"
@@ -764,30 +875,6 @@ fi
 
 section "10. Service User, Directory Layout, Provenance & tmpfs Secret Boundary"
 
-sh_shell="$(fixture_get "SECURE_HOME_SHELL" 2>/dev/null || echo '')"
-sh_groups="$(fixture_get "SECURE_HOME_GROUPS" 2>/dev/null || echo '')"
-if [ -z "$sh_shell" ] && [ "$OFFLINE_MODE" -eq 0 ]; then
-  if id -u secure-home >/dev/null 2>&1; then
-    sh_shell="$(getent passwd secure-home | awk -F: '{print $7}')"
-    sh_groups="$(id -nG secure-home 2>/dev/null || echo '')"
-  fi
-fi
-
-if [ -n "$sh_shell" ]; then
-  if [ "$sh_shell" = "/usr/sbin/nologin" ] || [ "$sh_shell" = "/bin/false" ]; then
-    pass "Service user secure-home exists with non-interactive shell (${sh_shell})"
-  else
-    fail "Service user secure-home has interactive shell (${sh_shell}); expected /usr/sbin/nologin"
-  fi
-  if printf ' %s ' "$sh_groups" | grep -qE ' (sudo|docker|wheel) '; then
-    fail "Service user secure-home is in privileged group(s): ${sh_groups}"
-  else
-    pass "Service user secure-home is not in sudo or docker groups"
-  fi
-else
-  fail "Service user secure-home does not exist"
-fi
-
 check_dir_spec() {
   local rel_path="$1" expected_owner="$2" expected_mode="$3"
   local full_path
@@ -814,47 +901,80 @@ check_dir_spec() {
   fi
 }
 
-check_dir_spec /opt/secure-home                  "root:secure-home"        "750"
-check_dir_spec /opt/secure-home/config           "root:secure-home"        "750"
-check_dir_spec /var/lib/secure-home              "secure-home:secure-home" "750"
-check_dir_spec /var/lib/secure-home/openfga      "secure-home:secure-home" "700"
-check_dir_spec /var/lib/secure-home/audit-buffer "secure-home:secure-home" "700"
-check_dir_spec /var/lib/secure-home/backups      "root:root"               "700"
-check_dir_spec /var/lib/secure-home/rollback     "root:root"               "700"
-check_dir_spec /run/secure-home                  "root:secure-home"        "750"
-
-SECRETS_DIR="$(host_path /run/secure-home/secrets)"
-if [ -d "$SECRETS_DIR" ]; then
-  sec_mode="$(stat -c '%a' "$SECRETS_DIR" 2>/dev/null || echo unknown)"
-  sec_owner="$(fixture_get "SECRETS_MOUNT_OWNER" 2>/dev/null || stat -c '%U:%G' "$SECRETS_DIR" 2>/dev/null || echo unknown)"
-  sec_mount="$(fixture_get "SECRETS_MOUNT_INFO" 2>/dev/null || echo '')"
-  if [ -z "$sec_mount" ] && [ "$OFFLINE_MODE" -eq 0 ] && command -v findmnt >/dev/null 2>&1; then
-    sec_mount="$(findmnt -no FSTYPE,OPTIONS --mountpoint "$SECRETS_DIR" 2>/dev/null || echo '')"
-  fi
-  if [ -z "$sec_mount" ]; then
-    fail "/run/secure-home/secrets is NOT a dedicated mountpoint (expected dedicated tmpfs mount with noswap,noexec,nosuid,nodev)"
-  else
-    sec_fs="$(printf '%s' "$sec_mount" | awk '{print $1}')"
-    sec_opts="$(printf '%s' "$sec_mount" | awk '{print $2}')"
-    sec_issues=()
-    [ "$sec_fs" = "tmpfs" ] || sec_issues+=("fstype=${sec_fs}")
-    if [ "$OFFLINE_MODE" -eq 0 ] || [ -n "$(fixture_get "SECRETS_MOUNT_OWNER" 2>/dev/null || true)" ]; then
-      [ "$sec_owner" = "secure-home:secure-home" ] || sec_issues+=("owner=${sec_owner}")
-    fi
-    [ "$sec_mode" = "700" ] || sec_issues+=("mode=0${sec_mode}")
-    for opt in noswap noexec nosuid nodev; do
-      if ! printf ',%s,' "$sec_opts" | grep -q ",${opt},"; then
-        sec_issues+=("missing-${opt}")
-      fi
-    done
-    if [ "${#sec_issues[@]}" -eq 0 ]; then
-      pass "/run/secure-home/secrets is a dedicated tmpfs mount (mode 0700, noswap,noexec,nosuid,nodev)"
-    else
-      fail "/run/secure-home/secrets mount hardening incomplete: ${sec_issues[*]}"
-    fi
-  fi
+if [ "$EFFECTIVE_STAGE" = "stage-a" ]; then
+  info "Stage A scope active (stage=stage-a): Stage B secure-home user, openfga/audit-buffer dirs, and /run/secure-home/secrets tmpfs mount are intentionally deferred."
+  check_dir_spec /opt/secure-home              "root:root" "750"
+  check_dir_spec /opt/secure-home/config       "root:root" "750"
+  check_dir_spec /var/lib/secure-home          "root:root" "750"
+  check_dir_spec /var/lib/secure-home/backups  "root:root" "700"
+  check_dir_spec /var/lib/secure-home/rollback "root:root" "700"
 else
-  fail "/run/secure-home/secrets dedicated tmpfs directory is missing"
+  sh_shell="$(fixture_get "SECURE_HOME_SHELL" 2>/dev/null || echo '')"
+  sh_groups="$(fixture_get "SECURE_HOME_GROUPS" 2>/dev/null || echo '')"
+  if [ -z "$sh_shell" ] && [ "$OFFLINE_MODE" -eq 0 ]; then
+    if id -u secure-home >/dev/null 2>&1; then
+      sh_shell="$(getent passwd secure-home | awk -F: '{print $7}')"
+      sh_groups="$(id -nG secure-home 2>/dev/null || echo '')"
+    fi
+  fi
+
+  if [ -n "$sh_shell" ]; then
+    if [ "$sh_shell" = "/usr/sbin/nologin" ] || [ "$sh_shell" = "/bin/false" ]; then
+      pass "Service user secure-home exists with non-interactive shell (${sh_shell})"
+    else
+      fail "Service user secure-home has interactive shell (${sh_shell}); expected /usr/sbin/nologin"
+    fi
+    if printf ' %s ' "$sh_groups" | grep -qE ' (sudo|docker|wheel) '; then
+      fail "Service user secure-home is in privileged group(s): ${sh_groups}"
+    else
+      pass "Service user secure-home is not in sudo or docker groups"
+    fi
+  else
+    fail "Service user secure-home does not exist"
+  fi
+
+  check_dir_spec /opt/secure-home                  "root:secure-home"        "750"
+  check_dir_spec /opt/secure-home/config           "root:secure-home"        "750"
+  check_dir_spec /var/lib/secure-home              "secure-home:secure-home" "750"
+  check_dir_spec /var/lib/secure-home/openfga      "secure-home:secure-home" "700"
+  check_dir_spec /var/lib/secure-home/audit-buffer "secure-home:secure-home" "700"
+  check_dir_spec /var/lib/secure-home/backups      "root:root"               "700"
+  check_dir_spec /var/lib/secure-home/rollback     "root:root"               "700"
+  check_dir_spec /run/secure-home                  "root:secure-home"        "750"
+
+  SECRETS_DIR="$(host_path /run/secure-home/secrets)"
+  if [ -d "$SECRETS_DIR" ]; then
+    sec_mode="$(stat -c '%a' "$SECRETS_DIR" 2>/dev/null || echo unknown)"
+    sec_owner="$(fixture_get "SECRETS_MOUNT_OWNER" 2>/dev/null || stat -c '%U:%G' "$SECRETS_DIR" 2>/dev/null || echo unknown)"
+    sec_mount="$(fixture_get "SECRETS_MOUNT_INFO" 2>/dev/null || echo '')"
+    if [ -z "$sec_mount" ] && [ "$OFFLINE_MODE" -eq 0 ] && command -v findmnt >/dev/null 2>&1; then
+      sec_mount="$(findmnt -no FSTYPE,OPTIONS --mountpoint "$SECRETS_DIR" 2>/dev/null || echo '')"
+    fi
+    if [ -z "$sec_mount" ]; then
+      fail "/run/secure-home/secrets is NOT a dedicated mountpoint (expected dedicated tmpfs mount with noswap,noexec,nosuid,nodev)"
+    else
+      sec_fs="$(printf '%s' "$sec_mount" | awk '{print $1}')"
+      sec_opts="$(printf '%s' "$sec_mount" | awk '{print $2}')"
+      sec_issues=()
+      [ "$sec_fs" = "tmpfs" ] || sec_issues+=("fstype=${sec_fs}")
+      if [ "$OFFLINE_MODE" -eq 0 ] || [ -n "$(fixture_get "SECRETS_MOUNT_OWNER" 2>/dev/null || true)" ]; then
+        [ "$sec_owner" = "secure-home:secure-home" ] || sec_issues+=("owner=${sec_owner}")
+      fi
+      [ "$sec_mode" = "700" ] || sec_issues+=("mode=0${sec_mode}")
+      for opt in noswap noexec nosuid nodev; do
+        if ! printf ',%s,' "$sec_opts" | grep -q ",${opt},"; then
+          sec_issues+=("missing-${opt}")
+        fi
+      done
+      if [ "${#sec_issues[@]}" -eq 0 ]; then
+        pass "/run/secure-home/secrets is a dedicated tmpfs mount (mode 0700, noswap,noexec,nosuid,nodev)"
+      else
+        fail "/run/secure-home/secrets mount hardening incomplete: ${sec_issues[*]}"
+      fi
+    fi
+  else
+    fail "/run/secure-home/secrets dedicated tmpfs directory is missing"
+  fi
 fi
 
 PROV_INC="$(host_path /opt/secure-home/provenance.incomplete.json)"
@@ -864,19 +984,29 @@ fi
 
 PROV_JSON="$(host_path /opt/secure-home/provenance.json)"
 if [ -r "$PROV_JSON" ] && command -v python3 >/dev/null 2>&1; then
-  prov_ok="$(python3 - "$PROV_JSON" <<'PY'
-import json, sys
+  prov_ok="$(python3 - "$PROV_JSON" "$REQUESTED_STAGE" <<'PY'
+import json, re, sys
 try:
     obj = json.loads(open(sys.argv[1], encoding="utf-8").read())
-    if (
+    req_stage = sys.argv[2]
+    prov_stage = obj.get("stage", "full")
+    raw_li = obj.get("lan_iface")
+    iface_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$")
+    if not (
         obj.get("schema_version") == "1.0.0"
         and obj.get("status") in (None, "COMPLETE")
         and isinstance(obj.get("files"), list)
         and obj.get("manifest_sha256")
     ):
-        print("OK")
-    else:
         print("BAD_SCHEMA")
+    elif prov_stage not in ("stage-a", "full"):
+        print(f"BAD_STAGE:{prov_stage}")
+    elif req_stage and prov_stage != req_stage:
+        print(f"STAGE_MISMATCH:expected={req_stage},recorded={prov_stage}")
+    elif raw_li is not None and (not isinstance(raw_li, str) or raw_li == "lo" or not iface_re.fullmatch(raw_li)):
+        print("BAD_LAN_IFACE")
+    else:
+        print("OK")
 except Exception:
     print("BAD_JSON")
 PY
@@ -884,7 +1014,7 @@ PY
   if [ "$prov_ok" = "OK" ]; then
     pass "/opt/secure-home/provenance.json present and valid (schema 1.0.0)"
   else
-    fail "/opt/secure-home/provenance.json is malformed (${prov_ok})"
+    fail "/opt/secure-home/provenance.json validation failed (${prov_ok})"
   fi
 else
   fail "/opt/secure-home/provenance.json is missing (run prepare-host.sh --apply)"
@@ -896,18 +1026,25 @@ fi
 
 section "11. Network Determinism"
 
-eth0_state="$(fixture_get "ETH0_STATE" 2>/dev/null || echo '')"
-if [ -z "$eth0_state" ] && [ -r "$(host_path /sys/class/net/eth0/operstate)" ]; then
-  eth0_state="$(cat "$(host_path /sys/class/net/eth0/operstate)" 2>/dev/null || echo unknown)"
-fi
-if [ -n "$eth0_state" ]; then
-  if [ "$eth0_state" = "up" ]; then
-    pass "Wired interface eth0 operstate is up (verify static DHCP reservation on router)"
-  else
-    fail "Wired interface eth0 operstate is ${eth0_state} (expected up)"
-  fi
+if [ -n "$LAN_IFACE_INVALID_IN_PROV" ] \
+   || [[ "$EFFECTIVE_LAN_IFACE" == *$'\n'* || "$EFFECTIVE_LAN_IFACE" == *$'\r'* ]] \
+   || [[ ! "$EFFECTIVE_LAN_IFACE" =~ ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$ ]] \
+   || [ "$EFFECTIVE_LAN_IFACE" = "lo" ]; then
+  fail "Invalid lan_iface recorded in /opt/secure-home/provenance.json (refusing /sys/class/net lookup)"
 else
-  warn "Interface eth0 not present (verify wired Ethernet interface name on this host)"
+  eth0_state="$(fixture_get "LAN_IFACE_STATE" 2>/dev/null || fixture_get "ETH0_STATE" 2>/dev/null || echo '')"
+  if [ -z "$eth0_state" ] && [ -r "$(host_path "/sys/class/net/${EFFECTIVE_LAN_IFACE}/operstate")" ]; then
+    eth0_state="$(cat "$(host_path "/sys/class/net/${EFFECTIVE_LAN_IFACE}/operstate")" 2>/dev/null || echo unknown)"
+  fi
+  if [ -n "$eth0_state" ]; then
+    if [ "$eth0_state" = "up" ]; then
+      pass "Wired interface ${EFFECTIVE_LAN_IFACE} operstate is up (verify static DHCP reservation on router)"
+    else
+      fail "Wired interface ${EFFECTIVE_LAN_IFACE} operstate is ${eth0_state} (expected up)"
+    fi
+  else
+    warn "Interface ${EFFECTIVE_LAN_IFACE} not present (verify wired Ethernet interface name on this host)"
+  fi
 fi
 
 wlan0_state="$(fixture_get "WLAN0_STATE" 2>/dev/null || echo '')"

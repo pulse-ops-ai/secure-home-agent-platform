@@ -114,8 +114,38 @@ assert_safe_rooted_path() {
 }
 
 # ---------------------------------------------------------------------------
-# Post-disable service helper (directly unit-testable via sourcing)
+# Post-disable service & rollback-timer helpers (unit-testable via sourcing)
 # ---------------------------------------------------------------------------
+
+disarm_remote_rollback_timer() {
+  local systemctl_cmd="${SYSTEMCTL_BIN:-systemctl}"
+  if command -v "$systemctl_cmd" >/dev/null 2>&1; then
+    "$systemctl_cmd" stop secure-home-remote-rollback.timer 2>/dev/null || true
+    "$systemctl_cmd" reset-failed secure-home-remote-rollback.service secure-home-remote-rollback.timer 2>/dev/null || true
+  fi
+}
+
+handle_post_disable_verification_failure() {
+  local target_root="$1"
+  local staging_mode="$2"
+  local rollback_dir="${3:-}"
+  local rollback_script="${4:-}"
+  local rollback_timer_armed="${5:-0}"
+
+  if [ "$rollback_timer_armed" -eq 1 ]; then
+    log_warn "Disarming secure-home-remote-rollback.timer after post-disable service verification failure."
+    disarm_remote_rollback_timer
+  fi
+
+  if [ -n "$rollback_script" ] && [ -x "$rollback_script" ]; then
+    log_warn "Executing immediate table-scoped remote-access rollback after service verification failure: ${rollback_script}"
+    local rb_rc=0
+    "$rollback_script" || rb_rc=$?
+    write_incomplete_provenance_marker "$target_root" "$staging_mode" "service_disable_verification_failed" "$rollback_dir" "$rb_rc"
+  else
+    write_incomplete_provenance_marker "$target_root" "$staging_mode" "service_disable_verification_failed" "none" "0" "FAILED_INCOMPLETE"
+  fi
+}
 
 disable_and_verify_unit() {
   local unit="$1"
@@ -203,6 +233,7 @@ create_remote_access_rollback_snapshot() {
   assert_safe_rooted_path "$root_canonical" "$rollback_rel" || return 1
   assert_safe_rooted_path "$root_canonical" "/var/lib/secure-home/rollback/LATEST" || return 1
   assert_safe_rooted_path "$root_canonical" "/etc/nftables.conf" || return 1
+  assert_safe_rooted_path "$root_canonical" "/opt/secure-home/provenance.json" || return 1
   if [ "$harden_ssh" -eq 1 ]; then
     assert_safe_rooted_path "$root_canonical" "/etc/ssh/sshd_config.d/00-secure-home-hardening.conf" || return 1
   fi
@@ -219,13 +250,15 @@ create_remote_access_rollback_snapshot() {
   mkdir -p "$rollback_dir"
   chmod 0700 "$rollback_dir"
 
-  local nft_path sshd_path
+  local nft_path sshd_path prov_path
   if [ "$staging_mode" -eq 1 ]; then
     nft_path="${root_canonical}/etc/nftables.conf"
     sshd_path="${root_canonical}/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
+    prov_path="${root_canonical}/opt/secure-home/provenance.json"
   else
     nft_path="/etc/nftables.conf"
     sshd_path="/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
+    prov_path="/opt/secure-home/provenance.json"
   fi
 
   # Snapshot prior persistent /etc/nftables.conf
@@ -234,6 +267,15 @@ create_remote_access_rollback_snapshot() {
     stat -c '%04a' "$nft_path" > "${rollback_dir}/nftables.conf.mode"
   else
     : > "${rollback_dir}/nftables.conf.absent"
+  fi
+
+  # Snapshot prior /opt/secure-home/provenance.json so a rolled-back phase or stage
+  # transition never leaves stale ha_firewall_phase/stage metadata for repeat --apply.
+  if [ -f "$prov_path" ] && [ ! -L "$prov_path" ]; then
+    cp -p "$prov_path" "${rollback_dir}/provenance.json.orig"
+    stat -c '%04a' "$prov_path" > "${rollback_dir}/provenance.json.mode"
+  else
+    : > "${rollback_dir}/provenance.json.absent"
   fi
 
   # Snapshot prior live nftables.service state & kernel ruleset (never wipe live
@@ -358,22 +400,29 @@ assert_safe_rooted_path() {{
 if [ "$STAGING_MODE" = "1" ]; then
   NFT_PATH="${{ROOT_CANONICAL}}/etc/nftables.conf"
   SSHD_PATH="${{ROOT_CANONICAL}}/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
+  PROV_PATH="${{ROOT_CANONICAL}}/opt/secure-home/provenance.json"
 else
   NFT_PATH="/etc/nftables.conf"
   SSHD_PATH="/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
+  PROV_PATH="/opt/secure-home/provenance.json"
 fi
 
 # Verify rollback directory and every target path have zero symlinked ancestors before any write.
 assert_safe_rooted_path "$ROOT_CANONICAL" "${{ROLLBACK_REL}}/rollback-status.json"
 assert_safe_rooted_path "$ROOT_CANONICAL" "/etc/nftables.conf"
+assert_safe_rooted_path "$ROOT_CANONICAL" "/opt/secure-home/provenance.json"
 if [ "$HARDEN_SSH" = "1" ]; then
   assert_safe_rooted_path "$ROOT_CANONICAL" "/etc/ssh/sshd_config.d/00-secure-home-hardening.conf"
 fi
 
 nft_action="untouched"
 sshd_action="untouched"
+prov_action="untouched"
 
 # 1. Restore persistent /etc/nftables.conf
+#    Note: /etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf
+#    is intentionally left in place on rollback so Debian's default
+#    ExecStop=/usr/sbin/nft flush ruleset is never re-exposed.
 if [ -f "${{ROLLBACK_DIR}}/nftables.conf.orig" ]; then
   mkdir -p "$(dirname "$NFT_PATH")"
   tmp_nft="$(mktemp "$(dirname "$NFT_PATH")/.nft-restore.XXXXXX")"
@@ -388,27 +437,63 @@ elif [ -f "${{ROLLBACK_DIR}}/nftables.conf.absent" ]; then
 fi
 
 # 2. Restore live nftables kernel state (live host only; or unit-test stub harness)
-#    CRITICAL: Only execute `nft -f "$NFT_PATH"` when nftables.service was previously
-#    ACTIVE — Debian's default /etc/nftables.conf begins with `flush ruleset`, which
-#    would wipe live Docker iptables-nft chains if loaded when nftables was inactive!
+#    CRITICAL SAFETY INVARIANTS (Finding B):
+#    - NEVER call `systemctl stop nftables.service` or `systemctl disable --now nftables.service`:
+#      Debian's default nftables.service ExecStop runs `/usr/sbin/nft flush ruleset`, which
+#      wipes Docker (ip filter/nat, ip6 filter) and Tailscale (inet tailscale) tables!
+#    - Always delete strictly our isolated `inet secure_home_host` table.
+#    - Before running `nft -f "$NFT_PATH"` for a previously-active ruleset, collapse
+#      backslash line continuations and inspect "$NFT_PATH"; REFUSE reload if it
+#      contains a global `flush ruleset` OR an `include` directive!
 NFT_CMD="${{NFT_BIN:-nft}}"
 SYSTEMCTL_CMD="${{SYSTEMCTL_BIN:-systemctl}}"
 nft_live_action="skipped_staging"
+nft_warning=""
 if [ "$STAGING_MODE" = "0" ] || [ "${{SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE:-0}}" = "1" ]; then
   if command -v "$NFT_CMD" >/dev/null 2>&1; then
     "$NFT_CMD" delete table inet secure_home_host 2>/dev/null || true
     if [ -f "${{ROLLBACK_DIR}}/nftables.service.was_active" ] && [ "$nft_action" = "restored_original" ] && [ -s "$NFT_PATH" ]; then
-      "$NFT_CMD" -f "$NFT_PATH" || true
-      nft_live_action="reloaded_prior_active_ruleset"
+      unsafe_reload_reason=""
+      unsafe_reload_reason="$(python3 - "$NFT_PATH" <<'PY_FLUSH'
+import re, sys
+from pathlib import Path
+raw_text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+# Collapse backslash line continuations before stripping comments so
+# multi-line `flush \\` + newline + `ruleset` cannot evade inspection.
+collapsed = re.sub(r"\\\\\\r?\\n", " ", raw_text)
+for raw in collapsed.splitlines():
+    line = raw.split("#", 1)[0].strip()
+    if not line:
+        continue
+    if re.search(r"\\bflush\\s+ruleset\\b", line):
+        print("flush_ruleset")
+        sys.exit(0)
+    if re.search(r"(?:^|;)\\s*include\\b", line):
+        print("include_directive")
+        sys.exit(0)
+sys.exit(1)
+PY_FLUSH
+)" || true
+      if [ -n "$unsafe_reload_reason" ]; then
+        nft_live_action="skipped_global_flush_reload"
+        if [ "$unsafe_reload_reason" = "include_directive" ]; then
+          nft_warning="Prior /etc/nftables.conf contains an 'include' directive that could transitively execute global 'flush ruleset'; skipped 'nft -f' reload to preserve Docker/Tailscale tables and deleted only inet secure_home_host."
+        else
+          nft_warning="Prior /etc/nftables.conf contains global 'flush ruleset'; skipped 'nft -f' reload to preserve Docker/Tailscale tables and deleted only inet secure_home_host."
+        fi
+        printf '  [WARN]    %s\\n' "$nft_warning" >&2
+      else
+        "$NFT_CMD" -f "$NFT_PATH" || true
+        nft_live_action="reloaded_prior_active_ruleset"
+      fi
     else
       nft_live_action="deleted_secure_home_table_only"
-      if command -v "$SYSTEMCTL_CMD" >/dev/null 2>&1; then
-        if [ ! -f "${{ROLLBACK_DIR}}/nftables.service.was_active" ]; then
-          "$SYSTEMCTL_CMD" stop nftables.service 2>/dev/null || true
-        fi
-        if [ ! -f "${{ROLLBACK_DIR}}/nftables.service.was_enabled" ]; then
-          "$SYSTEMCTL_CMD" disable nftables.service 2>/dev/null || true
-        fi
+    fi
+    # Restore disabled unit state whenever nftables.service was not previously enabled
+    # (including prior active-but-disabled hosts), strictly WITHOUT `--now` or `stop`.
+    if command -v "$SYSTEMCTL_CMD" >/dev/null 2>&1; then
+      if [ ! -f "${{ROLLBACK_DIR}}/nftables.service.was_enabled" ]; then
+        "$SYSTEMCTL_CMD" disable nftables.service 2>/dev/null || true
       fi
     fi
   fi
@@ -435,19 +520,42 @@ if [ "$HARDEN_SSH" = "1" ]; then
   fi
 fi
 
+# 4. Restore prior /opt/secure-home/provenance.json so a rolled-back apply never
+#    leaves stale stage / ha_firewall_phase metadata behind for repeat --apply.
+if [ -f "${{ROLLBACK_DIR}}/provenance.json.orig" ]; then
+  mkdir -p "$(dirname "$PROV_PATH")"
+  tmp_prov="$(mktemp "$(dirname "$PROV_PATH")/.prov-restore.XXXXXX")"
+  cp "${{ROLLBACK_DIR}}/provenance.json.orig" "$tmp_prov"
+  orig_prov_mode="$(cat "${{ROLLBACK_DIR}}/provenance.json.mode" 2>/dev/null || echo 0644)"
+  chmod "$orig_prov_mode" "$tmp_prov"
+  mv -f "$tmp_prov" "$PROV_PATH"
+  prov_action="restored_original"
+elif [ -f "${{ROLLBACK_DIR}}/provenance.json.absent" ]; then
+  rm -f "$PROV_PATH"
+  prov_action="removed_new"
+fi
+
 restored_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-cat > "${{ROLLBACK_DIR}}/rollback-status.json" <<JSON
-{{
-  "restored": true,
-  "restored_at_utc": "${{restored_at}}",
-  "staging_mode": $([ "$STAGING_MODE" = "1" ] && echo true || echo false),
-  "nftables_action": "${{nft_action}}",
-  "nftables_live_action": "${{nft_live_action}}",
-  "sshd_action": "${{sshd_action}}",
-  "exit_code": 0
+python3 - "${{ROLLBACK_DIR}}/rollback-status.json" "$restored_at" "$STAGING_MODE" "$nft_action" "$nft_live_action" "$sshd_action" "$nft_warning" "$prov_action" <<'PY_STATUS'
+import json, os, sys
+from pathlib import Path
+
+payload = {{
+    "restored": True,
+    "restored_at_utc": sys.argv[2],
+    "staging_mode": sys.argv[3] == "1",
+    "nftables_action": sys.argv[4],
+    "nftables_live_action": sys.argv[5],
+    "sshd_action": sys.argv[6],
+    "provenance_action": sys.argv[8],
+    "exit_code": 0,
 }}
-JSON
-chmod 0644 "${{ROLLBACK_DIR}}/rollback-status.json"
+if sys.argv[7]:
+    payload["nftables_warning"] = sys.argv[7]
+out = Path(sys.argv[1])
+out.write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+os.chmod(out, 0o644)
+PY_STATUS
 """
 
 script_path.write_text(content, encoding="utf-8")
@@ -536,6 +644,11 @@ main() {
   local mode=""
   local target_root="/"
   local lan_subnet=""
+  local lan_iface=""
+  local tailscale_iface=""
+  local ha_firewall_phase=""
+  local stage=""
+  local memory_cgroup_only=0
   local operator_user=""
   local override_uid=""
   local override_gid=""
@@ -557,12 +670,29 @@ Required mode (choose exactly one):
   --check, --dry-run              Preview planned actions and run preflights without writing
   --apply                         Apply host baseline idempotently to --root
 
-Options:
+Standalone boot preparation (Finding A):
+  --memory-cgroup-only, --phase boot
+                                  Standalone FAT32-safe boot-prep mode: ONLY validates and updates
+                                  /boot/firmware/cmdline.txt with cgroup_enable=memory cgroup_memory=1
+                                  (no --lan-subnet required; touches zero users, firewall, or Stage B files)
+
+Host baseline & scoping options:
   --root <dir>                    Target root directory (default: /; non-/ enables offline staging mode)
   --manifest <path>               Override host-baseline.manifest.json path
+  --stage <stage-a|full>          Provisioning scope: 'stage-a' skips Stage B secure-home user,
+                                  openfga/audit-buffer dirs, tmpfiles, and /run/secure-home/secrets mount
+                                  (default: preserves recorded stage in provenance.json, else 'full')
   --lan-subnet <cidr>             Canonical IPv4 CIDR for /etc/nftables.conf LAN_SUBNET (required on live /; rejects RFC 5737)
-  --uid <num>                     Override numeric secure-home UID (1..65534) for tmpfs mount unit
-  --gid <num>                     Override numeric secure-home GID (1..65534) for tmpfs mount unit
+  --lan-iface <iface>             Wired LAN interface name for /etc/nftables.conf (default: recorded or eth0; verified present before apply)
+  --tailscale-iface <iface>       Tailscale interface name for /etc/nftables.conf (default: recorded or tailscale0)
+  --ha-firewall-phase <none|phase1|phase2>
+                                  Managed Home Assistant firewall policy rendered into /etc/nftables.conf:
+                                    none   - default-deny baseline with zero HA ports (default on fresh host)
+                                    phase1 - Stage A onboarding lock-down (drops non-loopback 8123/tcp)
+                                    phase2 - Stage A steady-state (LAN/Tailscale 8123/tcp + LAN 5353/1900/udp)
+                                  (default: preserves recorded phase in provenance.json on repeat --apply)
+  --uid <num>                     Override numeric secure-home UID (1..65534) for Stage B tmpfs mount unit
+  --gid <num>                     Override numeric secure-home GID (1..65534) for Stage B tmpfs mount unit
   --enable-memory-cgroup          Idempotently append cgroup_enable=memory cgroup_memory=1 to cmdline.txt
 
 Optional / deferred SSH hardening (DISABLED by default to preserve SSH/sudo/tmux):
@@ -619,6 +749,39 @@ EOF
       --lan-subnet)
         [ "$#" -ge 2 ] || { printf 'Missing argument for --lan-subnet\n' >&2; exit 2; }
         lan_subnet="$2"
+        shift 2
+        ;;
+      --lan-iface)
+        [ "$#" -ge 2 ] || { printf 'Missing argument for --lan-iface\n' >&2; exit 2; }
+        lan_iface="$2"
+        shift 2
+        ;;
+      --tailscale-iface)
+        [ "$#" -ge 2 ] || { printf 'Missing argument for --tailscale-iface\n' >&2; exit 2; }
+        tailscale_iface="$2"
+        shift 2
+        ;;
+      --ha-firewall-phase)
+        [ "$#" -ge 2 ] || { printf 'Missing argument for --ha-firewall-phase\n' >&2; exit 2; }
+        ha_firewall_phase="$2"
+        shift 2
+        ;;
+      --stage)
+        [ "$#" -ge 2 ] || { printf 'Missing argument for --stage\n' >&2; exit 2; }
+        stage="$2"
+        shift 2
+        ;;
+      --memory-cgroup-only)
+        memory_cgroup_only=1
+        shift
+        ;;
+      --phase)
+        [ "$#" -ge 2 ] || { printf 'Missing argument for --phase\n' >&2; exit 2; }
+        if [ "$2" != "boot" ]; then
+          printf 'Invalid --phase value %s (only --phase boot is supported; use --ha-firewall-phase for HA firewall phases)\n' "$2" >&2
+          exit 2
+        fi
+        memory_cgroup_only=1
         shift 2
         ;;
       --uid)
@@ -707,14 +870,6 @@ EOF
     staging_mode=1
   fi
 
-  printf '== prepare-host.sh (mode=%s, staging=%s, harden_ssh=%s) ==\n' "$mode" "$staging_mode" "$harden_ssh"
-  if [ "$staging_mode" -eq 1 ]; then
-    log_info "OFFLINE STAGING MODE: root=${target_root} (zero live host/systemd/container side effects)"
-  fi
-  if [ "$harden_ssh" -eq 0 ]; then
-    log_info "SSH hardening DEFERRED (default): existing SSH auth, users, sudo (010_pi-nopasswd), and tmux preserved."
-  fi
-
   # -------------------------------------------------------------------------
   # Preflight 1: Live root privilege check
   # -------------------------------------------------------------------------
@@ -725,7 +880,258 @@ EOF
   fi
 
   # -------------------------------------------------------------------------
-  # Preflight 2: Strict canonical LAN_SUBNET validation & RFC 5737 guard
+  # Standalone Boot-Prep Mode (--memory-cgroup-only / --phase boot)
+  # ONLY validates and updates /boot/firmware/cmdline.txt (FAT32/vfat-safe).
+  # Zero --lan-subnet, zero user/firewall/systemd/docker/Stage-B side effects!
+  # -------------------------------------------------------------------------
+
+  if [ "$memory_cgroup_only" -eq 1 ]; then
+    if [ "$harden_ssh" -eq 1 ] || [ -n "$ha_firewall_phase" ] || [ -n "$stage" ] \
+       || [ -n "$lan_subnet" ] || [ -n "$lan_iface" ] || [ -n "$tailscale_iface" ] \
+       || [ -n "$override_uid" ] || [ -n "$override_gid" ] \
+       || [ "$disable_modem_manager" -eq 1 ] || [ "$disable_bluetooth" -eq 1 ] \
+       || [ "$disable_desktop" -eq 1 ] || [ "$disable_printing" -eq 1 ] \
+       || [ "$disable_autologin" -eq 1 ]; then
+      log_err "--memory-cgroup-only cannot be combined with host, firewall, SSH, Stage B, or service-control flags."
+      exit 2
+    fi
+
+    printf '== prepare-host.sh (mode=%s, staging=%s, boot_only=1) ==\n' "$mode" "$staging_mode"
+    if [ "$staging_mode" -eq 1 ]; then
+      log_info "OFFLINE STAGING MODE: root=${target_root} (standalone boot-prep; zero live host side effects)"
+    fi
+
+    python3 - "$manifest_path" "$target_root" "$mode" "$staging_mode" <<'PY'
+import errno
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+manifest_path = Path(sys.argv[1])
+target_root = Path(sys.argv[2])
+is_apply = sys.argv[3] == "apply"
+is_staging = sys.argv[4] == "1"
+
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+root_canonical = Path("/") if not is_staging else target_root.resolve(strict=True)
+
+def assert_safe_rooted_path(abs_target: str) -> Path:
+    if not abs_target or not abs_target.startswith("/"):
+        print(f"  [ERROR]   Target path must be absolute: {abs_target!r}", file=sys.stderr)
+        sys.exit(1)
+    raw_parts = [p for p in abs_target.lstrip("/").split("/") if p and p != "."]
+    if any(p == ".." for p in raw_parts):
+        print(f"  [ERROR]   Refusing parent-traversal component '..' in {abs_target}", file=sys.stderr)
+        sys.exit(1)
+    cur = root_canonical
+    for idx, seg in enumerate(raw_parts):
+        cur = cur / seg
+        if cur.is_symlink():
+            if idx == len(raw_parts) - 1:
+                print(
+                    f"  [ERROR]   Refusing to operate on symlink target at {abs_target} ({cur})",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"  [ERROR]   Refusing to traverse symlinked ancestor '{cur}' for {abs_target}",
+                    file=sys.stderr,
+                )
+            sys.exit(1)
+    if is_staging:
+        resolved = cur.resolve(strict=False)
+        if resolved != root_canonical and root_canonical not in resolved.parents:
+            print(
+                f"  [ERROR]   Refusing path escaping staging root '{root_canonical}': {abs_target} (resolved={resolved})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    return cur
+
+def write_file_vfat_safe(target: Path, payload: bytes, orig_mode: int | None) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=".cmdline.", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if orig_mode is not None:
+            try:
+                os.chmod(tmp_name, orig_mode)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL):
+                    raise
+        os.replace(tmp_name, target)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+cmdline_rel = manifest["kernel_requirements"]["cmdline_path"]
+req_params = manifest["kernel_requirements"]["required_cmdline_params"]
+cmdline_path = assert_safe_rooted_path(cmdline_rel)
+backup_path = assert_safe_rooted_path(f"{cmdline_rel}.bak")
+
+if not cmdline_path.is_file():
+    print(f"  [ERROR]   Required boot cmdline file not found: {cmdline_rel}", file=sys.stderr)
+    sys.exit(1)
+
+orig_bytes = cmdline_path.read_bytes()
+raw_text = orig_bytes.decode("utf-8")
+non_empty_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+if not non_empty_lines:
+    print(f"  [ERROR]   Refusing to modify empty kernel cmdline file: {cmdline_rel}", file=sys.stderr)
+    sys.exit(1)
+if len(non_empty_lines) > 1:
+    print(
+        f"  [ERROR]   Refusing multi-line kernel cmdline file ({len(non_empty_lines)} non-empty lines): {cmdline_rel}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+tokens = non_empty_lines[0].split()
+missing_params = [p for p in req_params if p not in tokens]
+
+if not missing_params:
+    print(f"  [UNCHANGED] kernel cmdline already includes {' '.join(req_params)}")
+    print("  [INFO]      Verify active controller: grep -qw memory /sys/fs/cgroup/cgroup.controllers")
+    sys.exit(0)
+
+new_cmdline_bytes = (" ".join(tokens + missing_params) + "\n").encode("utf-8")
+if not is_apply:
+    print(f"  [PLAN]      append {' '.join(missing_params)} to {cmdline_rel} (FAT32-safe single-line update; REBOOT REQUIRED)")
+    print("  [INFO]      Dry-run complete (--check --memory-cgroup-only). Zero files written.")
+    sys.exit(0)
+
+# FAT32/vfat-safe plain content backup (NO shutil.copy2 / copystat / chmod metadata failure)
+if not backup_path.exists():
+    with open(backup_path, "wb") as bak_handle:
+        bak_handle.write(orig_bytes)
+        bak_handle.flush()
+        os.fsync(bak_handle.fileno())
+    print(f"  [BACKUP]    plain content backup saved to {cmdline_rel}.bak")
+
+orig_mode = os.stat(cmdline_path).st_mode & 0o7777
+write_file_vfat_safe(cmdline_path, new_cmdline_bytes, orig_mode)
+print(f"  [UPDATED]   kernel cmdline updated with {' '.join(missing_params)} (REBOOT REQUIRED)")
+print("  [INFO]      Next steps: reboot the Pi ('sudo systemctl reboot'), then verify:")
+print("              grep -qw memory /sys/fs/cgroup/cgroup.controllers")
+print("              docker info --format '{{.MemoryLimit}}'")
+PY
+    exit 0
+  fi
+
+  # -------------------------------------------------------------------------
+  # Resolve defaults from existing provenance.json (preserves stage, HA
+  # firewall phase, and interface names across repeat --apply invocations!)
+  # -------------------------------------------------------------------------
+
+  assert_safe_rooted_path "$target_root" "/opt/secure-home/provenance.json" || exit 1
+  local existing_prov_path
+  if [ "$staging_mode" -eq 1 ]; then
+    existing_prov_path="${target_root}/opt/secure-home/provenance.json"
+  else
+    existing_prov_path="/opt/secure-home/provenance.json"
+  fi
+
+  local prev_stage="" prev_ha_phase="" prev_lan_iface="" prev_ts_iface=""
+  if [ -f "$existing_prov_path" ] && [ ! -L "$existing_prov_path" ]; then
+    local prov_defaults
+    prov_defaults="$(python3 - "$existing_prov_path" <<'PY'
+import json, re, sys
+from pathlib import Path
+try:
+    obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+except Exception:
+    print("|||")
+    sys.exit(0)
+iface_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$")
+st = obj.get("stage", "") if obj.get("stage") in ("stage-a", "full") else ""
+hp = obj.get("ha_firewall_phase", "") if obj.get("ha_firewall_phase") in ("none", "phase1", "phase2") else ""
+raw_li = obj.get("lan_iface", "")
+raw_ti = obj.get("tailscale_iface", "")
+li = raw_li if (isinstance(raw_li, str) and raw_li != "lo" and iface_re.fullmatch(raw_li)) else ""
+ti = raw_ti if (isinstance(raw_ti, str) and raw_ti != "lo" and iface_re.fullmatch(raw_ti)) else ""
+print(f"{st}|{hp}|{li}|{ti}")
+PY
+)"
+    IFS='|' read -r prev_stage prev_ha_phase prev_lan_iface prev_ts_iface <<< "$prov_defaults"
+  fi
+
+  if [ -z "$stage" ]; then
+    if [ -n "$prev_stage" ]; then
+      stage="$prev_stage"
+      log_info "Preserving recorded stage='${stage}' from /opt/secure-home/provenance.json"
+    else
+      stage="full"
+    fi
+  fi
+  case "$stage" in
+    stage-a|full) ;;
+    *)
+      log_err "Invalid --stage value '${stage}' (expected 'stage-a' or 'full')."
+      exit 2
+      ;;
+  esac
+
+  if [ -z "$ha_firewall_phase" ]; then
+    if [ -n "$prev_ha_phase" ]; then
+      ha_firewall_phase="$prev_ha_phase"
+      log_info "Preserving recorded ha_firewall_phase='${ha_firewall_phase}' from /opt/secure-home/provenance.json"
+    else
+      ha_firewall_phase="none"
+    fi
+  fi
+  case "$ha_firewall_phase" in
+    none|phase1|phase2) ;;
+    *)
+      log_err "Invalid --ha-firewall-phase value '${ha_firewall_phase}' (expected 'none', 'phase1', or 'phase2')."
+      exit 2
+      ;;
+  esac
+
+  if [ -z "$lan_iface" ]; then
+    lan_iface="${prev_lan_iface:-eth0}"
+  fi
+  if [ -z "$tailscale_iface" ]; then
+    tailscale_iface="${prev_ts_iface:-tailscale0}"
+  fi
+
+  validate_iface_name() {
+    local label="$1" iface="$2"
+    if [ "$iface" = "lo" ]; then
+      log_err "${label} cannot be loopback interface 'lo'."
+      exit 2
+    fi
+    if [[ "$iface" == *$'\n'* || "$iface" == *$'\r'* ]] || [[ ! "$iface" =~ ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$ ]]; then
+      log_err "Invalid interface name for ${label}: '${iface}' (must match ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$)"
+      exit 2
+    fi
+  }
+  validate_iface_name "--lan-iface" "$lan_iface"
+  validate_iface_name "--tailscale-iface" "$tailscale_iface"
+  if [ "$lan_iface" = "$tailscale_iface" ]; then
+    log_err "--lan-iface and --tailscale-iface cannot be identical ('${lan_iface}')."
+    exit 2
+  fi
+
+  printf '== prepare-host.sh (mode=%s, stage=%s, ha_firewall_phase=%s, staging=%s, harden_ssh=%s) ==\n' \
+    "$mode" "$stage" "$ha_firewall_phase" "$staging_mode" "$harden_ssh"
+  if [ "$staging_mode" -eq 1 ]; then
+    log_info "OFFLINE STAGING MODE: root=${target_root} (zero live host/systemd/container side effects)"
+  fi
+  if [ "$harden_ssh" -eq 0 ]; then
+    log_info "SSH hardening DEFERRED (default): existing SSH auth, users, sudo (010_pi-nopasswd), and tmux preserved."
+  fi
+  if [ "$stage" = "stage-a" ]; then
+    log_info "Stage A scoping active (--stage stage-a): skipping Stage B secure-home user, openfga/audit-buffer dirs, tmpfiles, and /run/secure-home/secrets mount."
+  fi
+
+  # -------------------------------------------------------------------------
+  # Preflight 2: Strict canonical LAN_SUBNET validation, RFC 5737 guard,
+  #              and network interface presence preflight (Finding E)
   # -------------------------------------------------------------------------
 
   if [ -z "$lan_subnet" ]; then
@@ -772,6 +1178,28 @@ PY
     exit "$cidr_rc"
   fi
 
+  # Verify LAN_IFACE exists before applying default-deny firewall (prevents SSH
+  # lockout when wired Ethernet is renamed, e.g. end0/enp1s0). In offline staging
+  # mode, runs whenever a non-symlinked <root>/sys/class/net fixture exists.
+  local sys_net_dir=""
+  if [ "$staging_mode" -eq 0 ]; then
+    sys_net_dir="/sys/class/net"
+  elif [ ! -L "${target_root}/sys" ] && [ ! -L "${target_root}/sys/class" ] \
+       && [ ! -L "${target_root}/sys/class/net" ] && [ -d "${target_root}/sys/class/net" ]; then
+    sys_net_dir="${target_root}/sys/class/net"
+  fi
+
+  if [ -n "$sys_net_dir" ]; then
+    if [ ! -e "${sys_net_dir}/${lan_iface}" ]; then
+      log_err "Network interface preflight FAILED: LAN interface '${lan_iface}' does not exist in ${sys_net_dir} (check 'ip -br link' and pass --lan-iface <iface>). Refusing to apply default-deny firewall."
+      exit 1
+    fi
+    log_info "Network interface preflight confirmed: LAN interface '${lan_iface}' present in ${sys_net_dir}"
+    if [ ! -e "${sys_net_dir}/${tailscale_iface}" ]; then
+      log_warn "Tailscale interface '${tailscale_iface}' not currently present in ${sys_net_dir}; Tailscale rules will activate once '${tailscale_iface}' is up."
+    fi
+  fi
+
   # -------------------------------------------------------------------------
   # Preflight 3: Opt-in SSH hardening preflight (ONLY when --harden-ssh)
   # Requires BOTH valid authorized_keys AND --confirm-ssh-pubkey-verified!
@@ -797,7 +1225,7 @@ PY
       exit 1
     fi
 
-    if ! printf '%s' "$operator_user" | grep -qE '^[a-z_][a-z0-9_-]{0,31}$'; then
+    if [[ "$operator_user" == *$'\n'* || "$operator_user" == *$'\r'* ]] || [[ ! "$operator_user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
       log_err "Invalid operator username syntax: ${operator_user}"
       exit 2
     fi
@@ -830,28 +1258,12 @@ PY
 
   # -------------------------------------------------------------------------
   # Preflight 4: Resolve & strictly validate numeric non-root UID/GID
+  # (Skipped in --stage stage-a so Stage B user `secure-home` is never created)
   # -------------------------------------------------------------------------
-
-  local resolved_uid resolved_gid
-  if [ "$staging_mode" -eq 0 ]; then
-    if ! id -u secure-home >/dev/null 2>&1; then
-      if [ "$mode" = "apply" ]; then
-        log_info "Creating unprivileged system user secure-home (/usr/sbin/nologin)"
-        adduser --system --group --no-create-home --shell /usr/sbin/nologin secure-home
-      else
-        log_info "PLAN: create unprivileged system user secure-home (/usr/sbin/nologin)"
-      fi
-    fi
-    resolved_uid="${override_uid:-$(id -u secure-home 2>/dev/null || echo 65532)}"
-    resolved_gid="${override_gid:-$(id -g secure-home 2>/dev/null || echo 65532)}"
-  else
-    resolved_uid="${override_uid:-65532}"
-    resolved_gid="${override_gid:-65532}"
-  fi
 
   validate_nonroot_id() {
     local label="$1" val="$2"
-    if ! printf '%s' "$val" | grep -qE '^[0-9]+$'; then
+    if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]] || [[ ! "$val" =~ ^[0-9]+$ ]]; then
       log_err "${label} must be a base-10 integer (got '${val}')"
       exit 2
     fi
@@ -862,8 +1274,35 @@ PY
     fi
   }
 
-  validate_nonroot_id "--uid" "$resolved_uid"
-  validate_nonroot_id "--gid" "$resolved_gid"
+  local resolved_uid="" resolved_gid=""
+  if [ "$stage" = "stage-a" ]; then
+    if [ -n "$override_uid" ]; then
+      validate_nonroot_id "--uid" "$override_uid"
+      resolved_uid="$override_uid"
+    fi
+    if [ -n "$override_gid" ]; then
+      validate_nonroot_id "--gid" "$override_gid"
+      resolved_gid="$override_gid"
+    fi
+  else
+    if [ "$staging_mode" -eq 0 ]; then
+      if ! id -u secure-home >/dev/null 2>&1; then
+        if [ "$mode" = "apply" ]; then
+          log_info "Creating unprivileged system user secure-home (/usr/sbin/nologin)"
+          adduser --system --group --no-create-home --shell /usr/sbin/nologin secure-home
+        else
+          log_info "PLAN: create unprivileged system user secure-home (/usr/sbin/nologin)"
+        fi
+      fi
+      resolved_uid="${override_uid:-$(id -u secure-home 2>/dev/null || echo 65532)}"
+      resolved_gid="${override_gid:-$(id -g secure-home 2>/dev/null || echo 65532)}"
+    else
+      resolved_uid="${override_uid:-65532}"
+      resolved_gid="${override_gid:-65532}"
+    fi
+    validate_nonroot_id "--uid" "$resolved_uid"
+    validate_nonroot_id "--gid" "$resolved_gid"
+  fi
 
   # -------------------------------------------------------------------------
   # Preflight 5: Pre-check whether remote-access files will change
@@ -878,6 +1317,7 @@ PY
   local rollback_dir=""
   local rollback_script=""
   local remote_mutation_active=0
+  local rollback_timer_armed=0
 
   cleanup_temp_files() {
     rm -f "$changed_track_file" "$plan_remote_file"
@@ -889,6 +1329,10 @@ PY
     trap - ERR INT TERM
     if [ -z "$abort_rc" ] || [ "$abort_rc" -eq 0 ]; then
       abort_rc=1
+    fi
+    if [ "$rollback_timer_armed" -eq 1 ]; then
+      disarm_remote_rollback_timer
+      rollback_timer_armed=0
     fi
     if [ "$remote_mutation_active" -eq 1 ] && [ -n "$rollback_script" ] && [ -x "$rollback_script" ]; then
       log_warn "Interrupted or failed during remote-access apply (${abort_source}, rc=${abort_rc}); invoking rollback: ${rollback_script}"
@@ -912,6 +1356,10 @@ PY
     "$target_root" \
     "$staging_mode" \
     "$lan_subnet" \
+    "$lan_iface" \
+    "$tailscale_iface" \
+    "$ha_firewall_phase" \
+    "$stage" \
     "$resolved_uid" \
     "$resolved_gid" \
     "$harden_ssh" \
@@ -920,16 +1368,30 @@ PY
 import hashlib, json, os, re, sys
 from pathlib import Path
 
-repo_root = Path(sys.argv[1])
-manifest = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-target_root = Path(sys.argv[3])
-is_staging = sys.argv[4] == "1"
-lan_subnet = sys.argv[5]
-uid_str = sys.argv[6]
-gid_str = sys.argv[7]
-harden_ssh = sys.argv[8] == "1"
-disable_autologin = sys.argv[9] == "1"
-plan_out = Path(sys.argv[10])
+(
+    repo_root_str,
+    manifest_path_str,
+    target_root_str,
+    staging_flag,
+    lan_subnet,
+    lan_iface,
+    tailscale_iface,
+    ha_firewall_phase,
+    stage,
+    uid_str,
+    gid_str,
+    harden_ssh_flag,
+    disable_autologin_flag,
+    plan_out_str,
+) = sys.argv[1:]
+
+repo_root = Path(repo_root_str)
+manifest = json.loads(Path(manifest_path_str).read_text(encoding="utf-8"))
+target_root = Path(target_root_str)
+is_staging = staging_flag == "1"
+harden_ssh = harden_ssh_flag == "1"
+disable_autologin = disable_autologin_flag == "1"
+plan_out = Path(plan_out_str)
 
 root_canonical = Path("/") if not is_staging else target_root.resolve(strict=True)
 
@@ -966,12 +1428,91 @@ def assert_safe_rooted_path(abs_target: str) -> Path:
             sys.exit(1)
     return cur
 
-# Pre-validate ALL directories, active managed files, cmdline, optional autologin,
+def render_nftables(raw: str) -> str:
+    iface_pat = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$")
+    if lan_iface == "lo" or not iface_pat.fullmatch(lan_iface):
+        print(f"  [ERROR]   Invalid LAN_IFACE value: {lan_iface!r}", file=sys.stderr)
+        sys.exit(2)
+    if tailscale_iface == "lo" or not iface_pat.fullmatch(tailscale_iface):
+        print(f"  [ERROR]   Invalid TAILSCALE_IFACE value: {tailscale_iface!r}", file=sys.stderr)
+        sys.exit(2)
+    rendered, c_lan = re.subn(
+        r'^(define\s+LAN_IFACE\s*=\s*)"eth0"',
+        lambda m: f'{m.group(1)}"{lan_iface}"',
+        raw,
+        count=1,
+        flags=re.M,
+    )
+    if c_lan != 1:
+        print("  [ERROR]   Failed to substitute LAN_IFACE in nftables template", file=sys.stderr)
+        sys.exit(1)
+    rendered, c_ts = re.subn(
+        r'^(define\s+TAILSCALE_IFACE\s*=\s*)"tailscale0"',
+        lambda m: f'{m.group(1)}"{tailscale_iface}"',
+        rendered,
+        count=1,
+        flags=re.M,
+    )
+    if c_ts != 1:
+        print("  [ERROR]   Failed to substitute TAILSCALE_IFACE in nftables template", file=sys.stderr)
+        sys.exit(1)
+    rendered, c_sub = re.subn(
+        r"^(define\s+LAN_SUBNET\s*=\s*)192\.0\.2\.0/24\b",
+        lambda m: f"{m.group(1)}{lan_subnet}",
+        rendered,
+        count=1,
+        flags=re.M,
+    )
+    if c_sub != 1:
+        print("  [ERROR]   Failed to substitute LAN_SUBNET in nftables template", file=sys.stderr)
+        sys.exit(1)
+
+    if ha_firewall_phase == "none":
+        ha_block = "    # MANAGED_HA_FIREWALL_PHASE_RULES: none"
+    elif ha_firewall_phase == "phase1":
+        ha_block = "\n".join(
+            [
+                "    # MANAGED_HA_FIREWALL_PHASE_RULES: phase1 (Stage A onboarding lock-down)",
+                '    iifname != "lo" tcp dport 8123 limit rate 5/minute log prefix "secure-home-ha-onboarding-drop: " flags all',
+                '    iifname != "lo" tcp dport 8123 counter drop comment "Stage A Phase 1: block unclaimed HA 8123/tcp on all non-loopback interfaces"',
+            ]
+        )
+    elif ha_firewall_phase == "phase2":
+        ha_block = "\n".join(
+            [
+                "    # MANAGED_HA_FIREWALL_PHASE_RULES: phase2 (Stage A post-onboarding steady-state)",
+                '    iifname $LAN_IFACE ip saddr $LAN_SUBNET tcp dport 8123 ct state new counter accept comment "Stage A Phase 2: Home Assistant UI/WS from household LAN only"',
+                '    iifname $TAILSCALE_IFACE ip saddr $TAILSCALE_CGNAT tcp dport 8123 ct state new counter accept comment "Stage A Phase 2: Home Assistant UI/WS from private Tailscale CGNAT only"',
+                '    iifname $LAN_IFACE ip saddr $LAN_SUBNET udp dport { 5353, 1900 } counter accept comment "Stage A Phase 2: LAN-only mDNS and SSDP device discovery (IPv4)"',
+                '    iifname $LAN_IFACE ip6 saddr fe80::/10 udp dport 5353 counter accept comment "Stage A Phase 2: LAN-only link-local IPv6 mDNS discovery"',
+            ]
+        )
+    else:
+        print(f"  [ERROR]   Invalid ha_firewall_phase: {ha_firewall_phase}", file=sys.stderr)
+        sys.exit(2)
+
+    rendered, c_ha = re.subn(
+        r"^[ \t]*#\s*MANAGED_HA_FIREWALL_PHASE_RULES:\s*none\s*$",
+        lambda _m: ha_block,
+        rendered,
+        count=1,
+        flags=re.M,
+    )
+    if c_ha != 1:
+        print("  [ERROR]   Failed to locate MANAGED_HA_FIREWALL_PHASE_RULES marker in nftables template", file=sys.stderr)
+        sys.exit(1)
+    return rendered
+
+# Pre-validate ALL active directories, managed files, cmdline, optional autologin,
 # provenance, and rollback paths BEFORE creating any rollback snapshot or writing anything.
 for dspec in manifest["directories"]:
+    if stage == "stage-a" and dspec.get("stage") == "stage-b":
+        continue
     assert_safe_rooted_path(dspec["path"])
 
 for entry in manifest["managed_files"]:
+    if stage == "stage-a" and entry.get("stage") == "stage-b":
+        continue
     if entry.get("optional") and entry.get("feature") == "ssh_hardening" and not harden_ssh:
         continue
     assert_safe_rooted_path(entry["target_path"])
@@ -992,6 +1533,8 @@ assert_safe_rooted_path("/var/lib/secure-home/rollback/LATEST")
 remote_changes = []
 for entry in manifest["managed_files"]:
     fid = entry["id"]
+    if stage == "stage-a" and entry.get("stage") == "stage-b":
+        continue
     if entry.get("optional") and entry.get("feature") == "ssh_hardening" and not harden_ssh:
         continue
     if fid not in ("nftables-home-pi", "sshd-hardening"):
@@ -1001,18 +1544,7 @@ for entry in manifest["managed_files"]:
         print(f"  [ERROR]   Missing source template: {entry['template_path']}", file=sys.stderr)
         sys.exit(1)
     raw = tpl.read_text(encoding="utf-8")
-    rendered = raw
-    if fid == "nftables-home-pi":
-        rendered, count = re.subn(
-            r"^(define\s+LAN_SUBNET\s*=\s*)192\.0\.2\.0/24\b",
-            rf"\g<1>{lan_subnet}",
-            rendered,
-            count=1,
-            flags=re.M,
-        )
-        if count != 1:
-            print("  [ERROR]   Failed to substitute LAN_SUBNET in nftables template", file=sys.stderr)
-            sys.exit(1)
+    rendered = render_nftables(raw) if fid == "nftables-home-pi" else raw
     dst = assert_safe_rooted_path(entry["target_path"])
     want_sha = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
     changed = True
@@ -1047,12 +1579,12 @@ PY
         log_err "systemd-run is unavailable; refusing to modify remote-access configs without rollback timer (pass --no-nft-rollback on local console)."
         exit 1
       fi
-      systemctl stop secure-home-remote-rollback.timer 2>/dev/null || true
-      systemctl reset-failed secure-home-remote-rollback.service secure-home-remote-rollback.timer 2>/dev/null || true
+      disarm_remote_rollback_timer
       log_warn "Arming 120-second persistent remote-access rollback timer BEFORE mutating nftables/sshd (unit: secure-home-remote-rollback)."
       log_warn "Verify a second SSH session works, then cancel with: sudo systemctl stop secure-home-remote-rollback.timer"
       # Fail closed BEFORE touching /etc/nftables.conf or /etc/ssh/sshd_config.d/ if arming fails!
       systemd-run --unit=secure-home-remote-rollback --on-active=120s "$rollback_script"
+      rollback_timer_armed=1
     fi
 
     remote_mutation_active=1
@@ -1076,6 +1608,10 @@ PY
     "$mode" \
     "$staging_mode" \
     "$lan_subnet" \
+    "$lan_iface" \
+    "$tailscale_iface" \
+    "$ha_firewall_phase" \
+    "$stage" \
     "$resolved_uid" \
     "$resolved_gid" \
     "$enable_memory_cgroup" \
@@ -1084,6 +1620,7 @@ PY
     "$git_commit" \
     "$changed_track_file" <<'PY'
 import datetime
+import errno
 import grp
 import hashlib
 import json
@@ -1103,6 +1640,10 @@ from pathlib import Path
     mode,
     staging_flag,
     lan_subnet,
+    lan_iface,
+    tailscale_iface,
+    ha_firewall_phase,
+    stage,
     uid_str,
     gid_str,
     enable_mem_cgroup_flag,
@@ -1169,6 +1710,81 @@ def chown_if_live(path: Path, owner: str, group: str) -> None:
     g = grp.getgrnam(group).gr_gid
     os.chown(path, u, g)
 
+def render_nftables(raw: str) -> str:
+    iface_pat = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$")
+    if lan_iface == "lo" or not iface_pat.fullmatch(lan_iface):
+        print(f"  [ERROR]   Invalid LAN_IFACE value: {lan_iface!r}", file=sys.stderr)
+        sys.exit(2)
+    if tailscale_iface == "lo" or not iface_pat.fullmatch(tailscale_iface):
+        print(f"  [ERROR]   Invalid TAILSCALE_IFACE value: {tailscale_iface!r}", file=sys.stderr)
+        sys.exit(2)
+    rendered, c_lan = re.subn(
+        r'^(define\s+LAN_IFACE\s*=\s*)"eth0"',
+        lambda m: f'{m.group(1)}"{lan_iface}"',
+        raw,
+        count=1,
+        flags=re.M,
+    )
+    if c_lan != 1:
+        print("  [ERROR]   Failed to substitute LAN_IFACE in nftables template", file=sys.stderr)
+        sys.exit(1)
+    rendered, c_ts = re.subn(
+        r'^(define\s+TAILSCALE_IFACE\s*=\s*)"tailscale0"',
+        lambda m: f'{m.group(1)}"{tailscale_iface}"',
+        rendered,
+        count=1,
+        flags=re.M,
+    )
+    if c_ts != 1:
+        print("  [ERROR]   Failed to substitute TAILSCALE_IFACE in nftables template", file=sys.stderr)
+        sys.exit(1)
+    rendered, c_sub = re.subn(
+        r"^(define\s+LAN_SUBNET\s*=\s*)192\.0\.2\.0/24\b",
+        lambda m: f"{m.group(1)}{lan_subnet}",
+        rendered,
+        count=1,
+        flags=re.M,
+    )
+    if c_sub != 1:
+        print("  [ERROR]   Failed to substitute LAN_SUBNET in nftables template", file=sys.stderr)
+        sys.exit(1)
+
+    if ha_firewall_phase == "none":
+        ha_block = "    # MANAGED_HA_FIREWALL_PHASE_RULES: none"
+    elif ha_firewall_phase == "phase1":
+        ha_block = "\n".join(
+            [
+                "    # MANAGED_HA_FIREWALL_PHASE_RULES: phase1 (Stage A onboarding lock-down)",
+                '    iifname != "lo" tcp dport 8123 limit rate 5/minute log prefix "secure-home-ha-onboarding-drop: " flags all',
+                '    iifname != "lo" tcp dport 8123 counter drop comment "Stage A Phase 1: block unclaimed HA 8123/tcp on all non-loopback interfaces"',
+            ]
+        )
+    elif ha_firewall_phase == "phase2":
+        ha_block = "\n".join(
+            [
+                "    # MANAGED_HA_FIREWALL_PHASE_RULES: phase2 (Stage A post-onboarding steady-state)",
+                '    iifname $LAN_IFACE ip saddr $LAN_SUBNET tcp dport 8123 ct state new counter accept comment "Stage A Phase 2: Home Assistant UI/WS from household LAN only"',
+                '    iifname $TAILSCALE_IFACE ip saddr $TAILSCALE_CGNAT tcp dport 8123 ct state new counter accept comment "Stage A Phase 2: Home Assistant UI/WS from private Tailscale CGNAT only"',
+                '    iifname $LAN_IFACE ip saddr $LAN_SUBNET udp dport { 5353, 1900 } counter accept comment "Stage A Phase 2: LAN-only mDNS and SSDP device discovery (IPv4)"',
+                '    iifname $LAN_IFACE ip6 saddr fe80::/10 udp dport 5353 counter accept comment "Stage A Phase 2: LAN-only link-local IPv6 mDNS discovery"',
+            ]
+        )
+    else:
+        print(f"  [ERROR]   Invalid ha_firewall_phase: {ha_firewall_phase}", file=sys.stderr)
+        sys.exit(2)
+
+    rendered, c_ha = re.subn(
+        r"^[ \t]*#\s*MANAGED_HA_FIREWALL_PHASE_RULES:\s*none\s*$",
+        lambda _m: ha_block,
+        rendered,
+        count=1,
+        flags=re.M,
+    )
+    if c_ha != 1:
+        print("  [ERROR]   Failed to locate MANAGED_HA_FIREWALL_PHASE_RULES marker in nftables template", file=sys.stderr)
+        sys.exit(1)
+    return rendered
+
 # 1. Verify every source template matches manifest SHA-256 before writing a byte.
 for entry in manifest["managed_files"]:
     tpl = repo_root / entry["template_path"]
@@ -1187,28 +1803,33 @@ for entry in manifest["managed_files"]:
 
 # 2. Directories
 for dspec in manifest["directories"]:
+    if stage == "stage-a" and dspec.get("stage") == "stage-b":
+        print(f"  [SKIPPED]   dir  {dspec['path']} (Stage B only; skipped in --stage stage-a)")
+        continue
     dpath = assert_safe_rooted_path(dspec["path"])
     mode_int = int(dspec["mode"], 8)
+    eff_owner = dspec.get("stage_a_owner", dspec["owner"]) if stage == "stage-a" else dspec["owner"]
+    eff_group = dspec.get("stage_a_group", dspec["group"]) if stage == "stage-a" else dspec["group"]
     if not dpath.exists():
         if is_apply:
             dpath.mkdir(parents=True, exist_ok=True)
             os.chmod(dpath, mode_int)
-            chown_if_live(dpath, dspec["owner"], dspec["group"])
+            chown_if_live(dpath, eff_owner, eff_group)
             print(f"  [CREATED] dir  {dspec['path']} (mode {dspec['mode']})")
         else:
-            print(f"  [PLAN]    create dir {dspec['path']} ({dspec['owner']}:{dspec['group']} mode {dspec['mode']})")
+            print(f"  [PLAN]    create dir {dspec['path']} ({eff_owner}:{eff_group} mode {dspec['mode']})")
     else:
         cur_mode = f"{os.stat(dpath).st_mode & 0o7777:04o}"
         if cur_mode != dspec["mode"]:
             if is_apply:
                 os.chmod(dpath, mode_int)
-                chown_if_live(dpath, dspec["owner"], dspec["group"])
+                chown_if_live(dpath, eff_owner, eff_group)
                 print(f"  [UPDATED] dir  {dspec['path']} (mode {cur_mode} -> {dspec['mode']})")
             else:
                 print(f"  [PLAN]    chmod dir {dspec['path']} ({cur_mode} -> {dspec['mode']})")
         else:
             if is_apply:
-                chown_if_live(dpath, dspec["owner"], dspec["group"])
+                chown_if_live(dpath, eff_owner, eff_group)
             print(f"  [UNCHANGED] dir {dspec['path']} (mode {dspec['mode']})")
 
 # 3. Managed host configuration files (non-remote first, remote-access last!)
@@ -1222,6 +1843,9 @@ provenance_files = []
 changed_ids: list[str] = []
 
 for entry in managed_ordered:
+    if stage == "stage-a" and entry.get("stage") == "stage-b":
+        print(f"  [SKIPPED]   file {entry['target_path']} (Stage B only; skipped in --stage stage-a)")
+        continue
     if entry.get("optional") and entry.get("feature") == "ssh_hardening" and not harden_ssh:
         print(f"  [DEFERRED]  file {entry['target_path']} (optional feature 'ssh_hardening' disabled by default)")
         continue
@@ -1232,16 +1856,7 @@ for entry in managed_ordered:
 
     if entry["render_mode"] == "parameterized":
         if entry["id"] == "nftables-home-pi":
-            rendered_text, count = re.subn(
-                r"^(define\s+LAN_SUBNET\s*=\s*)192\.0\.2\.0/24\b",
-                rf"\g<1>{lan_subnet}",
-                rendered_text,
-                count=1,
-                flags=re.M,
-            )
-            if count != 1:
-                print("  [ERROR]   Failed to substitute LAN_SUBNET in nftables template", file=sys.stderr)
-                sys.exit(1)
+            rendered_text = render_nftables(rendered_text)
         elif entry["id"] == "systemd-secrets-mount":
             rendered_text = rendered_text.replace("@SECURE_HOME_UID@", uid_str).replace(
                 "@SECURE_HOME_GID@", gid_str
@@ -1312,19 +1927,22 @@ for entry in managed_ordered:
         action = "install" if needs_write else "chmod"
         print(f"  [PLAN]      {action} file {entry['target_path']} ({entry['owner']}:{entry['group']} mode {entry['mode']}, sha256={rendered_sha[:12]}..)")
 
-    provenance_files.append(
-        {
-            "id": entry["id"],
-            "template_path": entry["template_path"],
-            "template_sha256": entry["template_sha256"],
-            "target_path": entry["target_path"],
-            "installed_sha256": rendered_sha,
-            "expected_owner": entry["owner"],
-            "expected_group": entry["group"],
-            "expected_mode": entry["mode"],
-            "render_mode": entry["render_mode"],
-        }
-    )
+    prov_entry = {
+        "id": entry["id"],
+        "template_path": entry["template_path"],
+        "template_sha256": entry["template_sha256"],
+        "target_path": entry["target_path"],
+        "installed_sha256": rendered_sha,
+        "expected_owner": entry["owner"],
+        "expected_group": entry["group"],
+        "expected_mode": entry["mode"],
+        "render_mode": entry["render_mode"],
+    }
+    if entry["id"] == "nftables-home-pi":
+        prov_entry["ha_firewall_phase"] = ha_firewall_phase
+        prov_entry["lan_iface"] = lan_iface
+        prov_entry["tailscale_iface"] = tailscale_iface
+    provenance_files.append(prov_entry)
 
 # 4. Optional autologin disable (owner-selected Track 4 host planning default, opt-in)
 if disable_autologin:
@@ -1361,16 +1979,23 @@ if disable_autologin:
             else:
                 print("  [PLAN]      comment out autologin-user in /etc/lightdm/lightdm.conf")
 
-# 5. Kernel memory cgroup cmdline check / optional safe atomic update
+# 5. Kernel memory cgroup cmdline check / optional FAT32-safe atomic update
 cmdline_rel = manifest["kernel_requirements"]["cmdline_path"]
 cmdline_path = assert_safe_rooted_path(cmdline_rel)
 req_params = manifest["kernel_requirements"]["required_cmdline_params"]
 if cmdline_path.is_file():
-    cmdline_raw = cmdline_path.read_text(encoding="utf-8").strip()
-    tokens = cmdline_raw.split()
-    if not tokens:
+    orig_cmdline_bytes = cmdline_path.read_bytes()
+    cmdline_lines = [ln.strip() for ln in orig_cmdline_bytes.decode("utf-8").splitlines() if ln.strip()]
+    if not cmdline_lines:
         print(f"  [ERROR]   Refusing to modify empty kernel cmdline file: {cmdline_rel}", file=sys.stderr)
         sys.exit(1)
+    if len(cmdline_lines) > 1:
+        print(
+            f"  [ERROR]   Refusing multi-line kernel cmdline file ({len(cmdline_lines)} non-empty lines): {cmdline_rel}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    tokens = cmdline_lines[0].split()
     missing_params = [p for p in req_params if p not in tokens]
     if not missing_params:
         print(f"  [UNCHANGED] kernel cmdline already includes {' '.join(req_params)}")
@@ -1379,7 +2004,10 @@ if cmdline_path.is_file():
         if is_apply:
             backup_path = assert_safe_rooted_path(f"{cmdline_rel}.bak")
             if not backup_path.exists():
-                shutil.copy2(cmdline_path, backup_path)
+                with open(backup_path, "wb") as bak_handle:
+                    bak_handle.write(orig_cmdline_bytes)
+                    bak_handle.flush()
+                    os.fsync(bak_handle.fileno())
             orig_mode = os.stat(cmdline_path).st_mode & 0o7777
             fd, tmp_name = tempfile.mkstemp(prefix=".cmdline.", dir=str(cmdline_path.parent))
             try:
@@ -1387,7 +2015,11 @@ if cmdline_path.is_file():
                     handle.write(new_cmdline_bytes)
                     handle.flush()
                     os.fsync(handle.fileno())
-                os.chmod(tmp_name, orig_mode)
+                try:
+                    os.chmod(tmp_name, orig_mode)
+                except OSError as exc:
+                    if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL):
+                        raise
                 os.replace(tmp_name, cmdline_path)
             except Exception:
                 if os.path.exists(tmp_name):
@@ -1399,7 +2031,7 @@ if cmdline_path.is_file():
     else:
         print(
             f"  [WARN]      kernel cmdline lacks {' '.join(missing_params)} — Docker memory limits are unenforced until enabled "
-            "(re-run with --enable-memory-cgroup or update /boot/firmware/cmdline.txt and reboot)"
+            "(run '--apply --memory-cgroup-only' or update /boot/firmware/cmdline.txt and reboot)"
         )
 else:
     print(f"  [INFO]      {cmdline_rel} not present under target root (skipped cmdline update)")
@@ -1421,6 +2053,10 @@ enabled_features = ["ssh_hardening"] if harden_ssh else []
 stable_payload = {
     "schema_version": "1.0.0",
     "status": "COMPLETE",
+    "stage": stage,
+    "ha_firewall_phase": ha_firewall_phase,
+    "lan_iface": lan_iface,
+    "tailscale_iface": tailscale_iface,
     "git_commit": git_commit,
     "manifest_sha256": manifest_sha256,
     "staging_mode": is_staging,
@@ -1453,7 +2089,7 @@ elif is_apply:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_name, 0o644)
-        chown_if_live(Path(tmp_name), "root", "secure-home")
+        chown_if_live(Path(tmp_name), "root", "root" if stage == "stage-a" else "secure-home")
         os.replace(tmp_name, prov_path)
     except Exception:
         if os.path.exists(tmp_name):
@@ -1498,16 +2134,29 @@ PY
 
   log_info "Evaluating selective reloads for systemd units, journald, docker, nftables, and opt-in sshd..."
 
-  if command -v systemd-tmpfiles >/dev/null 2>&1; then
+  if [ "$stage" = "full" ] && command -v systemd-tmpfiles >/dev/null 2>&1; then
     if file_changed "tmpfiles-secure-home" || [ ! -d /run/secure-home/secrets ]; then
       systemd-tmpfiles --create /etc/tmpfiles.d/secure-home.conf
     fi
   fi
 
   if command -v systemctl >/dev/null 2>&1; then
-    if file_changed "systemd-secrets-mount" || file_changed "autologin-disabled" || ! systemctl is-active --quiet 'run-secure\x2dhome-secrets.mount' 2>/dev/null; then
+    local need_daemon_reload=0
+    if file_changed "nftables-table-scoped-dropin" || file_changed "autologin-disabled"; then
+      need_daemon_reload=1
+    fi
+    if [ "$stage" = "full" ]; then
+      if file_changed "systemd-secrets-mount" || ! systemctl is-active --quiet 'run-secure\x2dhome-secrets.mount' 2>/dev/null; then
+        need_daemon_reload=1
+      fi
+    fi
+    if [ "$need_daemon_reload" -eq 1 ]; then
       systemctl daemon-reload
-      systemctl enable --now 'run-secure\x2dhome-secrets.mount'
+    fi
+    if [ "$stage" = "full" ]; then
+      if file_changed "systemd-secrets-mount" || ! systemctl is-active --quiet 'run-secure\x2dhome-secrets.mount' 2>/dev/null; then
+        systemctl enable --now 'run-secure\x2dhome-secrets.mount'
+      fi
     fi
     if file_changed "journald-secure-home" || ! systemctl is-active --quiet systemd-journald 2>/dev/null; then
       systemctl restart systemd-journald
@@ -1590,9 +2239,10 @@ PY
 
   if [ "$service_verify_failed" -ne 0 ]; then
     log_err "One or more targeted host services failed post-disable verification."
-    write_incomplete_provenance_marker "$target_root" "$staging_mode" "service_disable_verification_failed" "none" "0" "FAILED_INCOMPLETE"
-    remote_mutation_active=0
     trap - ERR INT TERM
+    handle_post_disable_verification_failure "$target_root" "$staging_mode" "$rollback_dir" "$rollback_script" "$rollback_timer_armed"
+    rollback_timer_armed=0
+    remote_mutation_active=0
     exit 1
   fi
 

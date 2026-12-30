@@ -177,6 +177,23 @@ else:
                 errors += 1
             else:
                 print("PASS|sshd-hardening is declared optional=true (feature='ssh_hardening', deferred by default)")
+        if fid == "nftables-table-scoped-dropin":
+            if target != "/etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf" or rmode != "exact":
+                print("FAIL|nftables-table-scoped-dropin must target /etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf with render_mode=exact")
+                errors += 1
+            else:
+                print("PASS|nftables-table-scoped-dropin registered in manifest")
+        if fid == "nftables-home-pi":
+            params = set(entry.get("parameters") or [])
+            req_p = {"LAN_SUBNET", "LAN_IFACE", "TAILSCALE_IFACE", "ha_firewall_phase"}
+            if not req_p.issubset(params):
+                print(f"FAIL|nftables-home-pi missing required parameters {sorted(req_p - params)}")
+                errors += 1
+            else:
+                print("PASS|nftables-home-pi declares LAN_SUBNET, LAN_IFACE, TAILSCALE_IFACE, and ha_firewall_phase parameters")
+    if "nftables-table-scoped-dropin" not in seen_ids:
+        print("FAIL|manifest.managed_files missing required nftables-table-scoped-dropin entry")
+        errors += 1
 
 compose_list = manifest.get("compose_templates")
 if not isinstance(compose_list, list) or not compose_list:
@@ -427,8 +444,27 @@ elif not re.search(r"define\s+LAN_SUBNET\s*=\s*192\.0\.2\.0/24\b", nft_active):
     err("nftables-home-pi.conf must default LAN_SUBNET to RFC 5737 placeholder 192.0.2.0/24")
 elif re.search(r"dport\s+(443|8123|5353|1900|5540)\b", nft_active):
     err("nftables-home-pi.conf enables gated ingress/HA discovery ports prematurely")
+elif not re.search(r"^[ \t]*#\s*MANAGED_HA_FIREWALL_PHASE_RULES:\s*none\s*$", nft, flags=re.M):
+    err("nftables-home-pi.conf missing MANAGED_HA_FIREWALL_PHASE_RULES: none insertion marker")
 else:
-    ok("nftables-home-pi.conf structural policy, docker_user_guard, and RFC 5737 placeholder verified")
+    ok("nftables-home-pi.conf structural policy, docker_user_guard, HA phase marker, and RFC 5737 placeholder verified")
+
+# 4a-bis. nftables-10-secure-home-table-scoped.conf
+nft_dropin_path = d / "nftables-10-secure-home-table-scoped.conf"
+if not nft_dropin_path.is_file():
+    err("Missing nftables-10-secure-home-table-scoped.conf drop-in template")
+else:
+    nd_text = nft_dropin_path.read_text(encoding="utf-8")
+    nd_active = "\n".join(ln for ln in nd_text.splitlines() if not ln.lstrip().startswith("#"))
+    if (
+        re.search(r"^\[Service\]$", nd_active, flags=re.M)
+        and re.search(r"^ExecStop=$", nd_active, flags=re.M)
+        and re.search(r"^ExecStop=-/usr/sbin/nft delete table inet secure_home_host$", nd_active, flags=re.M)
+        and not re.search(r"flush\s+ruleset", nd_active)
+    ):
+        ok("nftables-10-secure-home-table-scoped.conf overrides ExecStop with table-scoped delete (zero global flush)")
+    else:
+        err("nftables-10-secure-home-table-scoped.conf must clear ExecStop= and delete only inet secure_home_host")
 
 # 4b. journald-secure-home.conf
 j_text = (d / "journald-secure-home.conf").read_text(encoding="utf-8")
