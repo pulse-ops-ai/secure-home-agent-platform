@@ -1,5 +1,10 @@
 # secure-home-agent-platform
 
+Current governance state is not authored here. Use [the canonical registry](governance/state.json),
+[its generated projection](governance/STATE.md), or
+`node scripts/query-governance-state.mjs --json` from the repository root.
+Registry data grants no implementation or runtime authority.
+
 A **local-first, security-first platform for household agents.**
 
 Agents that observe a house and act on it — adjusting climate, watching for
@@ -7,52 +12,24 @@ problems, answering questions — running under controls strong enough that they
 can be trusted near a door lock, and local enough that the house keeps working
 when the internet does not.
 
-> ## Status: contracts, core, orchestration, the knowledge toolchain, the image lineage, and the coding adapters are landed — nothing is deployed
+> ## Governance and implementation boundaries
 >
-> **Landed:** the runner domain contracts; the trusted runner core
-> ([`packages/runner-core`](packages/runner-core/)); L4 orchestration
-> ([`services/runner-control`](services/runner-control/)) — the typed run
-> lifecycle, authority acquisition, the effect boundary, and finalization;
-> the knowledge toolchain with repository content admission
-> ([`packages/knowledge-toolchain`](packages/knowledge-toolchain/)); the
-> L5 image lineage ([`deploy/images/`](deploy/images/)) — the digest-locked
-> runner-base, Claude reference, Copilot, and gates-toolchain definitions,
-> inert; and the L7 coding adapters
-> ([`agents/adapters/coding/`](agents/adapters/coding/)) — Claude Code and
-> GitHub Copilot CLI translation to the frozen adapter SPI, conformance-proven
-> against stubs, launched by nothing.
+> Current decision lifecycle, question resolution and runner program answers
+> come from [canonical governance](governance/STATE.md), never this README.
+> Delivery evidence does not imply a deployed system or authorize one.
 >
-> **There is still no deployed or activated runtime**: no Home Assistant, no
-> running service, no OpenFGA, no Keycloak, no published or activated runner
-> image (the image definitions are inert), no launcher or process spawn (the
-> adapters exist; nothing can invoke
-> them), no L9 physical enforcement, no credentials, no database
-> connection, and no durable persistence
-> ([U11](docs/architecture/unresolved-decisions.md#u11)). Landed code is not a
-> running system.
+> Component documentation: [control plane](services/control-plane/),
+> [runner core](packages/runner-core/),
+> [orchestration](services/runner-control/),
+> [agent SDK](packages/agent-sdk/),
+> [knowledge toolchain](packages/knowledge-toolchain/),
+> [image definitions](deploy/images/), [Pi host baseline](deploy/pi/),
+> and [adapters](agents/adapters/coding/).
+> Physical isolation, credentials, runtime integration and persistence each
+> require their own governed scope. No deployment is authorized here.
 >
-> **ADR-0001 through ADR-0019 and ADR-0021 through ADR-0024** are **`Accepted`** and immutable —
-> the foundational set on 2026-08-05, the implementation stack on 2026-08-06,
-> the runner effect-boundary and identity decisions on 2026-08-17, ADR-0019 on
-> 2026-08-21, ADR-0021 on 2026-08-28, ADR-0022 on 2026-09-01, and
-> ADR-0023/ADR-0024 jointly on 2026-09-19. **ADR-0020 remains `Proposed`; the
-> accepted set is intentionally non-contiguous.** Implementation may proceed
-> against accepted ADRs only under an authorizing task contract.
-> The joint acceptance consumes the one-shot bridge; it does not resume
-> PR #124, create canonical state or authorize PR-3.
-
-> ADR-0021 is accepted as the governance-state authority contract, but its
-> future `governance/` registry, validators, renderer, query interface, and
-> generated projection do not yet exist and are not authorized by this
-> acceptance.
->
-> Of the eleven tracked questions,
-> [U6](docs/architecture/unresolved-decisions.md#u6) was closed by ADR-0013 and
-> [U7](docs/architecture/unresolved-decisions.md#u7) by ADR-0015; the rest remain
-> open. Acceptance is **not** authorization to deploy, and `BOUNDED` still
-> behaves as `FAIL CLOSED`.
->
-> [What acceptance does and does not unblock →](docs/decisions/INDEX.md#what-acceptance-does-and-does-not-unblock) ·
+> [Decision rationale](docs/decisions/INDEX.md) ·
+> [Question rationale](docs/architecture/unresolved-decisions.md) ·
 > [What has not been implemented →](#what-has-not-been-implemented)
 
 ---
@@ -579,19 +556,15 @@ Specifically absent, on purpose:
 | Deployment | **The L5 image Dockerfiles and lineage lock are landed** — built and verified only through the governed CI path, published nowhere; **no Compose file, no proxy or tailnet configuration, no execution runtime selected.** |
 | Credentials | **None, anywhere.** |
 | Runtime dependencies | Only what the landed packages need. No service dependency is installed for a runtime that does not run. |
-| Governance state | ADR-0021 is accepted as a contract; the future root-level `governance/` registry, validators, renderer, query interface, and generated projection do not yet exist. A separate authorized implementation is required. |
+| Governance state | Authoritative lifecycle, question resolution, and program-state answers live in [`governance/state.json`](governance/state.json), [`governance/STATE.md`](governance/STATE.md), and `node scripts/query-governance-state.mjs --json`. |
 
 ### Deliberately undecided
 
-Eleven tracked questions are listed in
-[`unresolved-decisions.md`](docs/architecture/unresolved-decisions.md). Each is
-closed by a **new** ADR, never by an implementation.
-[U6](docs/architecture/unresolved-decisions.md#u6) was closed by ADR-0013
-(2026-08-12) and [U7](docs/architecture/unresolved-decisions.md#u7) by ADR-0015
-(2026-08-15) — each by *answering* the question, which is the only mechanism
-that file admits. The other nine items are open, and
-[U11](docs/architecture/unresolved-decisions.md#u11) (persistence toolkit) was
-*added* by ADR-0012 rather than answered by it.
+Tracked open questions are listed in
+[`unresolved-decisions.md`](docs/architecture/unresolved-decisions.md), with
+live resolution status projected from [`governance/state.json`](governance/state.json).
+Each question is closed only by a governed **new** ADR, never by an
+implementation.
 
 The most consequential is
 [U1](docs/architecture/unresolved-decisions.md#u1): how the local path obtains

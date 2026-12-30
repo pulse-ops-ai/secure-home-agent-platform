@@ -1,5 +1,10 @@
 # services/control-plane
 
+Current governance state is not authored here. Use [the canonical registry](../../governance/state.json),
+[its generated projection](../../governance/STATE.md), or
+`node scripts/query-governance-state.mjs --json` from the repository root.
+Registry data grants no implementation or runtime authority.
+
 Household control plane.
 
 > **Status: bootstrap application shell implemented (issue #26).** Provides a
