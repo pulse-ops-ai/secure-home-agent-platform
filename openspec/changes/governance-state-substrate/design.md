@@ -28,6 +28,18 @@ The historical owner supplement
 authorizes only planning of D6.5's separately merged archive prerequisite.
 It authorizes no archive move and no PR #124 reconciliation or resumption.
 
+> **Revised by owner-authorized `MAN-G02` pre-production amendment** — for
+> Secure Home's current personal, single-owner, pre-production posture,
+> `MAN-G02` is amended from mandatory technical credential separation /
+> owner-only merge isolation to an explicit single-owner procedural approval
+> and merge-control model with explicit owner acceptance of residual
+> developer-credential risk. Existing branch/ruleset protections, required
+> checks, provenance protections, `MAN-G01`, `MAN-G03`, independent technical
+> review, activation freshness, base equality, and full post-attestation CI
+> remain unchanged. Stronger technical credential separation is retained as a
+> future security enhancement to reconsider before multi-user, commercial, or
+> higher-risk deployment.
+>
 > **Revised again after review 5058723445** — node replacement is **specified**
 > rather than refused, because refusing it contradicted accepted ADR-0021;
 > withdrawal gets real schema fields; and PR-3's commit structure makes
@@ -1694,42 +1706,51 @@ preimage binding, content identity, authority-reference shape, and subsequent
 immutability — and never the human actor's identity. `MAN-G01` is written as one
 general provenance control covering every row above.
 
-**`MAN-G02` — independent merge control.** Before the owner records the real
-genesis attestations and before the activation landing is merged, the owner
-SHALL record in the activation PR metadata which of these enforceable conditions
-holds, together with its evidence:
+**`MAN-G02` — single-owner procedural activation approval and merge control
+(pre-production posture).** Secure Home is currently a personal, single-owner,
+pre-production project. To avoid disproportionate credential-revocation
+friction across unrelated projects while preserving honesty about trust
+boundaries, `MAN-G02` does **not** require technical credential separation, a
+dedicated agent-free workstation, or revoking existing GitHub CLI auth, SSH
+keys, or GitHub Apps in this posture.
 
-1. branch or ruleset protection requires an owner-controlled path for every
-   update to `refs/heads/main`, with no applicable implementation-agent bypass;
-   or
-2. credential separation demonstrates that the implementation actor and every
-   credential available to it cannot update `refs/heads/main` through any route.
+Instead, the implementation agent SHALL stop before real owner attestation
+(`8.7`) and before final protected merge (`8.8`), and the owner SHALL record in
+activation PR metadata:
 
-The protected operation includes PR merge, direct push, force-push, API ref
-update, and ruleset or branch-protection bypass. Evidence must identify the
-enforceable branch/ruleset configuration, or the credential permissions and
-routes checked; proving only that an actor cannot invoke a PR merge is
-insufficient.
+1. confirmation that independent technical review of the frozen seam is
+   complete and existing GitHub branch/ruleset protections, required checks,
+   and provenance protections remain active with zero bypass actors;
+2. explicit single-owner procedural approval authorizing and personally
+   performing `MAN-G01` attestation, `MAN-G03` historical completion review,
+   and the final normal protected merge from the owner's development
+   workstation; and
+3. explicit owner acceptance of the **residual risk** that implementation
+   agents operating in the normal developer environment may retain technical
+   access through existing developer credentials.
 
-The owner SHALL re-check that condition at the merge gate. `MAN-G02` is a
-manual activation control, not a registry field and not an authorization grant.
-The unsigned v1 path is refused unless both `MAN-G01` and `MAN-G02` have been
-performed and recorded. Version one does not adopt signing; a future signed
-attestation path requires a separate decision covering its trust root and key
-operations.
+This model SHALL NOT be represented as technically enforced credential
+separation or multi-party merge isolation. The owner re-confirms active branch
+protection, post-attestation CI, external handoff integrity, and base equality
+at the merge gate. `MAN-G02` is a manual activation control, not a registry
+field and not an authorization grant. The unsigned v1 path is refused unless
+both `MAN-G01` and this procedural `MAN-G02` confirmation have been performed
+and recorded.
 
-**Signing is deliberately not adopted in v1, and the condition that would change
-that is recorded.** A detached owner signature would introduce a whole trust
-domain — trusted public key, private-key custody, rotation, revocation, loss
-recovery, compromise response, algorithm, and canonical signed bytes — which
-deserves its own ADR rather than being added to close a review finding.
+**Signing and stronger technical credential separation remain future security
+enhancements.** Stronger technical credential separation (distinct owner
+identity/approval enforcement or an isolated agent-free publishing surface)
+SHALL be reconsidered before multi-user, commercial, or higher-risk
+deployment. A detached owner signature would introduce a separate trust domain
+— trusted public key, private-key custody, rotation, revocation, loss
+recovery, compromise response, algorithm, and canonical signed bytes — and
+remains outside v1 until a separate ADR defines it.
 
-The manual gate is sufficient only while **an independent human owner controls
-the final merge and personally performs the attestation ceremony**, with both
-`MAN-G01` and `MAN-G02` evidenced. If the repository cannot establish the
-owner-controlled merge condition, the unsigned activation is refused; signing
-is not silently substituted and remains outside v1 until a separate decision
-defines it.
+The manual gate is sufficient in the current pre-production posture while the
+repository owner personally performs the attestation ceremony (`MAN-G01`),
+reviews historical completions (`MAN-G03`), records the single-owner procedural
+approval and residual-risk acceptance (`MAN-G02`), and executes a normal
+protected merge after independent technical review and full post-attestation CI.
 
 **D6.5 — Attestation construction.** Bind `seedDigest`,
 `relationshipEquivalenceDigest`, source-snapshot identity, actor, RFC 3339 time,
@@ -2338,14 +2359,17 @@ The candidate-source deletions are authored by task 8.2 and the
 already-authorized deletions in Commit 2. The verification-only tasks 8.5a and
 8.6 do not author content.
 
-The owner completes and records `MAN-G02` in PR metadata before Commit 3 and
-re-checks it at merge time. The merge gate also rereads
+The implementation agent stops before Commit 3 and before merge. The owner
+records single-owner procedural approval (`MAN-G02`, including explicit
+acceptance of residual developer-credential risk and confirmation of active
+branch/ruleset protections) in PR metadata before Commit 3, and re-confirms
+active protections at merge time. The merge gate also rereads
 `refs/heads/main` and the PR-3 base SHA and requires both to equal the attested
 `activationBaseCommit`. If that equality fails, the owner must refuse merge,
 update PR-3 onto the new exact `main`, rerun freshness, rebuild or revalidate
 the seam, freeze again, recreate the attestations, and rerun hosted checks. If
-neither an enforceable owner-controlled merge path nor credential separation is
-evidenced, the owner must not record the real attestations or merge the
+active branch/ruleset protection or explicit owner procedural approval is
+absent, the owner must not record the real attestations or merge the
 activation.
 
 **And the ceremony must be the last thing that happens.** Attesting before the
