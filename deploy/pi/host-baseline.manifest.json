@@ -95,31 +95,39 @@
       "path": "/opt/secure-home",
       "owner": "root",
       "group": "secure-home",
+      "stage_a_owner": "root",
+      "stage_a_group": "root",
       "mode": "0750"
     },
     {
       "path": "/opt/secure-home/config",
       "owner": "root",
       "group": "secure-home",
+      "stage_a_owner": "root",
+      "stage_a_group": "root",
       "mode": "0750"
     },
     {
       "path": "/var/lib/secure-home",
       "owner": "secure-home",
       "group": "secure-home",
+      "stage_a_owner": "root",
+      "stage_a_group": "root",
       "mode": "0750"
     },
     {
       "path": "/var/lib/secure-home/openfga",
       "owner": "secure-home",
       "group": "secure-home",
-      "mode": "0700"
+      "mode": "0700",
+      "stage": "stage-b"
     },
     {
       "path": "/var/lib/secure-home/audit-buffer",
       "owner": "secure-home",
       "group": "secure-home",
-      "mode": "0700"
+      "mode": "0700",
+      "stage": "stage-b"
     },
     {
       "path": "/var/lib/secure-home/backups",
@@ -137,14 +145,16 @@
       "path": "/run/secure-home",
       "owner": "root",
       "group": "secure-home",
-      "mode": "0750"
+      "mode": "0750",
+      "stage": "stage-b"
     },
     {
       "path": "/run/secure-home/secrets",
       "owner": "secure-home",
       "group": "secure-home",
       "mode": "0700",
-      "requires_noswap_tmpfs": true
+      "requires_noswap_tmpfs": true,
+      "stage": "stage-b"
     }
   ],
   "managed_files": [
@@ -171,6 +181,17 @@
       "notes": "Explicit Storage=persistent overriding 40-rpi-volatile-storage.conf with 512M/10G/30day bounds."
     },
     {
+      "id": "nftables-table-scoped-dropin",
+      "template_path": "deploy/pi/nftables-10-secure-home-table-scoped.conf",
+      "target_path": "/etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf",
+      "owner": "root",
+      "group": "root",
+      "mode": "0644",
+      "render_mode": "exact",
+      "template_sha256": "79897283f66ee0fbce6f009cd6cf81bd5c715735f64a22b88ada84352d3e4fd2",
+      "notes": "Overrides Debian nftables.service ExecStop=/usr/sbin/nft flush ruleset with table-scoped delete of inet secure_home_host so stopping or restarting nftables never wipes Docker or Tailscale rules."
+    },
+    {
       "id": "nftables-home-pi",
       "template_path": "deploy/pi/nftables-home-pi.conf",
       "target_path": "/etc/nftables.conf",
@@ -178,9 +199,9 @@
       "group": "root",
       "mode": "0640",
       "render_mode": "parameterized",
-      "parameters": ["LAN_SUBNET"],
-      "template_sha256": "0ee56a0b3aa51c700f2623ca9133a2adc1616f601ca51ed12fa4b80b1a49d00c",
-      "notes": "Default-deny input policy + docker_user_guard forward hook; substitutes LAN_SUBNET on live hosts."
+      "parameters": ["LAN_SUBNET", "LAN_IFACE", "TAILSCALE_IFACE", "ha_firewall_phase"],
+      "template_sha256": "90da4829c9d28300687d85021a4d32950554f367191ec6023a3629bc8be9af90",
+      "notes": "Default-deny input policy + docker_user_guard forward hook; substitutes LAN_SUBNET, LAN_IFACE, TAILSCALE_IFACE, and managed ha_firewall_phase (none|phase1|phase2, default none)."
     },
     {
       "id": "sshd-hardening",
@@ -225,8 +246,9 @@
       "group": "root",
       "mode": "0644",
       "render_mode": "exact",
+      "stage": "stage-b",
       "template_sha256": "eac711730ce8bb510d4e6e01d2d63c3bd8d7d01ac4157632f38425be0c9ba32e",
-      "notes": "Recreates /run/secure-home and /run/secure-home/secrets mountpoint on boot."
+      "notes": "Recreates /run/secure-home and /run/secure-home/secrets mountpoint on boot (Stage B only)."
     },
     {
       "id": "systemd-secrets-mount",
@@ -237,8 +259,9 @@
       "mode": "0644",
       "render_mode": "parameterized",
       "parameters": ["SECURE_HOME_UID", "SECURE_HOME_GID"],
+      "stage": "stage-b",
       "template_sha256": "3daeef8c7f306aca2149ff2f54851f9f683bb321d2c2b46248b6f33f98570c19",
-      "notes": "Dedicated 4 MiB noswap,noexec,nosuid,nodev tmpfs mount isolating runtime 0400 secret files from zram0/NVMe swap."
+      "notes": "Dedicated 4 MiB noswap,noexec,nosuid,nodev tmpfs mount isolating runtime 0400 secret files from zram0/NVMe swap (Stage B only)."
     }
   ],
   "compose_templates": [

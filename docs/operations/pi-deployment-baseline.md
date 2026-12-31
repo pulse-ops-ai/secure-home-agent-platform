@@ -297,26 +297,37 @@ layers together:
    / `DOCKER-USER` rules) dropping unsolicited external ingress to `docker0` and
    `br-*`.
 
-Apply safely without risking remote SSH lockout:
+Apply safely without risking remote SSH lockout or wiping Docker/Tailscale
+firewall tables (installing the table-scoped `nftables.service` drop-in FIRST so
+Debian's default `ExecStop=/usr/sbin/nft flush ruleset` can never wipe Docker or
+Tailscale rules):
 
 ```sh
-# 1. Copy the template to /etc/nftables.conf
+# 1. Install the table-scoped nftables.service ExecStop drop-in and reload systemd:
+sudo install -d -o root -g root -m 0755 /etc/systemd/system/nftables.service.d
+sudo install -o root -g root -m 0644 \
+  deploy/pi/nftables-10-secure-home-table-scoped.conf \
+  /etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf
+sudo systemctl daemon-reload
+
+# 2. Copy the template to /etc/nftables.conf (or apply via prepare-host.sh --apply
+#    --stage stage-a|full --lan-subnet <CIDR> [--lan-iface <iface>] [--ha-firewall-phase none|phase1|phase2]):
 sudo install -o root -g root -m 0640 deploy/pi/nftables-home-pi.conf /etc/nftables.conf
 
-# 2. Replace the RFC 5737 placeholder (192.0.2.0/24) with your real household LAN CIDR
+# 3. Replace the RFC 5737 placeholder (192.0.2.0/24) with your real household LAN CIDR
 #    and verify interface names via `ip -br link` before editing:
 sudoedit /etc/nftables.conf
 
-# 3. Syntax-check without applying:
+# 4. Syntax-check without applying:
 sudo nft -c -f /etc/nftables.conf
 
-# 4. Arm an automatic 120-second rollback timer if applying over remote SSH:
+# 5. Arm an automatic 120-second table-scoped rollback timer if applying over remote SSH:
 sudo systemd-run --unit=nft-rollback --on-active=120s /usr/sbin/nft delete table inet secure_home_host
 
-# 5. Apply ruleset immediately (rollback timer protects remote SSH):
+# 6. Apply ruleset immediately (rollback timer protects remote SSH):
 sudo nft -f /etc/nftables.conf
 
-# 6. Open a SECOND SSH session to verify connectivity, cancel the rollback timer,
+# 7. Open a SECOND SSH session to verify connectivity, cancel the rollback timer,
 #    and activate nftables.service so the unit is immediately active and persists across reboot:
 sudo systemctl stop nft-rollback.timer 2>/dev/null || true
 sudo systemctl enable --now nftables.service
@@ -773,7 +784,7 @@ Pi is a rebuildable operational node — never the sole authoritative vault:
 | Telemetry, durable audit history, run evidence | **VPS PostgreSQL/TimescaleDB** (B7) | VPS database backup policy | Transport encrypted over Tailscale |
 | Service credentials, `age` recovery keys, & rotation metadata | **1Password** (preferred operator vault, aligned with `solar-pi`); **Bitwarden (`bws`)** compatible ADR-0025 option | Encrypted owner vault (operator-side only; private `age` recovery keys NEVER stored on Pi) | Always encrypted in vault; never placed in Pi/VPS data backups |
 | Pi-local Household OpenFGA SQLite tuples (post-ADR-0026) | Pi operational SQLite (direct local write) + **encrypted async off-Pi export on VPS** | Periodic (every 15 min) + post-mutation `fga store export` / paginated tuple snapshot encrypted with **public-key-only `age`** (`--recipient-file` containing `age1...` public key; private key stays off-Pi in 1Password) prior to shipping off-Pi | **Mandatory** (Proposed ADR-0026 S8 — relationship graph exposes occupancy & guest windows) |
-| Local SQLite integrity check before backup | `/var/lib/secure-home/openfga/openfga.db` | Offline read-only snapshot via `sqlite3 ... ".backup ..."` + `PRAGMA integrity_check;` (never raw `cp` of active WAL files) | Encrypted before transfer |
+| Local SQLite integrity check & independent backup verification | `/var/lib/secure-home/openfga/openfga.db` | Offline WAL-safe snapshot via `deploy/pi/backup-verify.sh --mode create` (with optional dedicated Ed25519 `--sign-key` emitting a detached `ssh-keygen -Y` `.sig` in namespace `secure-home-backup`) + `PRAGMA integrity_check;`. Off-host `--mode verify` **fails closed by default** unless supplied an independent off-storage trust anchor: `--expected-sha256` or off-storage `--expected-manifest` (stopping both forgery and rollback), or `--allowed-signers` + `--signer-identity` (proving origin authenticity against forgery and cross-filename swaps; pair with `--expected-sha256`/`--expected-manifest` or unique timestamped `--name` + `created_at_utc` check for rollback resistance), checking outer↔inner manifest parity end-to-end (adjacent `.sha256`-only bit-rot checks require explicit `--allow-adjacent-checksum-only`) | Encrypted before transfer |
 
 ### 7.3 Explicit RPO and RTO expectations
 
@@ -936,10 +947,21 @@ a non-production Pi (keep local console access available when changing firewall
 or SSH rules):
 
 ```sh
-# Remove nftables host table and disable service (reverts to host default accept)
+# Remove ONLY the isolated secure_home_host table and disable nftables.service.
+# Retain 10-secure-home-table-scoped.conf while nftables.service is active so a
+# subsequent stop/restart/shutdown NEVER executes Debian's default ExecStop
+# (`nft flush ruleset`) and wipes Docker or Tailscale rules.
+# (Only remove the drop-in after confirming the table-scoped override is loaded,
+# stopping nftables.service cleanly with that override active, and verifying
+# `systemctl is-active nftables.service` reports `inactive`.)
 sudo nft delete table inet secure_home_host 2>/dev/null || true
-sudo systemctl disable --now nftables.service
+sudo systemctl disable nftables.service
 sudo rm -f /etc/nftables.conf
+# Optional: only if transitioning nftables.service to inactive first with the drop-in loaded:
+# sudo systemctl show -p ExecStop nftables.service | grep -q 'delete table inet secure_home_host' \
+#   && sudo systemctl stop nftables.service \
+#   && sudo rm -f /etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf \
+#   && sudo systemctl daemon-reload
 
 # Remove SSH hardening drop-in (only if rolling back a test host)
 sudo rm -f /etc/ssh/sshd_config.d/00-secure-home-hardening.conf

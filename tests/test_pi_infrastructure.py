@@ -186,6 +186,207 @@ def _build_compliant_readiness_fixture(
     return root, fixture_env
 
 
+def _create_stateful_nft_systemd_sim(
+    sim_dir: Path,
+    *,
+    host_root: Path,
+    initial_tables: list[str],
+    nftables_active: bool = False,
+    nftables_enabled: bool = False,
+    rollback_timer_active: bool = False,
+) -> dict[str, Path]:
+    """Create a real stateful nft + Debian systemd simulator (implements Debian ExecStop flush).
+
+    Models Debian's /usr/lib/systemd/system/nftables.service default
+    `ExecStop=/usr/sbin/nft flush ruleset` and honors drop-ins under
+    `<host_root>/etc/systemd/system/nftables.service.d/*.conf`.
+    """
+    sim_dir.mkdir(parents=True, exist_ok=True)
+    tables_file = sim_dir / "nft_tables.json"
+    units_file = sim_dir / "systemd_units.json"
+    nft_log = sim_dir / "nft.log"
+    sc_log = sim_dir / "systemctl.log"
+
+    tables_file.write_text(json.dumps(initial_tables), encoding="utf-8")
+    units_file.write_text(
+        json.dumps(
+            {
+                "nftables.service": {"active": nftables_active, "enabled": nftables_enabled},
+                "secure-home-remote-rollback.timer": {
+                    "active": rollback_timer_active,
+                    "enabled": False,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    nft_log.write_text("", encoding="utf-8")
+    sc_log.write_text("", encoding="utf-8")
+
+    stub_nft = sim_dir / "nft"
+    stub_nft.write_text(
+        f"""#!/usr/bin/env python3
+import json, re, sys
+from pathlib import Path
+
+tables_path = Path({str(tables_file)!r})
+log_path = Path({str(nft_log)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(" ".join(args) + "\\n")
+
+tables = json.loads(tables_path.read_text(encoding="utf-8"))
+
+def save() -> None:
+    tables_path.write_text(json.dumps(tables), encoding="utf-8")
+
+if args == ["flush", "ruleset"]:
+    tables = []
+    save()
+    sys.exit(0)
+if len(args) >= 4 and args[0] == "delete" and args[1] == "table":
+    key = f"{{args[2]}} {{args[3]}}"
+    if key in tables:
+        tables = [t for t in tables if t != key]
+        save()
+        sys.exit(0)
+    sys.exit(1)
+if len(args) >= 4 and args[0] == "list" and args[1] == "table":
+    key = f"{{args[2]}} {{args[3]}}"
+    sys.exit(0 if key in tables else 1)
+if args == ["list", "ruleset"]:
+    for t in tables:
+        print("table " + t + " {{}}")
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "-f":
+    conf = Path(args[1]).read_text(encoding="utf-8", errors="replace")
+    for raw in conf.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if re.search(r"\\bflush\\s+ruleset\\b", line):
+            tables = []
+        m_del = re.match(r"^delete\\s+table\\s+(\\S+)\\s+(\\S+)", line)
+        if m_del:
+            k = f"{{m_del.group(1)}} {{m_del.group(2)}}"
+            tables = [t for t in tables if t != k]
+            continue
+        m_add = re.match(r"^table\\s+(\\S+)\\s+(\\S+)", line)
+        if m_add:
+            k = f"{{m_add.group(1)}} {{m_add.group(2)}}"
+            if k not in tables:
+                tables.append(k)
+    save()
+    sys.exit(0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    stub_nft.chmod(0o755)
+
+    stub_sc = sim_dir / "systemctl"
+    stub_sc.write_text(
+        f"""#!/usr/bin/env python3
+import json, shlex, subprocess, sys
+from pathlib import Path
+
+units_path = Path({str(units_file)!r})
+log_path = Path({str(sc_log)!r})
+host_root = Path({str(host_root)!r})
+nft_bin = {str(stub_nft)!r}
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(" ".join(args) + "\\n")
+
+units = json.loads(units_path.read_text(encoding="utf-8"))
+
+def save() -> None:
+    units_path.write_text(json.dumps(units), encoding="utf-8")
+
+def effective_nftables_execstop() -> list[str]:
+    # Exact Debian /usr/lib/systemd/system/nftables.service default:
+    cmds = ["/usr/sbin/nft flush ruleset"]
+    dropin_dir = host_root / "etc" / "systemd" / "system" / "nftables.service.d"
+    if dropin_dir.is_dir():
+        for conf in sorted(dropin_dir.glob("*.conf")):
+            for raw in conf.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith(";"):
+                    continue
+                if line.startswith("ExecStop="):
+                    val = line.split("=", 1)[1].strip()
+                    if val == "":
+                        cmds = []
+                    else:
+                        cmds.append(val)
+    return cmds
+
+def run_nftables_execstop() -> None:
+    for cmd in effective_nftables_execstop():
+        ignore_err = cmd.startswith("-")
+        clean = cmd.lstrip("-").strip()
+        parts = shlex.split(clean)
+        if parts and Path(parts[0]).name == "nft":
+            parts[0] = nft_bin
+        res = subprocess.run(parts, check=False)
+        if res.returncode != 0 and not ignore_err:
+            sys.exit(res.returncode)
+
+if not args:
+    sys.exit(0)
+verb = args[0]
+unit = args[-1]
+
+if verb == "is-active":
+    active = units.get(unit, {{}}).get("active", False)
+    if "--quiet" not in args:
+        print("active" if active else "inactive")
+    sys.exit(0 if active else 3)
+if verb == "is-enabled":
+    enabled = units.get(unit, {{}}).get("enabled", False)
+    if "--quiet" not in args:
+        print("enabled" if enabled else "disabled")
+    sys.exit(0 if enabled else 1)
+if verb == "stop":
+    units.setdefault(unit, {{"active": False, "enabled": False}})["active"] = False
+    save()
+    if unit == "nftables.service":
+        run_nftables_execstop()
+    sys.exit(0)
+if verb == "disable":
+    units.setdefault(unit, {{"active": False, "enabled": False}})["enabled"] = False
+    if "--now" in args:
+        units[unit]["active"] = False
+        save()
+        if unit == "nftables.service":
+            run_nftables_execstop()
+    else:
+        save()
+    sys.exit(0)
+if verb == "enable":
+    units.setdefault(unit, {{"active": False, "enabled": False}})["enabled"] = True
+    if "--now" in args:
+        units[unit]["active"] = True
+    save()
+    sys.exit(0)
+if verb in ("reset-failed", "daemon-reload"):
+    sys.exit(0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    stub_sc.chmod(0o755)
+
+    return {
+        "nft": stub_nft,
+        "systemctl": stub_sc,
+        "tables_file": tables_file,
+        "units_file": units_file,
+        "nft_log": nft_log,
+        "sc_log": sc_log,
+    }
+
+
 def _craft_encrypted_tar(
     tmp_path: Path,
     name: str,
@@ -721,39 +922,55 @@ def test_prepare_host_persistent_rollback_and_interruption_safety(tmp_path: Path
     assert inc_c["status"] == "FAILED_ROLLED_BACK"
     assert inc_c["reason"] == "apply_aborted_sigterm_rc_143"
 
-    # Case D (B3): Previously-inactive nftables.service rollback MUST NOT run `nft -f`
-    # (which would flush live Docker chains if Debian default /etc/nftables.conf has
-    # `flush ruleset`); previously-active nftables.service DOES reload `nft -f`.
-    for prior_active, expect_nft_f, expect_live_action in (
-        (False, False, "deleted_secure_home_table_only"),
-        (True, True, "reloaded_prior_active_ruleset"),
+    # Case D (Finding B — stateful Debian nft/systemctl simulator):
+    #   1. Previously-inactive nftables.service rollback MUST NEVER call `systemctl stop`
+    #      or `nft -f` (deleting only inet secure_home_host while preserving Docker & Tailscale).
+    #   2. Previously-active stock Debian /etc/nftables.conf containing global `flush ruleset`
+    #      MUST skip `nft -f` reload (recording skipped_global_flush_reload + warning) so
+    #      Docker & Tailscale tables survive intact.
+    #   3. Previously-active table-scoped /etc/nftables.conf (no `flush ruleset`) reloads cleanly
+    #      while preserving Docker & Tailscale tables.
+    docker_and_tailscale = ["ip filter", "ip nat", "ip6 filter", "inet tailscale"]
+    prior_flush_conf = "#!/usr/sbin/nft -f\nflush ruleset\ntable inet filter {}\n"
+    prior_scoped_conf = "#!/usr/sbin/nft -f\ntable inet prior_custom {}\n"
+
+    for tag, prior_active, prior_conf, expect_nft_f, expect_live_action, expect_tables in (
+        (
+            "inactive",
+            False,
+            prior_flush_conf,
+            False,
+            "deleted_secure_home_table_only",
+            docker_and_tailscale,
+        ),
+        (
+            "active-global-flush",
+            True,
+            prior_flush_conf,
+            False,
+            "skipped_global_flush_reload",
+            docker_and_tailscale,
+        ),
+        (
+            "active-table-scoped",
+            True,
+            prior_scoped_conf,
+            True,
+            "reloaded_prior_active_ruleset",
+            [*docker_and_tailscale, "inet prior_custom"],
+        ),
     ):
-        tag = "active" if prior_active else "inactive"
         rb_root = tmp_path / f"nft-state-{tag}"
         (rb_root / "etc").mkdir(parents=True)
-        orig_flush = "#!/usr/sbin/nft -f\nflush ruleset\ntable inet filter {}\n"
-        (rb_root / "etc" / "nftables.conf").write_text(orig_flush, encoding="utf-8")
+        (rb_root / "etc" / "nftables.conf").write_text(prior_conf, encoding="utf-8")
 
-        stub_dir = tmp_path / f"nft-stubs-{tag}"
-        stub_dir.mkdir()
-        nft_log = stub_dir / "nft.log"
-        sc_log = stub_dir / "systemctl.log"
-        stub_nft = stub_dir / "nft"
-        stub_nft.write_text(
-            f'#!/usr/bin/env bash\necho "$*" >> "{nft_log}"\nexit 0\n', encoding="utf-8"
+        sim = _create_stateful_nft_systemd_sim(
+            tmp_path / f"nft-sim-{tag}",
+            host_root=rb_root,
+            initial_tables=[*docker_and_tailscale, "inet secure_home_host"],
+            nftables_active=prior_active,
+            nftables_enabled=prior_active,
         )
-        stub_nft.chmod(0o755)
-        stub_sc = stub_dir / "systemctl"
-        active_rc = "0" if prior_active else "3"
-        stub_sc.write_text(
-            f'#!/usr/bin/env bash\necho "$*" >> "{sc_log}"\n'
-            'case "$1" in\n'
-            f"  is-active|is-enabled) exit {active_rc} ;;\n"
-            "  *) exit 0 ;;\n"
-            "esac\n",
-            encoding="utf-8",
-        )
-        stub_sc.chmod(0o755)
 
         snap_cmd = (
             f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
@@ -764,8 +981,8 @@ def test_prepare_host_persistent_rollback_and_interruption_safety(tmp_path: Path
             env={
                 **os.environ,
                 "SECURE_HOME_TEST_SNAPSHOT_NFT_STATE": "1",
-                "SYSTEMCTL_BIN": str(stub_sc),
-                "NFT_BIN": str(stub_nft),
+                "SYSTEMCTL_BIN": str(sim["systemctl"]),
+                "NFT_BIN": str(sim["nft"]),
             },
             capture_output=True,
             text=True,
@@ -775,32 +992,39 @@ def test_prepare_host_persistent_rollback_and_interruption_safety(tmp_path: Path
         rb_dir = Path(snap_res.stdout.strip())
         # Overwrite /etc/nftables.conf to simulate apply mutation, then run restore script
         (rb_root / "etc" / "nftables.conf").write_text("# mutated\n", encoding="utf-8")
-        nft_log.write_text("", encoding="utf-8")
-        sc_log.write_text("", encoding="utf-8")
+        sim["nft_log"].write_text("", encoding="utf-8")
+        sim["sc_log"].write_text("", encoding="utf-8")
 
         run_rb = subprocess.run(
             ["bash", str(rb_dir / "restore-remote-access.sh")],
             env={
                 **os.environ,
                 "SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE": "1",
-                "SYSTEMCTL_BIN": str(stub_sc),
-                "NFT_BIN": str(stub_nft),
+                "SYSTEMCTL_BIN": str(sim["systemctl"]),
+                "NFT_BIN": str(sim["nft"]),
             },
             capture_output=True,
             text=True,
             check=False,
         )
         assert run_rb.returncode == 0, run_rb.stderr
-        assert (rb_root / "etc" / "nftables.conf").read_text(encoding="utf-8") == orig_flush
-        nft_calls = nft_log.read_text(encoding="utf-8")
+        assert (rb_root / "etc" / "nftables.conf").read_text(encoding="utf-8") == prior_conf
+        nft_calls = sim["nft_log"].read_text(encoding="utf-8")
+        sc_calls = sim["sc_log"].read_text(encoding="utf-8")
         assert "delete table inet secure_home_host" in nft_calls
         assert ("-f " in nft_calls) is expect_nft_f
+        assert "stop nftables.service" not in sc_calls
+        assert "disable --now nftables.service" not in sc_calls
+        remaining_tables = json.loads(sim["tables_file"].read_text(encoding="utf-8"))
+        assert remaining_tables == expect_tables, (
+            f"{tag}: Docker/Tailscale tables corrupted during rollback: {remaining_tables}"
+        )
         status_obj = json.loads((rb_dir / "rollback-status.json").read_text(encoding="utf-8"))
         assert status_obj["nftables_live_action"] == expect_live_action
         if not prior_active:
-            sc_calls = sc_log.read_text(encoding="utf-8")
-            assert "stop nftables.service" in sc_calls
             assert "disable nftables.service" in sc_calls
+        if expect_live_action == "skipped_global_flush_reload":
+            assert "flush ruleset" in status_obj.get("nftables_warning", "")
 
     # Case E (NB6 & NB7): Symlink refusal on rollback dir/marker + FAILED_INCOMPLETE label
     sym_rb_root = tmp_path / "sym-rb-root"
@@ -1333,6 +1557,9 @@ def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
     assert not any("secrets" in p for p in member_paths)
 
     # 3. Verified decrypt + exact manifest parity + staging restore + SQLite integrity_check
+    #    (using independent off-storage --expected-manifest copy)
+    off_storage_manifest = tmp_path / f"off-storage-{cipher}.manifest.json"
+    shutil.copyfile(manifest_file, off_storage_manifest)
     restore_dir = tmp_path / f"restore-{cipher}"
     verified = _run_bash(
         DEPLOY_PI / "backup-verify.sh",
@@ -1344,6 +1571,8 @@ def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
         str(passphrase_file),
         "--restore-dir",
         str(restore_dir),
+        "--expected-manifest",
+        str(off_storage_manifest),
         "--cipher",
         cipher,
     )
@@ -1380,6 +1609,8 @@ def test_backup_verify_offline_disposable_fixture_round_trip_and_tamper_refusal(
         str(passphrase_file),
         "--restore-dir",
         str(tmp_path / f"restore-tampered-{cipher}"),
+        "--expected-manifest",
+        str(off_storage_manifest),
         "--cipher",
         cipher,
     )
@@ -1441,6 +1672,7 @@ def test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restor
     )
     assert valid_create.returncode == 0, valid_create.stdout + valid_create.stderr
     valid_enc = out_dir / "valid-b2.tar.gz.enc"
+    valid_sha = hashlib.sha256(valid_enc.read_bytes()).hexdigest()
 
     # B2: Reject /, ///, /., /tmp/.., system roots, live secure-home paths,
     #     and symlinks resolving to / or /etc.
@@ -1470,6 +1702,8 @@ def test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restor
             str(passphrase_file),
             "--restore-dir",
             bad_restore,
+            "--expected-sha256",
+            valid_sha,
             "--cipher",
             "openssl",
         )
@@ -1512,6 +1746,8 @@ def test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restor
         str(passphrase_file),
         "--restore-dir",
         str(tmp_path / "restore-unlisted"),
+        "--expected-sha256",
+        hashlib.sha256(unlisted_enc.read_bytes()).hexdigest(),
         "--cipher",
         "openssl",
     )
@@ -1539,6 +1775,8 @@ def test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restor
         str(passphrase_file),
         "--restore-dir",
         str(tmp_path / "restore-secret"),
+        "--expected-sha256",
+        hashlib.sha256(unlisted_secret_enc.read_bytes()).hexdigest(),
         "--cipher",
         "openssl",
     )
@@ -1578,6 +1816,8 @@ def test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restor
         str(passphrase_file),
         "--restore-dir",
         str(tmp_path / "restore-trav"),
+        "--expected-sha256",
+        hashlib.sha256(traversal_enc.read_bytes()).hexdigest(),
         "--cipher",
         "openssl",
     )
@@ -1605,6 +1845,8 @@ def test_backup_verify_rejects_path_traversal_unlisted_members_and_unsafe_restor
         str(passphrase_file),
         "--restore-dir",
         str(tmp_path / "restore-sym"),
+        "--expected-sha256",
+        hashlib.sha256(symlink_enc.read_bytes()).hexdigest(),
         "--cipher",
         "openssl",
     )
@@ -1768,7 +2010,9 @@ def test_backup_verify_age_public_key_only_contract(tmp_path: Path) -> None:
     )
     assert bad_verify.returncode == 2
 
-    # Off-host verify with private --key-file succeeds
+    # Off-host verify with private --key-file and off-storage --expected-manifest succeeds
+    off_storage_age_manifest = tmp_path / "off-storage-age.manifest.json"
+    shutil.copyfile(out_dir / "fixture-age-pub.manifest.json", off_storage_age_manifest)
     age_verify = _run_bash(
         DEPLOY_PI / "backup-verify.sh",
         "--mode",
@@ -1779,6 +2023,8 @@ def test_backup_verify_age_public_key_only_contract(tmp_path: Path) -> None:
         str(use_priv),
         "--restore-dir",
         str(tmp_path / "age-restore"),
+        "--expected-manifest",
+        str(off_storage_age_manifest),
         "--cipher",
         "age",
         env_extra=age_env,
@@ -2094,3 +2340,1493 @@ def test_apt_unattended_clears_inherited_origins_empirically(tmp_path: Path) -> 
     ], f"unexpected Origins-Pattern entries: {origins_entries}"
     assert allowed_entries == [], f"inherited Allowed-Origins were not cleared: {allowed_entries}"
     assert 'Unattended-Upgrade::Automatic-Reboot "false";' in lines
+
+
+# ---------------------------------------------------------------------------
+# 8. P0 Infrastructure Regressions (Findings A-E Stateful Fixtures)
+# ---------------------------------------------------------------------------
+
+
+def test_finding_a_memory_cgroup_only_isolation_and_fat32_vfat_safety(tmp_path: Path) -> None:
+    """Finding A: --memory-cgroup-only touches ONLY cmdline.txt, needs no --lan-subnet,
+    and survives FAT32/vfat chmod/copystat EPERM and ENOTSUP errors cleanly."""
+    # 1. Live / --check --memory-cgroup-only MUST NOT require --lan-subnet!
+    live_boot_check = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--check",
+        "--root",
+        "/",
+        "--memory-cgroup-only",
+    )
+    assert "requires --lan-subnet" not in live_boot_check.stderr
+
+    # 2. Incompatible host/firewall/SSH flags with --memory-cgroup-only fail closed (exit 2)
+    for bad_flag in (
+        ("--lan-subnet", "198.51.100.0/24"),
+        ("--ha-firewall-phase", "phase1"),
+        ("--stage", "stage-a"),
+        ("--harden-ssh",),
+        ("--disable-modem-manager",),
+    ):
+        bad_combo = _run_bash(
+            DEPLOY_PI / "prepare-host.sh",
+            "--check",
+            "--root",
+            str(tmp_path),
+            "--memory-cgroup-only",
+            *bad_flag,
+        )
+        assert bad_combo.returncode == 2, f"expected exit 2 for {bad_flag}"
+
+    # 3. Standalone --memory-cgroup-only under FAT32/vfat EPERM & ENOTSUP simulation
+    for err_name in ("EPERM", "ENOTSUP"):
+        boot_root = tmp_path / f"fat32-{err_name.lower()}"
+        boot_dir = boot_root / "boot" / "firmware"
+        boot_dir.mkdir(parents=True)
+        orig_cmdline = "console=serial0,115200 root=PARTUUID=00000000-02 rootfstype=ext4 rootwait\n"
+        cmdline_file = boot_dir / "cmdline.txt"
+        cmdline_file.write_text(orig_cmdline, encoding="utf-8")
+
+        # Real stateful FAT32/vfat simulator injected via sitecustomize.py:
+        # any os.chmod / os.utime / shutil.copystat under boot/firmware raises EPERM or ENOTSUP!
+        vfat_hook_dir = tmp_path / f"vfat-hook-{err_name.lower()}"
+        vfat_hook_dir.mkdir()
+        (vfat_hook_dir / "sitecustomize.py").write_text(
+            f"""import errno, os, shutil
+
+_orig_chmod = os.chmod
+_orig_utime = os.utime
+_orig_copystat = shutil.copystat
+_vfat_prefix = {str(boot_dir.resolve())!r}
+_err_code = getattr(errno, {err_name!r})
+
+def _is_vfat(path_arg) -> bool:
+    try:
+        return str(os.fspath(path_arg)).startswith(_vfat_prefix)
+    except TypeError:
+        return False
+
+def _vfat_chmod(path, mode, *args, **kwargs):
+    if _is_vfat(path):
+        raise OSError(_err_code, "FAT32/vfat metadata mutation not permitted")
+    return _orig_chmod(path, mode, *args, **kwargs)
+
+def _vfat_utime(path, *args, **kwargs):
+    if _is_vfat(path):
+        raise OSError(_err_code, "FAT32/vfat utime not permitted")
+    return _orig_utime(path, *args, **kwargs)
+
+def _vfat_copystat(src, dst, *args, **kwargs):
+    if _is_vfat(dst):
+        raise OSError(_err_code, "FAT32/vfat copystat not permitted")
+    return _orig_copystat(src, dst, *args, **kwargs)
+
+os.chmod = _vfat_chmod
+os.utime = _vfat_utime
+shutil.copystat = _vfat_copystat
+""",
+            encoding="utf-8",
+        )
+        vfat_env = {"PYTHONPATH": str(vfat_hook_dir)}
+
+        # Dry-run writes zero files
+        dry = _run_bash(
+            DEPLOY_PI / "prepare-host.sh",
+            "--check",
+            "--root",
+            str(boot_root),
+            "--memory-cgroup-only",
+            env_extra=vfat_env,
+        )
+        assert dry.returncode == 0, dry.stdout + dry.stderr
+        assert cmdline_file.read_text(encoding="utf-8") == orig_cmdline
+        assert not (boot_dir / "cmdline.txt.bak").exists()
+
+        # Apply succeeds despite FAT32 chmod/utime/copystat EPERM/ENOTSUP!
+        applied = _run_bash(
+            DEPLOY_PI / "prepare-host.sh",
+            "--apply",
+            "--root",
+            str(boot_root),
+            "--memory-cgroup-only",
+            env_extra=vfat_env,
+        )
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        assert "grep -qw memory /sys/fs/cgroup/cgroup.controllers" in applied.stdout
+        assert (boot_dir / "cmdline.txt.bak").read_text(encoding="utf-8") == orig_cmdline
+        updated = cmdline_file.read_text(encoding="utf-8")
+        assert len([ln for ln in updated.splitlines() if ln.strip()]) == 1
+        assert "cgroup_enable=memory" in updated
+        assert "cgroup_memory=1" in updated
+
+        # Zero firewall, Stage B, provenance, or other host files created!
+        created_top = sorted(p.name for p in boot_root.iterdir())
+        assert created_top == ["boot"], f"unexpected host dirs created: {created_top}"
+        assert sorted(p.name for p in boot_dir.iterdir()) == ["cmdline.txt", "cmdline.txt.bak"]
+
+        # Repeat --apply is idempotent (and --phase boot alias works identically)
+        repeat = _run_bash(
+            DEPLOY_PI / "prepare-host.sh",
+            "--apply",
+            "--root",
+            str(boot_root),
+            "--phase",
+            "boot",
+            env_extra=vfat_env,
+        )
+        assert repeat.returncode == 0, repeat.stdout + repeat.stderr
+        assert "[UNCHANGED]" in repeat.stdout
+        assert cmdline_file.read_text(encoding="utf-8") == updated
+
+    # 4. Multi-line cmdline.txt fails closed
+    ml_root = tmp_path / "multiline-boot"
+    ml_dir = ml_root / "boot" / "firmware"
+    ml_dir.mkdir(parents=True)
+    (ml_dir / "cmdline.txt").write_text("line1\nline2\n", encoding="utf-8")
+    ml_res = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(ml_root),
+        "--memory-cgroup-only",
+    )
+    assert ml_res.returncode == 1
+    assert "multi-line" in ml_res.stderr
+
+
+def test_finding_a_post_disable_verification_failure_disarms_timer_and_rolls_back(
+    tmp_path: Path,
+) -> None:
+    """Finding A: failed post-disable service check MUST disarm secure-home-remote-rollback.timer
+    and immediately execute table-scoped rollback preserving Docker & Tailscale."""
+    docker_and_tailscale = ["ip filter", "ip nat", "ip6 filter", "inet tailscale"]
+    root = tmp_path / "post-disable-root"
+    (root / "etc").mkdir(parents=True)
+    orig_nft = "#!/usr/sbin/nft -f\n# prior ruleset\n"
+    (root / "etc" / "nftables.conf").write_text(orig_nft, encoding="utf-8")
+
+    sim = _create_stateful_nft_systemd_sim(
+        tmp_path / "post-disable-sim",
+        host_root=root,
+        initial_tables=[*docker_and_tailscale, "inet secure_home_host"],
+        nftables_active=False,
+        nftables_enabled=False,
+        rollback_timer_active=True,
+    )
+
+    snap_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'create_remote_access_rollback_snapshot "{root}" 1 0',
+        ],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_SNAPSHOT_NFT_STATE": "1",
+            "SYSTEMCTL_BIN": str(sim["systemctl"]),
+            "NFT_BIN": str(sim["nft"]),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert snap_res.returncode == 0, snap_res.stderr
+    rb_dir = Path(snap_res.stdout.strip())
+    rb_script = rb_dir / "restore-remote-access.sh"
+    (root / "etc" / "nftables.conf").write_text("# newly applied firewall\n", encoding="utf-8")
+
+    # Trigger post-disable verification failure handler with rollback_timer_armed=1
+    fail_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'handle_post_disable_verification_failure "{root}" 1 "{rb_dir}" "{rb_script}" 1',
+        ],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE": "1",
+            "SYSTEMCTL_BIN": str(sim["systemctl"]),
+            "NFT_BIN": str(sim["nft"]),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_res.returncode == 0, fail_res.stderr
+
+    # 1. Armed 120s rollback timer MUST be disarmed (no orphaned ticking bomb!)
+    units_state = json.loads(sim["units_file"].read_text(encoding="utf-8"))
+    assert units_state["secure-home-remote-rollback.timer"]["active"] is False
+    sc_calls = sim["sc_log"].read_text(encoding="utf-8")
+    assert "stop secure-home-remote-rollback.timer" in sc_calls
+    assert "stop nftables.service" not in sc_calls
+
+    # 2. Firewall rolled back cleanly via table-scoped delete while preserving Docker & Tailscale
+    assert (root / "etc" / "nftables.conf").read_text(encoding="utf-8") == orig_nft
+    assert json.loads(sim["tables_file"].read_text(encoding="utf-8")) == docker_and_tailscale
+
+    # 3. Incomplete provenance marker accurately records FAILED_ROLLED_BACK
+    inc = json.loads(
+        (root / "opt" / "secure-home" / "provenance.incomplete.json").read_text(encoding="utf-8")
+    )
+    assert inc["status"] == "FAILED_ROLLED_BACK"
+    assert inc["reason"] == "service_disable_verification_failed"
+    assert inc["rollback_exit_code"] == 0
+
+    # 4. Structural check: main() wires service_verify_failed -> post-disable failure handler
+    prep_src = (DEPLOY_PI / "prepare-host.sh").read_text(encoding="utf-8")
+    assert 'handle_post_disable_verification_failure "$target_root"' in prep_src
+
+
+def test_finding_b_stateful_debian_execstop_dropin_and_undo_docs(tmp_path: Path) -> None:
+    """Finding B: Debian nftables.service ExecStop wipes Docker/Tailscale WITHOUT drop-in,
+    and preserves all 4 Docker/Tailscale tables WITH 10-secure-home-table-scoped.conf."""
+    docker_and_tailscale = ["ip filter", "ip nat", "ip6 filter", "inet tailscale"]
+
+    # 1. Control check: WITHOUT drop-in, Debian `systemctl stop nftables.service` flushes all!
+    unprotected_root = tmp_path / "unprotected"
+    unprotected_root.mkdir()
+    sim_unprotected = _create_stateful_nft_systemd_sim(
+        tmp_path / "sim-unprotected",
+        host_root=unprotected_root,
+        initial_tables=[*docker_and_tailscale, "inet secure_home_host"],
+        nftables_active=True,
+        nftables_enabled=True,
+    )
+    stop_unprotected = subprocess.run(
+        [str(sim_unprotected["systemctl"]), "stop", "nftables.service"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert stop_unprotected.returncode == 0
+    assert json.loads(sim_unprotected["tables_file"].read_text(encoding="utf-8")) == []
+
+    # 2. WITH prepare-host.sh --apply installing 10-secure-home-table-scoped.conf,
+    #    even manual `systemctl stop nftables.service` deletes ONLY inet secure_home_host!
+    protected_root = _seed_staging_root(tmp_path / "protected", operator="piop")
+    apply_res = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(protected_root),
+        "--lan-subnet",
+        "198.51.100.0/24",
+    )
+    assert apply_res.returncode == 0, apply_res.stdout + apply_res.stderr
+    dropin = (
+        protected_root
+        / "etc"
+        / "systemd"
+        / "system"
+        / "nftables.service.d"
+        / "10-secure-home-table-scoped.conf"
+    )
+    assert dropin.is_file()
+
+    sim_protected = _create_stateful_nft_systemd_sim(
+        tmp_path / "sim-protected",
+        host_root=protected_root,
+        initial_tables=[*docker_and_tailscale, "inet secure_home_host"],
+        nftables_active=True,
+        nftables_enabled=True,
+    )
+    stop_protected = subprocess.run(
+        [str(sim_protected["systemctl"]), "stop", "nftables.service"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert stop_protected.returncode == 0, stop_protected.stderr
+    assert (
+        json.loads(sim_protected["tables_file"].read_text(encoding="utf-8")) == docker_and_tailscale
+    )
+
+    # 3. verify-host-readiness.sh FAILS if 10-secure-home-table-scoped.conf is removed or tampered
+    ready_root, ready_env = _build_compliant_readiness_fixture(tmp_path / "ready-dropin")
+    ready_dropin = (
+        ready_root
+        / "etc"
+        / "systemd"
+        / "system"
+        / "nftables.service.d"
+        / "10-secure-home-table-scoped.conf"
+    )
+    orig_dropin = ready_dropin.read_bytes()
+    ready_dropin.unlink()
+    missing_res = _run_bash(
+        DEPLOY_PI / "verify-host-readiness.sh",
+        "--root",
+        str(ready_root),
+        "--fixture-env",
+        str(ready_env),
+    )
+    assert missing_res.returncode == 1
+    assert "10-secure-home-table-scoped.conf" in missing_res.stdout
+
+    ready_dropin.write_text("[Service]\nExecStop=/usr/sbin/nft flush ruleset\n", encoding="utf-8")
+    bad_dropin_res = _run_bash(
+        DEPLOY_PI / "verify-host-readiness.sh",
+        "--root",
+        str(ready_root),
+        "--fixture-env",
+        str(ready_env),
+    )
+    assert bad_dropin_res.returncode == 1
+    ready_dropin.write_bytes(orig_dropin)
+
+    # 4. Runbook undo commands use table-scoped delete + disable WITHOUT --now
+    baseline_doc = (REPO_ROOT / "docs" / "operations" / "pi-deployment-baseline.md").read_text(
+        encoding="utf-8"
+    )
+    undo_section = baseline_doc.split("## 10. Undo / rollback", 1)[1].split("## 11.", 1)[0]
+    assert "sudo nft delete table inet secure_home_host" in undo_section
+    assert "sudo systemctl disable nftables.service" in undo_section
+    assert "sudo systemctl disable --now nftables.service" not in undo_section
+
+
+def test_finding_c_managed_ha_firewall_phases_preservation_and_drift(tmp_path: Path) -> None:
+    """Finding C: Managed --ha-firewall-phase none|phase1|phase2 renders valid nft rules,
+    preserves phase across repeat --apply, passes check-drift/readiness, and catches drift."""
+    root, fixture_env = _build_compliant_readiness_fixture(tmp_path / "ha-phases")
+    nft_conf = root / "etc" / "nftables.conf"
+    prov_path = root / "opt" / "secure-home" / "provenance.json"
+
+    # Check if kernel netfilter syntax validation is available via user+net namespace
+    can_nft_check = False
+    if shutil.which("unshare") and shutil.which("nft"):
+        probe = subprocess.run(
+            ["unshare", "-Urn", "nft", "-c", "-f", str(DEPLOY_PI / "nftables-home-pi.conf")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        can_nft_check = probe.returncode == 0
+
+    # Invalid phase fails closed (exit 2)
+    bad_phase = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root),
+        "--ha-firewall-phase",
+        "phase3",
+    )
+    assert bad_phase.returncode == 2
+
+    # 1. Phase 1: Stage A onboarding lock-down (explicit non-loopback 8123/tcp drop)
+    p1_apply = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root),
+        "--lan-subnet",
+        "198.51.100.0/24",
+        "--ha-firewall-phase",
+        "phase1",
+    )
+    assert p1_apply.returncode == 0, p1_apply.stdout + p1_apply.stderr
+    p1_text = nft_conf.read_text(encoding="utf-8")
+    assert 'iifname != "lo" tcp dport 8123' in p1_text
+    assert 'log prefix "secure-home-ha-onboarding-drop: " flags all' in p1_text
+    assert "counter drop" in p1_text
+    assert "udp dport { 5353, 1900 }" not in p1_text
+    assert json.loads(prov_path.read_text(encoding="utf-8"))["ha_firewall_phase"] == "phase1"
+    if can_nft_check:
+        chk1 = subprocess.run(
+            ["unshare", "-Urn", "nft", "-c", "-f", str(nft_conf)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert chk1.returncode == 0, chk1.stderr
+
+    # Repeat --apply WITHOUT --ha-firewall-phase MUST PRESERVE phase1 (zero erasure!)
+    p1_repeat = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root),
+        "--lan-subnet",
+        "198.51.100.0/24",
+    )
+    assert p1_repeat.returncode == 0, p1_repeat.stdout + p1_repeat.stderr
+    assert "Preserving recorded ha_firewall_phase='phase1'" in p1_repeat.stdout
+    assert "[UNCHANGED] file /etc/nftables.conf" in p1_repeat.stdout
+    assert nft_conf.read_text(encoding="utf-8") == p1_text
+
+    # check-drift & verify-host-readiness both PASS cleanly on phase1
+    p1_drift = _run_bash(DEPLOY_PI / "check-drift.sh", "--root", str(root), "--json")
+    assert p1_drift.returncode == 0, p1_drift.stdout + p1_drift.stderr
+    p1_report = json.loads(p1_drift.stdout)
+    assert p1_report["overall"] == "COMPLIANT"
+    assert p1_report["ha_firewall_phase"] == "phase1"
+
+    p1_ready = _run_bash(
+        DEPLOY_PI / "verify-host-readiness.sh",
+        "--root",
+        str(root),
+        "--fixture-env",
+        str(fixture_env),
+    )
+    assert p1_ready.returncode == 0, p1_ready.stdout + p1_ready.stderr
+
+    # 2. Phase 2: Post-onboarding steady-state HA UI/WS + LAN discovery rules
+    p2_apply = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root),
+        "--lan-subnet",
+        "198.51.100.0/24",
+        "--ha-firewall-phase",
+        "phase2",
+    )
+    assert p2_apply.returncode == 0, p2_apply.stdout + p2_apply.stderr
+    p2_text = nft_conf.read_text(encoding="utf-8")
+    assert "iifname $LAN_IFACE ip saddr $LAN_SUBNET tcp dport 8123" in p2_text
+    assert "iifname $TAILSCALE_IFACE ip saddr $TAILSCALE_CGNAT tcp dport 8123" in p2_text
+    assert "iifname $LAN_IFACE ip saddr $LAN_SUBNET udp dport { 5353, 1900 } counter accept" in (
+        p2_text
+    )
+    assert "iifname $LAN_IFACE ip6 saddr fe80::/10 udp dport 5353 counter accept" in p2_text
+    assert 'iifname != "lo" tcp dport 8123' not in p2_text
+    assert json.loads(prov_path.read_text(encoding="utf-8"))["ha_firewall_phase"] == "phase2"
+    if can_nft_check:
+        chk2 = subprocess.run(
+            ["unshare", "-Urn", "nft", "-c", "-f", str(nft_conf)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert chk2.returncode == 0, chk2.stderr
+
+    # Repeat --apply WITHOUT --ha-firewall-phase preserves phase2 (zero erasure!)
+    p2_repeat = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root),
+        "--lan-subnet",
+        "198.51.100.0/24",
+    )
+    assert p2_repeat.returncode == 0, p2_repeat.stdout + p2_repeat.stderr
+    assert "Preserving recorded ha_firewall_phase='phase2'" in p2_repeat.stdout
+    assert nft_conf.read_text(encoding="utf-8") == p2_text
+
+    p2_drift = _run_bash(DEPLOY_PI / "check-drift.sh", "--root", str(root), "--json")
+    assert p2_drift.returncode == 0, p2_drift.stdout + p2_drift.stderr
+    assert json.loads(p2_drift.stdout)["ha_firewall_phase"] == "phase2"
+
+    p2_ready = _run_bash(
+        DEPLOY_PI / "verify-host-readiness.sh",
+        "--root",
+        str(root),
+        "--fixture-env",
+        str(fixture_env),
+    )
+    assert p2_ready.returncode == 0, p2_ready.stdout + p2_ready.stderr
+
+    # 3. Unauthorized manual mutation to /etc/nftables.conf MUST be caught as DRIFT_DETECTED!
+    nft_conf.write_text(
+        p2_text.replace("udp dport { 5353, 1900 }", "udp dport { 5353, 1900, 9999 }"),
+        encoding="utf-8",
+    )
+    mut_drift = _run_bash(DEPLOY_PI / "check-drift.sh", "--root", str(root), "--json")
+    assert mut_drift.returncode == 1
+    assert json.loads(mut_drift.stdout)["overall"] == "DRIFT_DETECTED"
+
+    # 4. Explicit transition back to --ha-firewall-phase none removes all active HA rules cleanly
+    p0_apply = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root),
+        "--lan-subnet",
+        "198.51.100.0/24",
+        "--ha-firewall-phase",
+        "none",
+    )
+    assert p0_apply.returncode == 0, p0_apply.stdout + p0_apply.stderr
+    p0_active = "\n".join(
+        ln
+        for ln in nft_conf.read_text(encoding="utf-8").splitlines()
+        if not ln.lstrip().startswith("#")
+    )
+    assert "8123" not in p0_active
+    assert "5353" not in p0_active
+    assert "1900" not in p0_active
+    p0_drift = _run_bash(DEPLOY_PI / "check-drift.sh", "--root", str(root), "--json")
+    assert p0_drift.returncode == 0, p0_drift.stdout + p0_drift.stderr
+
+
+def test_finding_d_backup_independent_trust_anchors_forgery_and_rollback_refusal(
+    tmp_path: Path,
+) -> None:
+    """Finding D: fail-closed unanchored verify, dual-replacement forgery refusal (age & openssl),
+    rollback/swap attack refusal, outer<->inner parity check, and real ssh-keygen -Y signing."""
+    assert shutil.which("ssh-keygen"), "ssh-keygen is required for OpenSSH signing verification"
+
+    # Generate a dedicated Ed25519 backup-signing keypair strictly inside tmp_path
+    sign_key = tmp_path / "backup_sign_ed25519"
+    gen_sign = subprocess.run(
+        [
+            "ssh-keygen",
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "fixture-backup-signer",
+            "-f",
+            str(sign_key),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert gen_sign.returncode == 0, gen_sign.stderr
+    sign_key.chmod(0o600)
+    sign_pub = (tmp_path / "backup_sign_ed25519.pub").read_text(encoding="utf-8").strip()
+
+    # Off-storage trust directory (simulates operator workstation / 1Password)
+    off_storage = tmp_path / "off-storage"
+    off_storage.mkdir()
+    allowed_signers = off_storage / "allowed_signers"
+    allowed_signers.write_text(f"pi-backup-signer {sign_pub}\n", encoding="utf-8")
+
+    def _make_source_with_db(name: str, row_subject: str, row_rel: str) -> Path:
+        src = tmp_path / f"src-{name}"
+        cfg = src / "opt" / "secure-home" / "config"
+        fga = src / "var" / "lib" / "secure-home" / "openfga"
+        cfg.mkdir(parents=True)
+        fga.mkdir(parents=True)
+        (cfg / "state.json").write_text(json.dumps({"state": name}) + "\n", encoding="utf-8")
+        conn = sqlite3.connect(str(fga / "openfga.db"))
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("CREATE TABLE tuples (id INTEGER PRIMARY KEY, subject TEXT, rel TEXT);")
+            conn.execute("INSERT INTO tuples (subject, rel) VALUES (?, ?);", (row_subject, row_rel))
+            conn.commit()
+        finally:
+            conn.close()
+        return src
+
+    # Prepare age tooling (real age if installed, else strict CLI-asserting age stub)
+    if shutil.which("age") and shutil.which("age-keygen"):
+        age_id = tmp_path / "age.identity"
+        assert (
+            subprocess.run(
+                ["age-keygen", "-o", str(age_id)], capture_output=True, check=False
+            ).returncode
+            == 0
+        )
+        age_pub_str = next(
+            ln.split(": ", 1)[1].strip()
+            for ln in age_id.read_text(encoding="utf-8").splitlines()
+            if ln.startswith("# public key: ")
+        )
+        age_pub = tmp_path / "age.recipients"
+        age_pub.write_text(age_pub_str + "\n", encoding="utf-8")
+        age_env: dict[str, str] | None = None
+    else:
+        stub_bin = tmp_path / "age-stub-bin"
+        stub_bin.mkdir()
+        stub_age = stub_bin / "age"
+        stub_age.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'if [ "$1" = "-e" ] && [ "$2" = "-R" ] && [ "$4" = "-o" ]; then\n'
+            '  grep -qE "^age1[0-9a-z]{20,}$" "$3"\n'
+            '  cp "$6" "$5"\n'
+            'elif [ "$1" = "-d" ] && [ "$2" = "-i" ] && [ "$4" = "-o" ]; then\n'
+            '  cp "$6" "$5"\n'
+            "else\n"
+            "  exit 9\n"
+            "fi\n",
+            encoding="utf-8",
+        )
+        stub_age.chmod(0o755)
+        age_pub = tmp_path / "age.recipients"
+        age_pub.write_text(f"{SYNTHETIC_AGE_PUBLIC_RECIPIENT}\n", encoding="utf-8")
+        age_id = tmp_path / "age.identity"
+        age_id.write_text(
+            f"# public key: {SYNTHETIC_AGE_PUBLIC_RECIPIENT}\n{SYNTHETIC_AGE_PRIV_MARKER}\n",
+            encoding="utf-8",
+        )
+        age_env = {"PATH": f"{stub_bin}:{os.environ['PATH']}"}
+
+    # --sign-key MUST refuse an AGE-SECRET-KEY- file
+    src_v1 = _make_source_with_db("v1-pre-revoke", "guest:temp", "viewer")
+    bad_sign_key = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "create",
+        "--root",
+        str(src_v1),
+        "--out-dir",
+        str(tmp_path / "bad-sign-out"),
+        "--cipher",
+        "age",
+        "--recipient-file",
+        str(age_pub),
+        "--sign-key",
+        str(age_id),
+        env_extra=age_env,
+    )
+    assert bad_sign_key.returncode == 2
+    assert "private age recovery key" in bad_sign_key.stderr
+
+    # 1. Create genuine signed age backup (v1) and copy trust anchors off-storage
+    storage_age = tmp_path / "storage-age"
+    c_age = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "create",
+        "--root",
+        str(src_v1),
+        "--out-dir",
+        str(storage_age),
+        "--cipher",
+        "age",
+        "--recipient-file",
+        str(age_pub),
+        "--sign-key",
+        str(sign_key),
+        "--name",
+        "ha-backup",
+        env_extra=age_env,
+    )
+    assert c_age.returncode == 0, c_age.stdout + c_age.stderr
+    age_enc = storage_age / "ha-backup.tar.gz.enc"
+    age_manifest = storage_age / "ha-backup.manifest.json"
+    age_sig = storage_age / "ha-backup.manifest.json.sig"
+    assert age_sig.is_file()
+
+    genuine_age_sha = hashlib.sha256(age_enc.read_bytes()).hexdigest()
+    off_age_manifest = off_storage / "ha-backup.manifest.json"
+    shutil.copyfile(age_manifest, off_age_manifest)
+
+    # 2. DEFAULT FAIL-CLOSED: verify without independent trust anchor MUST exit 2!
+    unanchored = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "verify",
+        "--archive",
+        str(age_enc),
+        "--key-file",
+        str(age_id),
+        "--restore-dir",
+        str(tmp_path / "restore-unanchored"),
+        "--cipher",
+        "age",
+        env_extra=age_env,
+    )
+    assert unanchored.returncode == 2
+    assert "Refusing unanchored verification" in unanchored.stderr
+
+    # 3. Explicit --allow-adjacent-checksum-only succeeds WITH loud security warning
+    adj_only = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "verify",
+        "--archive",
+        str(age_enc),
+        "--key-file",
+        str(age_id),
+        "--restore-dir",
+        str(tmp_path / "restore-adj-only"),
+        "--allow-adjacent-checksum-only",
+        "--cipher",
+        "age",
+        env_extra=age_env,
+    )
+    assert adj_only.returncode == 0, adj_only.stdout + adj_only.stderr
+    assert "INSECURE BIT-ROT-ONLY MODE" in adj_only.stderr
+
+    # 4. Valid independent verification passes under ALL 3 trust anchors combined!
+    valid_all = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "verify",
+        "--archive",
+        str(age_enc),
+        "--key-file",
+        str(age_id),
+        "--restore-dir",
+        str(tmp_path / "restore-valid-all"),
+        "--expected-sha256",
+        genuine_age_sha,
+        "--expected-manifest",
+        str(off_age_manifest),
+        "--allowed-signers",
+        str(allowed_signers),
+        "--signer-identity",
+        "pi-backup-signer",
+        "--signature",
+        str(age_sig),
+        "--cipher",
+        "age",
+        env_extra=age_env,
+    )
+    assert valid_all.returncode == 0, valid_all.stdout + valid_all.stderr
+    assert "OpenSSH manifest signature verified" in valid_all.stdout
+    assert "Outer manifest <-> decrypted inner backup-manifest.json parity verified" in (
+        valid_all.stdout
+    )
+
+    # 5. DUAL-REPLACEMENT FORGERY (public-key-only age):
+    #    Attacker creates a forged backup using ONLY the public age1... key and
+    #    replaces ha-backup.tar.gz.enc, .sha256, and ha-backup.manifest.json!
+    src_forged = _make_source_with_db("forged", "attacker:backdoor", "owner")
+    forged_dir = tmp_path / "forged-age"
+    c_forged = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "create",
+        "--root",
+        str(src_forged),
+        "--out-dir",
+        str(forged_dir),
+        "--cipher",
+        "age",
+        "--recipient-file",
+        str(age_pub),
+        "--name",
+        "ha-backup",
+        env_extra=age_env,
+    )
+    assert c_forged.returncode == 0, c_forged.stdout + c_forged.stderr
+    shutil.copyfile(forged_dir / "ha-backup.tar.gz.enc", age_enc)
+    shutil.copyfile(
+        forged_dir / "ha-backup.tar.gz.enc.sha256", storage_age / "ha-backup.tar.gz.enc.sha256"
+    )
+    shutil.copyfile(forged_dir / "ha-backup.manifest.json", age_manifest)
+    # Note: attacker does NOT possess sign_key so age_sig stays old (or attacker tries own key)
+
+    for label, extra_flags in (
+        ("expected-sha256", ("--expected-sha256", genuine_age_sha)),
+        ("expected-manifest", ("--expected-manifest", str(off_age_manifest))),
+        (
+            "allowed-signers",
+            ("--allowed-signers", str(allowed_signers), "--signer-identity", "pi-backup-signer"),
+        ),
+    ):
+        forged_v = _run_bash(
+            DEPLOY_PI / "backup-verify.sh",
+            "--mode",
+            "verify",
+            "--archive",
+            str(age_enc),
+            "--key-file",
+            str(age_id),
+            "--restore-dir",
+            str(tmp_path / f"restore-forged-{label}"),
+            "--cipher",
+            "age",
+            *extra_flags,
+            env_extra=age_env,
+        )
+        assert forged_v.returncode == 1, f"forged age archive MUST be refused under {label}"
+        assert not (tmp_path / f"restore-forged-{label}" / "var").exists()
+
+    # 6. ROLLBACK / SWAP ATTACK (openssl, pre-revocation v1 substituted for post-revocation v2):
+    pass_file = tmp_path / "rb.passphrase"
+    pass_file.write_text(secrets.token_hex(24) + "\n", encoding="utf-8")
+    pass_file.chmod(0o600)
+
+    src_v2 = _make_source_with_db("v2-post-revoke", "owner:admin", "owner")
+    storage_v1 = tmp_path / "storage-v1"
+    storage_v2 = tmp_path / "storage-v2"
+
+    for s_dir, o_dir, bname in (
+        (src_v1, storage_v1, "pi-v1"),
+        (src_v2, storage_v2, "pi-v2"),
+    ):
+        res_c = _run_bash(
+            DEPLOY_PI / "backup-verify.sh",
+            "--mode",
+            "create",
+            "--root",
+            str(s_dir),
+            "--out-dir",
+            str(o_dir),
+            "--cipher",
+            "openssl",
+            "--key-file",
+            str(pass_file),
+            "--sign-key",
+            str(sign_key),
+            "--name",
+            bname,
+        )
+        assert res_c.returncode == 0, res_c.stdout + res_c.stderr
+
+    v2_enc = storage_v2 / "pi-v2.tar.gz.enc"
+    v2_sha = hashlib.sha256(v2_enc.read_bytes()).hexdigest()
+    off_v2_manifest = off_storage / "pi-v2.manifest.json"
+    shutil.copyfile(storage_v2 / "pi-v2.manifest.json", off_v2_manifest)
+
+    # Attacker substitutes v1 archive + v1 sha256 + v1 signed manifest/sig in place of pi-v2!
+    shutil.copyfile(storage_v1 / "pi-v1.tar.gz.enc", v2_enc)
+    shutil.copyfile(storage_v1 / "pi-v1.tar.gz.enc.sha256", storage_v2 / "pi-v2.tar.gz.enc.sha256")
+    shutil.copyfile(storage_v1 / "pi-v1.manifest.json", storage_v2 / "pi-v2.manifest.json")
+    shutil.copyfile(storage_v1 / "pi-v1.manifest.json.sig", storage_v2 / "pi-v2.manifest.json.sig")
+
+    for label, extra_flags, err_substr in (
+        ("expected-sha256", ("--expected-sha256", v2_sha), "SHA-256 verification FAILED"),
+        (
+            "expected-manifest",
+            ("--expected-manifest", str(off_v2_manifest)),
+            "SHA-256 verification FAILED",
+        ),
+        (
+            "signed-filename-binding",
+            ("--allowed-signers", str(allowed_signers), "--signer-identity", "pi-backup-signer"),
+            "archive_filename mismatch",
+        ),
+    ):
+        rb_v = _run_bash(
+            DEPLOY_PI / "backup-verify.sh",
+            "--mode",
+            "verify",
+            "--archive",
+            str(v2_enc),
+            "--key-file",
+            str(pass_file),
+            "--restore-dir",
+            str(tmp_path / f"restore-rollback-{label}"),
+            "--cipher",
+            "openssl",
+            *extra_flags,
+        )
+        assert rb_v.returncode == 1, f"rollback MUST be refused under {label}"
+        assert err_substr in rb_v.stderr
+
+    # 7. Outer <-> inner manifest parity refusal (outer manifest mutated, archive_sha256 unchanged)
+    tampered_outer = off_storage / "tampered-outer.manifest.json"
+    v1_manifest_obj = json.loads((storage_v1 / "pi-v1.manifest.json").read_text(encoding="utf-8"))
+    v1_manifest_obj["created_at_utc"] = "2099-01-01T00:00:00Z"
+    tampered_outer.write_text(json.dumps(v1_manifest_obj, indent=2) + "\n", encoding="utf-8")
+    parity_fail = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "verify",
+        "--archive",
+        str(storage_v1 / "pi-v1.tar.gz.enc"),
+        "--key-file",
+        str(pass_file),
+        "--restore-dir",
+        str(tmp_path / "restore-parity-fail"),
+        "--expected-manifest",
+        str(tampered_outer),
+        "--cipher",
+        "openssl",
+    )
+    assert parity_fail.returncode == 1
+    assert "parity FAILED" in parity_fail.stderr
+
+
+def test_finding_e_stage_a_scoping_iface_preflight_and_operator_access_preservation(
+    tmp_path: Path,
+) -> None:
+    """Finding E: --stage stage-a omits all Stage B resources, enforces LAN_IFACE preflight,
+    parameterizes LAN_IFACE/TAILSCALE_IFACE, and preserves SSH/sudo/tmux byte-for-byte."""
+    root = _seed_staging_root(tmp_path / "stage-a-root", operator="piop")
+
+    # Seed human operator SSH, sudoers, and tmux files to prove byte-for-byte preservation!
+    (root / "etc" / "ssh" / "sshd_config.d").mkdir(parents=True)
+    (root / "etc" / "sudoers.d").mkdir(parents=True)
+    sshd_main = root / "etc" / "ssh" / "sshd_config"
+    sshd_cloud = root / "etc" / "ssh" / "sshd_config.d" / "50-cloud-init.conf"
+    sudoers_pi = root / "etc" / "sudoers.d" / "010_pi-nopasswd"
+    tmux_conf = root / "home" / "piop" / ".tmux.conf"
+
+    sshd_main.write_text("Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n", encoding="utf-8")
+    sshd_main.chmod(0o644)
+    sshd_cloud.write_text("PasswordAuthentication yes\n", encoding="utf-8")
+    sshd_cloud.chmod(0o644)
+    sudoers_pi.write_text("piop ALL=(ALL) NOPASSWD: ALL\n", encoding="utf-8")
+    sudoers_pi.chmod(0o440)
+    tmux_conf.write_text("set -g mouse on\nset -g history-limit 10000\n", encoding="utf-8")
+    tmux_conf.chmod(0o644)
+
+    operator_paths = [
+        "/etc/ssh/sshd_config",
+        "/etc/ssh/sshd_config.d/50-cloud-init.conf",
+        "/etc/sudoers.d/010_pi-nopasswd",
+        "/home/piop/.tmux.conf",
+    ]
+    op_snap_before = _snapshot_tree(root, operator_paths)
+
+    # Seed /sys/class/net with renamed wired NIC `end0` (NO `eth0`!)
+    net_dir = root / "sys" / "class" / "net"
+    (net_dir / "end0").mkdir(parents=True)
+    (net_dir / "end0" / "operstate").write_text("up\n", encoding="utf-8")
+    (net_dir / "wlan0").mkdir(parents=True)
+    (net_dir / "wlan0" / "operstate").write_text("down\n", encoding="utf-8")
+
+    # 1. Missing default LAN interface `eth0` MUST fail closed BEFORE writing any firewall config!
+    missing_iface = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--stage",
+        "stage-a",
+        "--root",
+        str(root),
+        "--lan-subnet",
+        "198.51.100.0/24",
+    )
+    assert missing_iface.returncode == 1
+    assert "Network interface preflight FAILED" in missing_iface.stderr
+    assert not (root / "etc" / "nftables.conf").exists()
+
+    # Invalid interface name syntax fails closed (exit 2)
+    bad_iface = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--stage",
+        "stage-a",
+        "--root",
+        str(root),
+        "--lan-subnet",
+        "198.51.100.0/24",
+        "--lan-iface",
+        'eth0"; flush',
+    )
+    assert bad_iface.returncode == 2
+
+    # 2. Boot-only memory cgroup prep preserves all operator files byte-for-byte
+    boot_ok = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root),
+        "--memory-cgroup-only",
+    )
+    assert boot_ok.returncode == 0, boot_ok.stdout + boot_ok.stderr
+    assert _snapshot_tree(root, operator_paths) == op_snap_before
+
+    # 3. Stage A apply with --lan-iface end0 --tailscale-iface ts0 --ha-firewall-phase phase1
+    stage_a = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--stage",
+        "stage-a",
+        "--root",
+        str(root),
+        "--lan-subnet",
+        "198.51.100.0/24",
+        "--lan-iface",
+        "end0",
+        "--tailscale-iface",
+        "ts0",
+        "--ha-firewall-phase",
+        "phase1",
+    )
+    assert stage_a.returncode == 0, stage_a.stdout + stage_a.stderr
+
+    # Stage B-only resources MUST NOT exist!
+    for stage_b_path in (
+        root / "var" / "lib" / "secure-home" / "openfga",
+        root / "var" / "lib" / "secure-home" / "audit-buffer",
+        root / "run" / "secure-home",
+        root / "run" / "secure-home" / "secrets",
+        root / "etc" / "tmpfiles.d" / "secure-home.conf",
+        root / "etc" / "systemd" / "system" / r"run-secure\x2dhome-secrets.mount",
+        root / "etc" / "ssh" / "sshd_config.d" / "00-secure-home-hardening.conf",
+    ):
+        assert not stage_b_path.exists(), (
+            f"Stage B/deferred path must not exist in stage-a: {stage_b_path}"
+        )
+
+    # Interfaces parameterized cleanly in /etc/nftables.conf and provenance.json
+    nft_rendered = (root / "etc" / "nftables.conf").read_text(encoding="utf-8")
+    assert 'define LAN_IFACE       = "end0"' in nft_rendered
+    assert 'define TAILSCALE_IFACE = "ts0"' in nft_rendered
+
+    prov = json.loads(
+        (root / "opt" / "secure-home" / "provenance.json").read_text(encoding="utf-8")
+    )
+    assert prov["stage"] == "stage-a"
+    assert prov["ha_firewall_phase"] == "phase1"
+    assert prov["lan_iface"] == "end0"
+    assert prov["tailscale_iface"] == "ts0"
+
+    # check-drift.sh reports COMPLIANT with Stage B items marked SKIPPED_STAGE_B
+    drift_a = _run_bash(DEPLOY_PI / "check-drift.sh", "--root", str(root), "--json")
+    assert drift_a.returncode == 0, drift_a.stdout + drift_a.stderr
+    drift_obj = json.loads(drift_a.stdout)
+    assert drift_obj["overall"] == "COMPLIANT"
+    assert drift_obj["stage"] == "stage-a"
+    assert drift_obj["counts"]["skipped_stage_b"] == 6
+    assert drift_obj["counts"]["missing"] == 0
+
+    # verify-host-readiness.sh PASSES for Stage A WITHOUT secure-home user or secrets tmpfs!
+    (root / "etc" / "os-release").write_text(
+        'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n', encoding="utf-8"
+    )
+    (root / "sys" / "fs" / "cgroup").mkdir(parents=True, exist_ok=True)
+    (root / "sys" / "fs" / "cgroup" / "cgroup.controllers").write_text(
+        "cpuset cpu io memory pids\n", encoding="utf-8"
+    )
+    (root / "var" / "log" / "journal").mkdir(parents=True, exist_ok=True)
+    (root / "etc" / "resolv.conf").write_text("nameserver 192.0.2.53\n", encoding="utf-8")
+    stage_a_env = _write_fixture_env(
+        tmp_path / "stage-a.env",
+        {
+            "UNAME_M": "aarch64",
+            "UNAME_R": "6.12.47+rpt-rpi-2712",
+            "DPKG_ARCH": "arm64",
+            "NPROC": "4",
+            "MEM_MIB": "8064",
+            "DISK_FREE_GIB": "200",
+            "DISK_USED_PCT": "12",
+            "ROOT_MOUNT_OPTS": "rw,noatime",
+            "ACTIVE_UNITS": (
+                "systemd-timesyncd.service,docker.service,nftables.service,"
+                "bluetooth.service,avahi-daemon.service"
+            ),
+            "NTP_SYNC": "yes",
+            "DOCKER_VERSION": "Docker version 29.7.1",
+            "COMPOSE_VERSION": "Docker Compose version v5.3.1",
+            "NFT_PRESENT": "yes",
+            "NFT_RULESET": (
+                "table inet secure_home_host { "
+                "chain input { type filter hook input priority filter; policy drop; } "
+                "chain docker_user_guard { type filter hook forward priority filter - 5; } }"
+            ),
+            "LISTENING_PORTS": "22",
+            "UNATTENDED_UPGRADES_INSTALLED": "yes",
+            "PRESENT_TOOLS": "sqlite3,jq,git",
+        },
+    )
+    ready_a = _run_bash(
+        DEPLOY_PI / "verify-host-readiness.sh",
+        "--root",
+        str(root),
+        "--fixture-env",
+        str(stage_a_env),
+    )
+    assert ready_a.returncode == 0, ready_a.stdout + ready_a.stderr
+    assert "Stage A scope active" in ready_a.stdout
+    assert "Wired interface end0 operstate is up" in ready_a.stdout
+
+    # 4. Repeat --apply transitioning to phase2 WITHOUT re-passing --stage / --lan-iface
+    #    PRESERVES stage-a + end0 + ts0 and STILL creates zero Stage B resources!
+    p2_stage_a = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(root),
+        "--lan-subnet",
+        "198.51.100.0/24",
+        "--ha-firewall-phase",
+        "phase2",
+    )
+    assert p2_stage_a.returncode == 0, p2_stage_a.stdout + p2_stage_a.stderr
+    assert not (root / "var" / "lib" / "secure-home" / "openfga").exists()
+    assert not (root / "run" / "secure-home" / "secrets").exists()
+    assert 'define LAN_IFACE       = "end0"' in (root / "etc" / "nftables.conf").read_text(
+        encoding="utf-8"
+    )
+
+    # 5. Human operator SSH, sudoers, and tmux configs remain byte-for-byte + mode identical!
+    assert _snapshot_tree(root, operator_paths) == op_snap_before
+
+
+def test_review_regressions_b1_s1_s2_a1_a2_a3(tmp_path: Path) -> None:
+    """Adversarial review regressions:
+    - B1: multiline newline injection rejected in iface, operator-user, uid/gid, & backup args
+    - S1: --allowed-signers prints created_at_utc + rollback [NOTE]; bad --sign-key logs stderr
+    - S2: PY_FLUSH catches backslash continuation + include; was_active && !was_enabled disables
+    - A1: verify-host-readiness validates provenance lan_iface and enforces --stage match
+    - A2/A3: rollback restores prior provenance.json and documents drop-in retention
+    """
+    # --- B1: Multiline newline injection refusal (nftables / ssh / uid / backup-verify) ---
+    b1_root = _seed_staging_root(tmp_path / "b1-root", operator="piop")
+    for flag, payload in (
+        ("--tailscale-iface", 'tailscale0"\nflush ruleset\ndefine _X = \\\n1\n# '),
+        ("--lan-iface", 'eth0"\nflush ruleset\n# '),
+        ("--uid", "65532\n99999"),
+        ("--gid", "65532\n1"),
+    ):
+        inj = _run_bash(
+            DEPLOY_PI / "prepare-host.sh",
+            "--apply",
+            "--root",
+            str(b1_root),
+            "--lan-subnet",
+            "198.51.100.0/24",
+            flag,
+            payload,
+        )
+        assert inj.returncode == 2, f"B1: expected exit 2 for {flag}={payload!r}"
+        assert not (b1_root / "etc" / "nftables.conf").exists()
+
+    inj_user = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(b1_root),
+        "--harden-ssh",
+        "--confirm-ssh-pubkey-verified",
+        "--operator-user",
+        "piop\n../evil",
+    )
+    assert inj_user.returncode == 2
+    assert not (b1_root / "etc" / "nftables.conf").exists()
+
+    # --- S1: Loud --sign-key failure diagnostics & --allowed-signers authenticity [NOTE] ---
+    s1_src = tmp_path / "s1-src"
+    (s1_src / "opt" / "secure-home" / "config").mkdir(parents=True)
+    (s1_src / "opt" / "secure-home" / "config" / "cfg.json").write_text(
+        '{"ok":1}\n', encoding="utf-8"
+    )
+    pass_file = tmp_path / "s1.passphrase"
+    pass_file.write_text(secrets.token_hex(24) + "\n", encoding="utf-8")
+    pass_file.chmod(0o600)
+
+    bad_key = tmp_path / "not-an-ssh-key.txt"
+    bad_key.write_text("definitely-not-an-openssh-key\n", encoding="utf-8")
+    bad_sign = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "create",
+        "--root",
+        str(s1_src),
+        "--out-dir",
+        str(tmp_path / "s1-bad-out"),
+        "--cipher",
+        "openssl",
+        "--key-file",
+        str(pass_file),
+        "--sign-key",
+        str(bad_key),
+        "--name",
+        "bad-sign",
+    )
+    assert bad_sign.returncode == 1
+    assert "ssh-keygen -Y sign failed" in bad_sign.stderr
+    assert len(bad_sign.stderr.strip()) > 20
+
+    # Valid signed archive verified with --allowed-signers alone prints created_at_utc + [NOTE]
+    sign_key = tmp_path / "s1_sign_ed25519"
+    assert (
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "s1-signer", "-f", str(sign_key)],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    sign_key.chmod(0o600)
+    allowed_signers = tmp_path / "s1_allowed_signers"
+    pub_str = (tmp_path / "s1_sign_ed25519.pub").read_text(encoding="utf-8").strip()
+    allowed_signers.write_text(f"s1-signer {pub_str}\n", encoding="utf-8")
+
+    s1_out = tmp_path / "s1-out"
+    ok_create = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "create",
+        "--root",
+        str(s1_src),
+        "--out-dir",
+        str(s1_out),
+        "--cipher",
+        "openssl",
+        "--key-file",
+        str(pass_file),
+        "--sign-key",
+        str(sign_key),
+        "--name",
+        "s1-signed",
+    )
+    assert ok_create.returncode == 0, ok_create.stdout + ok_create.stderr
+
+    # Multiline --signer-identity / --expected-sha256 rejected (exit 2)
+    bad_id_v = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "verify",
+        "--archive",
+        str(s1_out / "s1-signed.tar.gz.enc"),
+        "--key-file",
+        str(pass_file),
+        "--restore-dir",
+        str(tmp_path / "s1-bad-id-restore"),
+        "--allowed-signers",
+        str(allowed_signers),
+        "--signer-identity",
+        "s1-signer\nevil",
+        "--cipher",
+        "openssl",
+    )
+    assert bad_id_v.returncode == 2
+
+    sig_only_v = _run_bash(
+        DEPLOY_PI / "backup-verify.sh",
+        "--mode",
+        "verify",
+        "--archive",
+        str(s1_out / "s1-signed.tar.gz.enc"),
+        "--key-file",
+        str(pass_file),
+        "--restore-dir",
+        str(tmp_path / "s1-restore"),
+        "--allowed-signers",
+        str(allowed_signers),
+        "--signer-identity",
+        "s1-signer",
+        "--cipher",
+        "openssl",
+    )
+    assert sig_only_v.returncode == 0, sig_only_v.stdout + sig_only_v.stderr
+    assert "created_at_utc=" in sig_only_v.stdout
+    assert "[NOTE]" in sig_only_v.stdout
+    assert "origin authenticity" in sig_only_v.stdout
+    assert "rollback resistance" in sig_only_v.stdout
+
+    # --- S2: PY_FLUSH backslash continuation, include directive, and was_active && !was_enabled ---
+    docker_and_tailscale = ["ip filter", "ip nat", "ip6 filter", "inet tailscale"]
+    for tag, prior_conf, prior_enabled, expect_warn_substr in (
+        (
+            "backslash-continuation",
+            "#!/usr/sbin/nft -f\nflush \\\nruleset\ntable inet filter {}\n",
+            True,
+            "flush ruleset",
+        ),
+        (
+            "include-directive",
+            '#!/usr/sbin/nft -f\ninclude "/etc/nftables.d/*.nft"\n',
+            True,
+            "include",
+        ),
+        (
+            "inline-semicolon-include",
+            '#!/usr/sbin/nft -f\ntable inet prior {}; include "/etc/nftables.d/*.nft"\n',
+            False,
+            "include",
+        ),
+        (
+            "active-but-disabled",
+            "#!/usr/sbin/nft -f\ntable inet prior_safe {}\n",
+            False,
+            "",
+        ),
+    ):
+        s2_root = tmp_path / f"s2-{tag}"
+        (s2_root / "etc").mkdir(parents=True)
+        (s2_root / "etc" / "nftables.conf").write_text(prior_conf, encoding="utf-8")
+
+        sim = _create_stateful_nft_systemd_sim(
+            tmp_path / f"s2-sim-{tag}",
+            host_root=s2_root,
+            initial_tables=[*docker_and_tailscale, "inet secure_home_host"],
+            nftables_active=True,
+            nftables_enabled=prior_enabled,
+        )
+        snap = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+                f'create_remote_access_rollback_snapshot "{s2_root}" 1 0',
+            ],
+            env={
+                **os.environ,
+                "SECURE_HOME_TEST_SNAPSHOT_NFT_STATE": "1",
+                "SYSTEMCTL_BIN": str(sim["systemctl"]),
+                "NFT_BIN": str(sim["nft"]),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert snap.returncode == 0, snap.stderr
+        rb_dir = Path(snap.stdout.strip())
+        rb_script = rb_dir / "restore-remote-access.sh"
+        # A3: rollback script explicitly documents keeping table-scoped drop-in in place
+        assert "10-secure-home-table-scoped.conf" in rb_script.read_text(encoding="utf-8")
+
+        (s2_root / "etc" / "nftables.conf").write_text("# mutated\n", encoding="utf-8")
+        sim["nft_log"].write_text("", encoding="utf-8")
+        sim["sc_log"].write_text("", encoding="utf-8")
+
+        run_rb = subprocess.run(
+            ["bash", str(rb_script)],
+            env={
+                **os.environ,
+                "SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE": "1",
+                "SYSTEMCTL_BIN": str(sim["systemctl"]),
+                "NFT_BIN": str(sim["nft"]),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run_rb.returncode == 0, run_rb.stderr
+        sc_calls = sim["sc_log"].read_text(encoding="utf-8")
+        assert "stop nftables.service" not in sc_calls
+        assert "disable --now nftables.service" not in sc_calls
+
+        status_obj = json.loads((rb_dir / "rollback-status.json").read_text(encoding="utf-8"))
+        tables_after = json.loads(sim["tables_file"].read_text(encoding="utf-8"))
+        if expect_warn_substr:
+            assert status_obj["nftables_live_action"] == "skipped_global_flush_reload"
+            assert expect_warn_substr in status_obj.get("nftables_warning", "")
+            assert "-f " not in sim["nft_log"].read_text(encoding="utf-8")
+            assert tables_after == docker_and_tailscale
+        else:
+            assert status_obj["nftables_live_action"] == "reloaded_prior_active_ruleset"
+            assert tables_after == [*docker_and_tailscale, "inet prior_safe"]
+
+        if not prior_enabled:
+            assert "disable nftables.service" in sc_calls
+            units_after = json.loads(sim["units_file"].read_text(encoding="utf-8"))
+            assert units_after["nftables.service"]["enabled"] is False
+
+    # --- A1: verify-host-readiness.sh validates provenance lan_iface & enforces --stage match ---
+    a1_root, a1_env = _build_compliant_readiness_fixture(tmp_path / "a1-ready")
+    a1_prov = a1_root / "opt" / "secure-home" / "provenance.json"
+    a1_orig_prov = a1_prov.read_bytes()
+
+    # Mismatched --stage stage-a against a full-stage provenance MUST FAIL!
+    stage_mismatch = _run_bash(
+        DEPLOY_PI / "verify-host-readiness.sh",
+        "--root",
+        str(a1_root),
+        "--fixture-env",
+        str(a1_env),
+        "--stage",
+        "stage-a",
+    )
+    assert stage_mismatch.returncode == 1
+    assert "STAGE_MISMATCH" in stage_mismatch.stdout
+
+    # Traversal lan_iface in provenance.json MUST FAIL without traversing /sys/class/net!
+    bad_prov_obj = json.loads(a1_orig_prov.decode("utf-8"))
+    bad_prov_obj["lan_iface"] = "../../etc/passwd"
+    a1_prov.write_text(json.dumps(bad_prov_obj, indent=2) + "\n", encoding="utf-8")
+    bad_iface_ready = _run_bash(
+        DEPLOY_PI / "verify-host-readiness.sh",
+        "--root",
+        str(a1_root),
+        "--fixture-env",
+        str(a1_env),
+    )
+    assert bad_iface_ready.returncode == 1
+    assert "BAD_LAN_IFACE" in bad_iface_ready.stdout
+    assert "Invalid lan_iface recorded" in bad_iface_ready.stdout
+    a1_prov.write_bytes(a1_orig_prov)
+
+    # --- A2: Rollback restores prior provenance.json so phase1->phase2 abort stays phase1 ---
+    a2_root = _seed_staging_root(tmp_path / "a2-prov-rb", operator="piop")
+    p1_ok = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--stage",
+        "stage-a",
+        "--root",
+        str(a2_root),
+        "--lan-subnet",
+        "198.51.100.0/24",
+        "--ha-firewall-phase",
+        "phase1",
+    )
+    assert p1_ok.returncode == 0, p1_ok.stdout + p1_ok.stderr
+    p1_prov_bytes = (a2_root / "opt" / "secure-home" / "provenance.json").read_bytes()
+    p1_nft_bytes = (a2_root / "etc" / "nftables.conf").read_bytes()
+
+    # Snapshot prior phase1 state, apply phase2 (mutating both nftables.conf and provenance.json),
+    # then invoke post-disable verification failure rollback -> BOTH must revert to phase1!
+    sim_a2 = _create_stateful_nft_systemd_sim(
+        tmp_path / "a2-sim",
+        host_root=a2_root,
+        initial_tables=[*docker_and_tailscale, "inet secure_home_host"],
+        nftables_active=True,
+        nftables_enabled=True,
+        rollback_timer_active=True,
+    )
+    snap_a2 = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'create_remote_access_rollback_snapshot "{a2_root}" 1 0',
+        ],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_SNAPSHOT_NFT_STATE": "1",
+            "SYSTEMCTL_BIN": str(sim_a2["systemctl"]),
+            "NFT_BIN": str(sim_a2["nft"]),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert snap_a2.returncode == 0, snap_a2.stderr
+    rb_a2_dir = Path(snap_a2.stdout.strip())
+
+    # Simulate Phase 6 writing phase2 to both /etc/nftables.conf & /opt/secure-home/provenance.json
+    p2_write = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--stage",
+        "stage-a",
+        "--root",
+        str(a2_root),
+        "--lan-subnet",
+        "198.51.100.0/24",
+        "--ha-firewall-phase",
+        "phase2",
+    )
+    assert p2_write.returncode == 0, p2_write.stdout + p2_write.stderr
+    assert (
+        json.loads(
+            (a2_root / "opt" / "secure-home" / "provenance.json").read_text(encoding="utf-8")
+        )["ha_firewall_phase"]
+        == "phase2"
+    )
+
+    # Now live post-disable verification fails -> rollback executes
+    rb_a2 = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'handle_post_disable_verification_failure "{a2_root}" 1 "{rb_a2_dir}" '
+            f'"{rb_a2_dir / "restore-remote-access.sh"}" 1',
+        ],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE": "1",
+            "SYSTEMCTL_BIN": str(sim_a2["systemctl"]),
+            "NFT_BIN": str(sim_a2["nft"]),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rb_a2.returncode == 0, rb_a2.stderr
+    assert (a2_root / "etc" / "nftables.conf").read_bytes() == p1_nft_bytes
+    assert (a2_root / "opt" / "secure-home" / "provenance.json").read_bytes() == p1_prov_bytes
+    a2_status = json.loads((rb_a2_dir / "rollback-status.json").read_text(encoding="utf-8"))
+    assert a2_status["provenance_action"] == "restored_original"
+
+    # Subsequent repeat --apply without --ha-firewall-phase preserves phase1 (NOT stale phase2!)
+    repeat_a2 = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--root",
+        str(a2_root),
+        "--lan-subnet",
+        "198.51.100.0/24",
+    )
+    assert repeat_a2.returncode == 0, repeat_a2.stdout + repeat_a2.stderr
+    assert "Preserving recorded ha_firewall_phase='phase1'" in repeat_a2.stdout
+    assert (a2_root / "etc" / "nftables.conf").read_bytes() == p1_nft_bytes
