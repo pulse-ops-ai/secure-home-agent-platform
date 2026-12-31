@@ -197,6 +197,8 @@ enabled_features: set[str] = set()
 prov_obj = None
 active_stage = expected_stage_cli or "full"
 recorded_ha_phase = "none"
+prov_ha_phase_valid = True
+iface_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$")
 if prov_err:
     results.append(
         {
@@ -220,29 +222,111 @@ elif not prov_path.is_file():
 else:
     try:
         prov_obj = json.loads(prov_path.read_text(encoding="utf-8"))
-        for feat in prov_obj.get("enabled_features") or []:
-            if isinstance(feat, str):
-                enabled_features.add(feat)
-        prov_stage = prov_obj.get("stage", "full")
-        prov_ha_phase = prov_obj.get("ha_firewall_phase", "none")
-        if prov_stage in ("stage-a", "full") and not expected_stage_cli:
-            active_stage = prov_stage
-        if prov_ha_phase in ("none", "phase1", "phase2"):
-            recorded_ha_phase = prov_ha_phase
+        if not isinstance(prov_obj, dict):
+            raise ValueError("DAMAGED_PROVENANCE: provenance.json root must be a JSON object")
+
+        raw_features = prov_obj.get("enabled_features")
+        if raw_features is not None and isinstance(raw_features, list):
+            for feat in raw_features:
+                if isinstance(feat, str):
+                    enabled_features.add(feat)
+
+        files_list = prov_obj.get("files")
+        files_valid = (
+            isinstance(files_list, list)
+            and len(files_list) > 0
+            and all(isinstance(item, dict) and isinstance(item.get("id"), str) for item in files_list)
+        )
+        file_ids = {item["id"] for item in files_list} if files_valid else set()
+
+        has_stage = "stage" in prov_obj
+        has_ha_phase = "ha_firewall_phase" in prov_obj
+        applied_at = prov_obj.get("applied_at_utc") or prov_obj.get("generated_at_utc")
+        is_legacy_full = (
+            not has_stage
+            and not has_ha_phase
+            and prov_obj.get("schema_version") == "1.0.0"
+            and prov_obj.get("status") in (None, "COMPLETE")
+            and files_valid
+            and isinstance(applied_at, str)
+            and bool(applied_at.strip())
+            and {"tmpfiles-secure-home", "systemd-secrets-mount"}.issubset(file_ids)
+        )
 
         prov_issues = []
         if prov_obj.get("schema_version") != "1.0.0":
-            prov_issues.append(f"unexpected schema_version={prov_obj.get('schema_version')!r}")
+            prov_issues.append(f"DAMAGED_PROVENANCE: unexpected schema_version={prov_obj.get('schema_version')!r}")
         if prov_obj.get("status") not in (None, "COMPLETE"):
-            prov_issues.append(f"non-complete provenance status={prov_obj.get('status')!r}")
-        if prov_stage not in ("stage-a", "full"):
-            prov_issues.append(f"invalid recorded stage={prov_stage!r}")
-        elif expected_stage_cli and prov_stage != expected_stage_cli:
+            prov_issues.append(f"DAMAGED_PROVENANCE: non-complete provenance status={prov_obj.get('status')!r}")
+        if not files_valid:
+            prov_issues.append("DAMAGED_PROVENANCE: missing or invalid files list")
+
+        if is_legacy_full:
+            prov_stage = "full"
+            prov_ha_phase = "none"
+        else:
+            if has_stage:
+                prov_stage = prov_obj["stage"]
+            else:
+                prov_stage = None
+            if has_ha_phase:
+                prov_ha_phase = prov_obj["ha_firewall_phase"]
+            else:
+                prov_ha_phase = None
+
+        if isinstance(prov_stage, str) and prov_stage in ("stage-a", "full"):
+            if not expected_stage_cli:
+                active_stage = prov_stage
+            elif prov_stage != expected_stage_cli:
+                prov_issues.append(
+                    f"stage mismatch (expected={expected_stage_cli} recorded={prov_stage})"
+                )
+        else:
+            if not expected_stage_cli:
+                active_stage = "invalid"
+            prov_issues.append(f"INVALID_STAGE: invalid or missing recorded stage={prov_stage!r}")
+
+        if isinstance(prov_ha_phase, str) and prov_ha_phase in ("none", "phase1", "phase2"):
+            recorded_ha_phase = prov_ha_phase
+        else:
+            recorded_ha_phase = "invalid"
+            prov_ha_phase_valid = False
             prov_issues.append(
-                f"stage mismatch (expected={expected_stage_cli} recorded={prov_stage})"
+                f"INVALID_HA_FIREWALL_PHASE: invalid or missing recorded ha_firewall_phase={prov_ha_phase!r}"
             )
-        if prov_ha_phase not in ("none", "phase1", "phase2"):
-            prov_issues.append(f"invalid recorded ha_firewall_phase={prov_ha_phase!r}")
+
+        valid_li = ""
+        if "lan_iface" in prov_obj:
+            raw_li = prov_obj["lan_iface"]
+            if isinstance(raw_li, str) and raw_li != "lo" and iface_re.fullmatch(raw_li):
+                valid_li = raw_li
+            else:
+                prov_issues.append(f"INVALID_PROVENANCE_INTERFACE: invalid recorded lan_iface={raw_li!r}")
+        valid_ti = ""
+        if "tailscale_iface" in prov_obj:
+            raw_ti = prov_obj["tailscale_iface"]
+            if isinstance(raw_ti, str) and raw_ti != "lo" and iface_re.fullmatch(raw_ti):
+                valid_ti = raw_ti
+            else:
+                prov_issues.append(f"INVALID_PROVENANCE_INTERFACE: invalid recorded tailscale_iface={raw_ti!r}")
+        if valid_li and valid_ti and valid_li == valid_ti:
+            prov_issues.append(
+                f"INVALID_PROVENANCE_INTERFACE: recorded lan_iface and tailscale_iface are identical ({valid_li!r})"
+            )
+
+        if files_valid:
+            for item in files_list:
+                if item.get("id") == "nftables-home-pi" and "ha_firewall_phase" in item:
+                    f_hp = item["ha_firewall_phase"]
+                    if not isinstance(f_hp, str) or f_hp not in ("none", "phase1", "phase2"):
+                        prov_issues.append(
+                            f"INVALID_HA_FIREWALL_PHASE: invalid nftables-home-pi ha_firewall_phase={f_hp!r}"
+                        )
+                    elif prov_ha_phase_valid and f_hp != recorded_ha_phase:
+                        prov_issues.append(
+                            f"INVALID_HA_FIREWALL_PHASE: conflicting top-level ({recorded_ha_phase}) vs nftables-home-pi ({f_hp}) ha_firewall_phase"
+                        )
+
         if prov_obj.get("manifest_sha256") != manifest_sha256:
             prov_issues.append(
                 f"manifest_sha256 mismatch (host={str(prov_obj.get('manifest_sha256', ''))[:12]}.. "
@@ -273,17 +357,22 @@ else:
                     ),
                 }
             )
-        for item in prov_obj.get("files", []):
-            if isinstance(item, dict) and "id" in item:
-                prov_by_id[item["id"]] = item
+        if isinstance(files_list, list):
+            for item in files_list:
+                if isinstance(item, dict) and "id" in item:
+                    prov_by_id[item["id"]] = item
     except Exception as exc:
+        if not expected_stage_cli:
+            active_stage = "invalid"
+        recorded_ha_phase = "invalid"
+        prov_ha_phase_valid = False
         results.append(
             {
                 "kind": "provenance",
                 "id": "provenance",
                 "path": "/opt/secure-home/provenance.json",
                 "status": "DRIFTED",
-                "detail": f"invalid JSON: {exc}",
+                "detail": f"DAMAGED_PROVENANCE: invalid JSON: {exc}",
             }
         )
 
@@ -477,7 +566,13 @@ for entry in manifest.get("managed_files", []):
                     ln for ln in raw_bytes.decode("utf-8", errors="replace").splitlines()
                     if not ln.lstrip().startswith("#")
                 )
-                if file_phase == "none":
+                if not prov_ha_phase_valid:
+                    issues.append(f"INVALID_HA_FIREWALL_PHASE: top-level provenance ha_firewall_phase is invalid")
+                elif "ha_firewall_phase" in pentry and file_phase != recorded_ha_phase:
+                    issues.append(
+                        f"INVALID_HA_FIREWALL_PHASE: nftables-home-pi ha_firewall_phase={file_phase!r} conflicts with top-level {recorded_ha_phase!r}"
+                    )
+                elif file_phase == "none":
                     if re.search(r"\bdport\s+(8123|5353|1900)\b|\bdport\s*\{\s*5353\s*,\s*1900\s*\}", nft_active):
                         issues.append("ha_firewall_phase=none forbids active HA ports (8123/5353/1900)")
                 elif file_phase == "phase1":
@@ -495,7 +590,7 @@ for entry in manifest.get("managed_files", []):
                         if not re.search(pat, nft_active):
                             issues.append(f"ha_firewall_phase=phase2 missing {label}")
                 else:
-                    issues.append(f"invalid ha_firewall_phase={file_phase!r}")
+                    issues.append(f"INVALID_HA_FIREWALL_PHASE: invalid ha_firewall_phase={file_phase!r}")
 
     if issues:
         results.append(

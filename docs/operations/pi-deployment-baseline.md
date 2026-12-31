@@ -927,6 +927,15 @@ bash scripts/scan-secrets.sh
 sudo bash deploy/pi/verify-host-readiness.sh
 sudo bash deploy/pi/check-drift.sh
 
+# Assert an expected HA firewall phase against provenance.json, /etc/nftables.conf,
+# AND the live kernel `table inet secure_home_host` (plus strict Phase 1 onboarding readiness):
+sudo bash deploy/pi/verify-host-readiness.sh \
+  --stage stage-a \
+  --expected-ha-firewall-phase phase1 \
+  --require-onboarding-ready
+# Note: live kernel verification complements — never replaces — a separate external
+# LAN/Tailscale reachability check from an operator workstation.
+
 # Verify kernel memory cgroup controller, ARM64 userspace, and Docker platform alignment
 grep -qw memory /sys/fs/cgroup/cgroup.controllers && echo "memory cgroup OK"
 uname -m && dpkg --print-architecture && docker info --format '{{.Architecture}}'
@@ -983,7 +992,9 @@ sudo systemctl daemon-reload
 
 | Symptom | Likely cause | Remediation |
 |---|---|---|
-| `verify-host-readiness.sh` warns about `nftables` or `sshd -T` | Script ran without `sudo` (unprivileged user cannot read kernel netfilter tables or run `sshd -T`) | Re-run read-only with `sudo bash deploy/pi/verify-host-readiness.sh` |
+| `verify-host-readiness.sh` fails with `LIVE_INSPECTION_UNAVAILABLE` or warns about `sshd -T` | Script ran without `sudo` (unprivileged user cannot read kernel netfilter tables or run `sshd -T`; live kernel firewall verification fails closed rather than silently passing) | Re-run read-only with `sudo bash deploy/pi/verify-host-readiness.sh` (pass `--expected-ha-firewall-phase <none\|phase1\|phase2>` or `--require-onboarding-ready` when asserting a specific HA firewall phase) |
+| `prepare-host.sh` exits `2` with `DAMAGED_PROVENANCE`, `INCOMPLETE_PROVENANCE`, `INVALID_STAGE`, or `INVALID_HA_FIREWALL_PHASE` | `/opt/secure-home/provenance.json` is damaged/invalid or `provenance.incomplete.json` remains from an interrupted or rolled-back run; script refused with zero host mutation rather than guessing `stage=full` | Inspect `/var/lib/secure-home/rollback/LATEST` (including `rollback-status.json` `restored`/`outcome`/`nftables_verified`/`errors`), verify current host state, and either restore from rollback or re-establish intent explicitly with `sudo bash deploy/pi/prepare-host.sh --apply --stage <stage-a\|full> --ha-firewall-phase <none\|phase1\|phase2> --confirm-provenance-recovery ...` |
+| `restore-remote-access.sh` exits nonzero with `restored: false` (`outcome: "partial"` or `"failed"`) | Live kernel `table inet secure_home_host` restoration, post-restore verification, or `sshd` reload failed; errors are recorded in `<rollback-dir>/rollback-status.json` | Inspect `<rollback-dir>/rollback-status.json` `errors`, verify live rules via `sudo nft list table inet secure_home_host` and `sudo nft list tables` (confirming Docker/Tailscale tables remain intact), fix `/etc/nftables.conf`, and reload cleanly |
 | `docker.service` fails to start after installing `/etc/docker/daemon.json` | Malformed JSON or conflicting `storage-driver` override on Docker 29 `overlayfs` | Run `python3 -m json.tool /etc/docker/daemon.json` and `journalctl -u docker -n 50 --no-pager`; ensure `storage-driver` is not forced to legacy `overlay2` |
 | Remote SSH stops responding after applying `nftables` | `LAN_SUBNET` placeholder (`192.0.2.0/24`) was not replaced or wrong interface name | Wait 120 seconds for the `nft-rollback` timer (or use local console), check `ip -br link` and `ip -br addr`, update `LAN_SUBNET` in `/etc/nftables.conf`, re-run `nft -c -f` |
 | Local name lookups hang during WAN-down drill | Local service pointed at a `.ts.net` MagicDNS name or external DNS | Switch local Path B endpoints to Docker Compose internal DNS (`household-openfga`) or static LAN RFC 1918 IP / `/etc/hosts` `.home.arpa` entry |
