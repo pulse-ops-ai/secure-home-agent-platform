@@ -1,8 +1,9 @@
 # ADR-0028: Manage Home Assistant Container lifecycle on `home-agent-pi` under a two-stage governance boundary
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-28
-- **Deciders:** @mikegtech (repository owner) — acceptance is a separate human act
+- **Accepted:** 2026-12-31
+- **Deciders:** @mikegtech (repository owner)
 - **Scope:** Runtime packaging choice (Debian 13 + Docker Compose vs. Home Assistant OS), narrow governance distinction between version-controlled Home Assistant Container deployment descriptors (including optional local-first voice processing under `profiles: [voice-local]`) and non-Git household runtime state, two-stage authorization boundary (Stage A standalone Home Assistant Container + local Voice Preview Edition Assist pipeline vs. Stage B Secure Home control-plane read-only integration), host/filesystem/network/privilege/radio/voice isolation contracts, and backup/upgrade/recovery invariants across [`deploy/`](../../deploy/README.md) and [`docs/operations/`](../operations/INDEX.md)
 - **Decides:** Home Assistant Container installation, hosting, optional local-first voice processing (`voice-local` Compose profile), and lifecycle governance on the Raspberry Pi 5 control-plane host
 - **Closes:** no unresolved decision
