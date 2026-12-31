@@ -278,8 +278,9 @@ create_remote_access_rollback_snapshot() {
     : > "${rollback_dir}/provenance.json.absent"
   fi
 
-  # Snapshot prior live nftables.service state & kernel ruleset (never wipe live
-  # Docker chains on rollback if nftables.service was previously inactive!)
+  # Snapshot prior live nftables.service state, full kernel ruleset (forensics),
+  # and exact prior `table inet secure_home_host` definition (or verified absence).
+  # Never assume absence if `nft` inspection fails unexpectedly!
   local systemctl_cmd="${SYSTEMCTL_BIN:-systemctl}"
   local nft_cmd="${NFT_BIN:-nft}"
   if [ "$staging_mode" -eq 0 ] || [ "${SECURE_HOME_TEST_SNAPSHOT_NFT_STATE:-0}" = "1" ]; then
@@ -292,7 +293,57 @@ create_remote_access_rollback_snapshot() {
       fi
     fi
     if command -v "$nft_cmd" >/dev/null 2>&1; then
-      "$nft_cmd" list ruleset > "${rollback_dir}/nftables.ruleset.orig" 2>/dev/null || true
+      if "$nft_cmd" list ruleset > "${rollback_dir}/nftables.ruleset.orig" 2>/dev/null; then
+        chmod 0600 "${rollback_dir}/nftables.ruleset.orig"
+      else
+        rm -f "${rollback_dir}/nftables.ruleset.orig"
+      fi
+
+      local tbl_tmp="${rollback_dir}/.prior-table.tmp"
+      local tbl_err="${rollback_dir}/.prior-table.err"
+      local tbl_rc=0
+      "$nft_cmd" list table inet secure_home_host > "$tbl_tmp" 2> "$tbl_err" || tbl_rc=$?
+      if [ "$tbl_rc" -eq 0 ]; then
+        if [ -s "$tbl_tmp" ] && grep -qE '^[[:space:]]*table[[:space:]]+inet[[:space:]]+secure_home_host\b' "$tbl_tmp"; then
+          mv -f "$tbl_tmp" "${rollback_dir}/prior-secure-home-table.nft"
+          chmod 0600 "${rollback_dir}/prior-secure-home-table.nft"
+          : > "${rollback_dir}/prior-secure-home-table.existed"
+        else
+          rm -f "$tbl_tmp"
+          printf 'nft list table inet secure_home_host exited 0 without a valid table definition\n' \
+            > "${rollback_dir}/prior-secure-home-table.inspect_error"
+          chmod 0600 "${rollback_dir}/prior-secure-home-table.inspect_error"
+        fi
+        rm -f "$tbl_err"
+      else
+        rm -f "$tbl_tmp"
+        local tables_tmp="${rollback_dir}/.prior-tables.tmp"
+        local tables_err="${rollback_dir}/.prior-tables.err"
+        local tables_rc=0
+        "$nft_cmd" list tables > "$tables_tmp" 2> "$tables_err" || tables_rc=$?
+        if [ "$tables_rc" -eq 0 ]; then
+          if grep -qxE 'table[[:space:]]+inet[[:space:]]+secure_home_host' "$tables_tmp"; then
+            {
+              printf 'nft list table inet secure_home_host failed (rc=%s) while table was listed in nft list tables: ' "$tbl_rc"
+              cat "$tbl_err"
+            } > "${rollback_dir}/prior-secure-home-table.inspect_error"
+            chmod 0600 "${rollback_dir}/prior-secure-home-table.inspect_error"
+          else
+            : > "${rollback_dir}/prior-secure-home-table.absent"
+          fi
+        else
+          {
+            printf 'nft inspection failed (list table rc=%s, list tables rc=%s): ' "$tbl_rc" "$tables_rc"
+            cat "$tables_err" "$tbl_err"
+          } > "${rollback_dir}/prior-secure-home-table.inspect_error"
+          chmod 0600 "${rollback_dir}/prior-secure-home-table.inspect_error"
+        fi
+        rm -f "$tbl_err" "$tables_tmp" "$tables_err"
+      fi
+      if [ -f "${rollback_dir}/prior-secure-home-table.inspect_error" ] && [ "$staging_mode" -eq 0 ]; then
+        log_err "Refusing to mutate live firewall: prior nftables state inspection failed ($(tr '\n' ' ' < "${rollback_dir}/prior-secure-home-table.inspect_error"))"
+        return 1
+      fi
     fi
   fi
 
@@ -417,84 +468,482 @@ fi
 
 nft_action="untouched"
 sshd_action="untouched"
+sshd_live_action="not_applicable"
 prov_action="untouched"
+nft_live_action="skipped_staging"
+nft_verified=0
+nft_warning=""
+overall_rc=0
+ERRORS=()
+
+record_error() {{
+  local msg="$1"
+  ERRORS+=("$msg")
+  overall_rc=1
+  printf '  [ERROR]   %s\\n' "$msg" >&2
+}}
 
 # 1. Restore persistent /etc/nftables.conf
 #    Note: /etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf
 #    is intentionally left in place on rollback so Debian's default
 #    ExecStop=/usr/sbin/nft flush ruleset is never re-exposed.
 if [ -f "${{ROLLBACK_DIR}}/nftables.conf.orig" ]; then
-  mkdir -p "$(dirname "$NFT_PATH")"
-  tmp_nft="$(mktemp "$(dirname "$NFT_PATH")/.nft-restore.XXXXXX")"
-  cp "${{ROLLBACK_DIR}}/nftables.conf.orig" "$tmp_nft"
-  orig_mode="$(cat "${{ROLLBACK_DIR}}/nftables.conf.mode" 2>/dev/null || echo 0640)"
-  chmod "$orig_mode" "$tmp_nft"
-  mv -f "$tmp_nft" "$NFT_PATH"
-  nft_action="restored_original"
+  if mkdir -p "$(dirname "$NFT_PATH")"; then
+    tmp_nft=""
+    if tmp_nft="$(mktemp "$(dirname "$NFT_PATH")/.nft-restore.XXXXXX")"; then
+      orig_mode="$(cat "${{ROLLBACK_DIR}}/nftables.conf.mode" 2>/dev/null || echo 0640)"
+      if cp "${{ROLLBACK_DIR}}/nftables.conf.orig" "$tmp_nft" \
+         && chmod "$orig_mode" "$tmp_nft" \
+         && mv -f "$tmp_nft" "$NFT_PATH"; then
+        nft_action="restored_original"
+      else
+        rm -f "$tmp_nft"
+        nft_action="failed"
+        record_error "Failed to restore persistent ${{NFT_PATH}} from rollback snapshot"
+      fi
+    else
+      nft_action="failed"
+      record_error "Failed to create temporary file to restore ${{NFT_PATH}}"
+    fi
+  else
+    nft_action="failed"
+    record_error "Failed to create parent directory for ${{NFT_PATH}}"
+  fi
 elif [ -f "${{ROLLBACK_DIR}}/nftables.conf.absent" ]; then
-  rm -f "$NFT_PATH"
-  nft_action="removed_new"
+  if rm -f "$NFT_PATH"; then
+    nft_action="removed_new"
+  else
+    nft_action="failed"
+    record_error "Failed to remove newly created ${{NFT_PATH}}"
+  fi
 fi
 
-# 2. Restore live nftables kernel state (live host only; or unit-test stub harness)
-#    CRITICAL SAFETY INVARIANTS (Finding B):
+# 2. Restore and verify live nftables kernel state (live host only; or unit-test harness)
+#    CRITICAL SAFETY INVARIANTS:
 #    - NEVER call `systemctl stop nftables.service` or `systemctl disable --now nftables.service`:
 #      Debian's default nftables.service ExecStop runs `/usr/sbin/nft flush ruleset`, which
 #      wipes Docker (ip filter/nat, ip6 filter) and Tailscale (inet tailscale) tables!
-#    - Always delete strictly our isolated `inet secure_home_host` table.
-#    - Before running `nft -f "$NFT_PATH"` for a previously-active ruleset, collapse
-#      backslash line continuations and inspect "$NFT_PATH"; REFUSE reload if it
-#      contains a global `flush ruleset` OR an `include` directive!
+#    - NEVER silently swallow nftables validation, load, delete, or verification failures!
+#    - Preserve Docker, Tailscale, and unrelated firewall tables at all times.
 NFT_CMD="${{NFT_BIN:-nft}}"
 SYSTEMCTL_CMD="${{SYSTEMCTL_BIN:-systemctl}}"
-nft_live_action="skipped_staging"
-nft_warning=""
+SSHD_CMD="${{SSHD_BIN:-sshd}}"
+
+verify_secure_home_table_absent() {{
+  local list_out="" list_err="" list_rc=0
+  local err_f=""
+  err_f="$(mktemp "${{ROLLBACK_DIR}}/.nft-verify.XXXXXX")"
+  list_out="$("$NFT_CMD" list tables 2>"$err_f")" || list_rc=$?
+  list_err="$(tr '\\n' ' ' < "$err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+  rm -f "$err_f"
+  if [ "$list_rc" -ne 0 ]; then
+    record_error "Post-rollback verification 'nft list tables' failed (rc=${{list_rc}}): ${{list_err:-unknown error}}"
+    return 1
+  fi
+  if printf '%s\\n' "$list_out" | grep -qxE 'table[[:space:]]+inet[[:space:]]+secure_home_host'; then
+    record_error "Post-rollback verification failed: table inet secure_home_host is still present in live kernel"
+    return 1
+  fi
+  return 0
+}}
+
+delete_secure_home_table_if_present() {{
+  local list_out="" list_err="" list_rc=0
+  local err_f=""
+  err_f="$(mktemp "${{ROLLBACK_DIR}}/.nft-list.XXXXXX")"
+  list_out="$("$NFT_CMD" list tables 2>"$err_f")" || list_rc=$?
+  list_err="$(tr '\\n' ' ' < "$err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+  rm -f "$err_f"
+  if [ "$list_rc" -ne 0 ]; then
+    record_error "Live nftables inspection 'nft list tables' failed before delete (rc=${{list_rc}}): ${{list_err:-unknown error}}"
+    return 1
+  fi
+  if printf '%s\\n' "$list_out" | grep -qxE 'table[[:space:]]+inet[[:space:]]+secure_home_host'; then
+    local del_rc=0 del_err=""
+    err_f="$(mktemp "${{ROLLBACK_DIR}}/.nft-del.XXXXXX")"
+    "$NFT_CMD" delete table inet secure_home_host 2>"$err_f" || del_rc=$?
+    del_err="$(tr '\\n' ' ' < "$err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+    rm -f "$err_f"
+    if [ "$del_rc" -ne 0 ]; then
+      record_error "Failed to delete live table inet secure_home_host (rc=${{del_rc}}): ${{del_err:-unknown error}}"
+      return 1
+    fi
+  fi
+  return 0
+}}
+
 if [ "$STAGING_MODE" = "0" ] || [ "${{SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE:-0}}" = "1" ]; then
-  if command -v "$NFT_CMD" >/dev/null 2>&1; then
-    "$NFT_CMD" delete table inet secure_home_host 2>/dev/null || true
-    if [ -f "${{ROLLBACK_DIR}}/nftables.service.was_active" ] && [ "$nft_action" = "restored_original" ] && [ -s "$NFT_PATH" ]; then
-      unsafe_reload_reason=""
-      unsafe_reload_reason="$(python3 - "$NFT_PATH" <<'PY_FLUSH'
+  if ! command -v "$NFT_CMD" >/dev/null 2>&1; then
+    nft_live_action="failed_nft_unavailable"
+    nft_verified=0
+    record_error "nft binary '${{NFT_CMD}}' is unavailable; cannot restore or verify live kernel firewall state"
+  elif [ -f "${{ROLLBACK_DIR}}/prior-secure-home-table.inspect_error" ]; then
+    inspect_msg="$(tr '\\n' ' ' < "${{ROLLBACK_DIR}}/prior-secure-home-table.inspect_error" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+    nft_live_action="failed_unknown_prior_state"
+    nft_verified=0
+    record_error "Prior live table inet secure_home_host state could not be snapshotted before apply (${{inspect_msg}}); refusing to report restored"
+  elif [ -f "${{ROLLBACK_DIR}}/prior-secure-home-table.existed" ]; then
+    # Case 1: Prior managed `table inet secure_home_host` existed -> atomic table-scoped restore + live verification
+    prior_tbl="${{ROLLBACK_DIR}}/prior-secure-home-table.nft"
+    if [ ! -s "$prior_tbl" ]; then
+      nft_live_action="failed_prior_secure_home_table_restore"
+      nft_verified=0
+      record_error "Prior table marker existed, but ${{prior_tbl}} is missing or empty"
+    else
+      snap_unsafe=""
+      snap_rc=0
+      snap_err_f="$(mktemp "${{ROLLBACK_DIR}}/.snap-inspect.XXXXXX")"
+      snap_unsafe="$(python3 - "$prior_tbl" 2>"$snap_err_f" <<'PY_SNAP_SAFE'
 import re, sys
 from pathlib import Path
-raw_text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-# Collapse backslash line continuations before stripping comments so
-# multi-line `flush \\` + newline + `ruleset` cannot evade inspection.
-collapsed = re.sub(r"\\\\\\r?\\n", " ", raw_text)
-for raw in collapsed.splitlines():
-    line = raw.split("#", 1)[0].strip()
-    if not line:
-        continue
+
+def sanitize_nft_lines(raw_text: str) -> list[str]:
+    collapsed = re.sub(r"\\\\\\r?\\n", " ", raw_text)
+    cleaned: list[str] = []
+    for raw in collapsed.splitlines():
+        out: list[str] = []
+        in_quote = False
+        esc = False
+        for ch in raw:
+            if in_quote:
+                if esc:
+                    esc = False
+                elif ch == "\\\\":
+                    esc = True
+                elif ch == '"':
+                    in_quote = False
+                    out.append('"')
+                continue
+            if ch == "#":
+                break
+            if ch == '"':
+                in_quote = True
+                out.append('"')
+                continue
+            out.append(ch)
+        line = "".join(out).strip()
+        if line:
+            cleaned.append(line)
+    return cleaned
+
+try:
+    raw_text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+except OSError as exc:
+    print(f"cannot read snapshot: {{exc}}", file=sys.stderr)
+    sys.exit(2)
+
+for line in sanitize_nft_lines(raw_text):
     if re.search(r"\\bflush\\s+ruleset\\b", line):
         print("flush_ruleset")
         sys.exit(0)
     if re.search(r"(?:^|;)\\s*include\\b", line):
         print("include_directive")
         sys.exit(0)
-sys.exit(1)
-PY_FLUSH
-)" || true
-      if [ -n "$unsafe_reload_reason" ]; then
-        nft_live_action="skipped_global_flush_reload"
-        if [ "$unsafe_reload_reason" = "include_directive" ]; then
-          nft_warning="Prior /etc/nftables.conf contains an 'include' directive that could transitively execute global 'flush ruleset'; skipped 'nft -f' reload to preserve Docker/Tailscale tables and deleted only inet secure_home_host."
-        else
-          nft_warning="Prior /etc/nftables.conf contains global 'flush ruleset'; skipped 'nft -f' reload to preserve Docker/Tailscale tables and deleted only inet secure_home_host."
-        fi
-        printf '  [WARN]    %s\\n' "$nft_warning" >&2
+sys.exit(0)
+PY_SNAP_SAFE
+)" || snap_rc=$?
+      snap_err_msg="$(tr '\\n' ' ' < "$snap_err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+      rm -f "$snap_err_f"
+      if [ "$snap_rc" -ne 0 ]; then
+        nft_live_action="failed_prior_secure_home_table_restore"
+        nft_verified=0
+        record_error "Failed to inspect prior-secure-home-table.nft (rc=${{snap_rc}}): ${{snap_err_msg:-unknown error}}"
+      elif [ -n "$snap_unsafe" ]; then
+        nft_live_action="failed_prior_secure_home_table_restore"
+        nft_verified=0
+        record_error "Refusing unsafe prior-secure-home-table.nft containing ${{snap_unsafe}}"
       else
-        "$NFT_CMD" -f "$NFT_PATH" || true
-        nft_live_action="reloaded_prior_active_ruleset"
+        bundle_f="$(mktemp "${{ROLLBACK_DIR}}/.restore-table.XXXXXX")"
+        chmod 0600 "$bundle_f"
+        {{
+          printf 'table inet secure_home_host\\n'
+          printf 'delete table inet secure_home_host\\n'
+          cat "$prior_tbl"
+        }} > "$bundle_f"
+        err_f="$(mktemp "${{ROLLBACK_DIR}}/.nft-err.XXXXXX")"
+        chk_rc=0
+        "$NFT_CMD" -c -f "$bundle_f" 2>"$err_f" || chk_rc=$?
+        if [ "$chk_rc" -ne 0 ]; then
+          chk_err="$(tr '\\n' ' ' < "$err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+          nft_live_action="failed_prior_secure_home_table_restore"
+          nft_verified=0
+          record_error "Atomic restore validation 'nft -c -f' failed for prior table inet secure_home_host (rc=${{chk_rc}}): ${{chk_err:-unknown error}}"
+        else
+          load_rc=0
+          "$NFT_CMD" -f "$bundle_f" 2>"$err_f" || load_rc=$?
+          if [ "$load_rc" -ne 0 ]; then
+            load_err="$(tr '\\n' ' ' < "$err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+            nft_live_action="failed_prior_secure_home_table_restore"
+            nft_verified=0
+            record_error "Atomic restore load 'nft -f' failed for prior table inet secure_home_host (rc=${{load_rc}}): ${{load_err:-unknown error}}"
+          else
+            live_out_f="$(mktemp "${{ROLLBACK_DIR}}/.nft-post.XXXXXX")"
+            post_rc=0
+            "$NFT_CMD" list table inet secure_home_host > "$live_out_f" 2>"$err_f" || post_rc=$?
+            if [ "$post_rc" -ne 0 ]; then
+              post_err="$(tr '\\n' ' ' < "$err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+              nft_live_action="failed_prior_secure_home_table_restore"
+              nft_verified=0
+              record_error "Post-restore verification 'nft list table inet secure_home_host' failed (rc=${{post_rc}}): ${{post_err:-unknown error}}"
+            else
+              cmp_rc=0
+              python3 - "$prior_tbl" "$live_out_f" <<'PY_CMP_TBL' || cmp_rc=$?
+import re, sys
+from pathlib import Path
+
+def norm(p: str) -> str:
+    txt = Path(p).read_text(encoding="utf-8", errors="replace")
+    txt = re.sub(r"\\bcounter\\s+packets\\s+\\d+\\s+bytes\\s+\\d+\\b", "counter", txt)
+    lines = [ln.rstrip() for ln in txt.splitlines() if ln.strip()]
+    return "\\n".join(lines)
+
+expected = norm(sys.argv[1])
+actual = norm(sys.argv[2])
+if not actual or actual != expected:
+    sys.exit(1)
+PY_CMP_TBL
+              if [ "$cmp_rc" -ne 0 ]; then
+                nft_live_action="failed_prior_secure_home_table_restore"
+                nft_verified=0
+                record_error "Post-restore live table inet secure_home_host does not match prior snapshot ${{prior_tbl}}"
+              else
+                nft_live_action="restored_prior_secure_home_table"
+                nft_verified=1
+              fi
+            fi
+            rm -f "$live_out_f"
+          fi
+        fi
+        rm -f "$bundle_f" "$err_f"
       fi
-    else
-      nft_live_action="deleted_secure_home_table_only"
     fi
-    # Restore disabled unit state whenever nftables.service was not previously enabled
-    # (including prior active-but-disabled hosts), strictly WITHOUT `--now` or `stop`.
-    if command -v "$SYSTEMCTL_CMD" >/dev/null 2>&1; then
-      if [ ! -f "${{ROLLBACK_DIR}}/nftables.service.was_enabled" ]; then
-        "$SYSTEMCTL_CMD" disable nftables.service 2>/dev/null || true
+  elif [ -f "${{ROLLBACK_DIR}}/nftables.service.was_active" ] && [ "$nft_action" = "restored_original" ] && [ -s "$NFT_PATH" ]; then
+    # Case 2: No prior table snapshot; prior /etc/nftables.conf existed and nftables.service was active
+    del_ok=1
+    if ! delete_secure_home_table_if_present; then
+      del_ok=0
+      nft_live_action="failed_delete_secure_home_table"
+      nft_verified=0
+    fi
+    inspect_rc=0
+    inspect_out=""
+    inspect_err_f="$(mktemp "${{ROLLBACK_DIR}}/.nft-inspect.XXXXXX")"
+    inspect_out="$(python3 - "$NFT_PATH" 2>"$inspect_err_f" <<'PY_FLUSH'
+import re, sys
+from pathlib import Path
+
+def sanitize_nft_lines(raw_text: str) -> list[str]:
+    # Collapse backslash continuations, blank quoted string contents (quote-aware),
+    # and strip `# ...` comments strictly outside double quotes so `#` inside a
+    # comment string can NEVER hide `; flush ruleset` or `; include ...`.
+    collapsed = re.sub(r"\\\\\\r?\\n", " ", raw_text)
+    cleaned: list[str] = []
+    for raw in collapsed.splitlines():
+        out: list[str] = []
+        in_quote = False
+        esc = False
+        for ch in raw:
+            if in_quote:
+                if esc:
+                    esc = False
+                elif ch == "\\\\":
+                    esc = True
+                elif ch == '"':
+                    in_quote = False
+                    out.append('"')
+                continue
+            if ch == "#":
+                break
+            if ch == '"':
+                in_quote = True
+                out.append('"')
+                continue
+            out.append(ch)
+        line = "".join(out).strip()
+        if line:
+            cleaned.append(line)
+    return cleaned
+
+try:
+    raw_text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+except OSError as exc:
+    print(f"cannot read {{sys.argv[1]}}: {{exc}}", file=sys.stderr)
+    sys.exit(2)
+
+reason = ""
+declares_secure_home = False
+for line in sanitize_nft_lines(raw_text):
+    if re.search(r"\\btable\\s+inet\\s+secure_home_host\\b", line):
+        declares_secure_home = True
+    if not reason and re.search(r"\\bflush\\s+ruleset\\b", line):
+        reason = "flush_ruleset"
+    elif not reason and re.search(r"(?:^|;)\\s*include\\b", line):
+        reason = "include_directive"
+print(f"{{reason}}|{{'1' if declares_secure_home else '0'}}")
+PY_FLUSH
+)" || inspect_rc=$?
+    inspect_err_msg="$(tr '\\n' ' ' < "$inspect_err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+    rm -f "$inspect_err_f"
+    if [ "$inspect_rc" -ne 0 ]; then
+      nft_live_action="failed_prior_active_ruleset_reload"
+      nft_verified=0
+      record_error "Failed to inspect restored ${{NFT_PATH}} before live reload (rc=${{inspect_rc}}): ${{inspect_err_msg:-unknown error}}"
+      unsafe_reload_reason=""
+      prior_declares_sh="0"
+      del_ok=0
+    else
+      unsafe_reload_reason="${{inspect_out%%|*}}"
+      prior_declares_sh="${{inspect_out#*|}}"
+    fi
+    if [ "$inspect_rc" -ne 0 ]; then
+      :
+    elif [ -n "$unsafe_reload_reason" ]; then
+      nft_live_action="skipped_global_flush_reload"
+      if [ "$unsafe_reload_reason" = "include_directive" ]; then
+        nft_warning="Prior /etc/nftables.conf contains an 'include' directive that could transitively execute global 'flush ruleset'; skipped 'nft -f' reload to preserve Docker/Tailscale tables and deleted only inet secure_home_host."
+      else
+        nft_warning="Prior /etc/nftables.conf contains global 'flush ruleset'; skipped 'nft -f' reload to preserve Docker/Tailscale tables and deleted only inet secure_home_host."
       fi
+      printf '  [WARN]    %s\\n' "$nft_warning" >&2
+      if [ "$del_ok" -eq 1 ]; then
+        if verify_secure_home_table_absent; then
+          if [ -f "${{ROLLBACK_DIR}}/prior-secure-home-table.absent" ] && [ "$prior_declares_sh" = "0" ]; then
+            nft_verified=1
+          else
+            nft_verified=0
+            record_error "Prior /etc/nftables.conf could not be safely reloaded due to ${{unsafe_reload_reason}} and prior managed table state could not be confirmed absent"
+          fi
+        else
+          nft_verified=0
+        fi
+      fi
+    elif [ "$del_ok" -eq 1 ]; then
+      err_f="$(mktemp "${{ROLLBACK_DIR}}/.nft-err.XXXXXX")"
+      chk_rc=0
+      "$NFT_CMD" -c -f "$NFT_PATH" 2>"$err_f" || chk_rc=$?
+      if [ "$chk_rc" -ne 0 ]; then
+        chk_err="$(tr '\\n' ' ' < "$err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+        nft_live_action="failed_prior_active_ruleset_reload"
+        nft_verified=0
+        record_error "Prior ruleset validation 'nft -c -f ${{NFT_PATH}}' failed (rc=${{chk_rc}}): ${{chk_err:-unknown error}}"
+      else
+        load_rc=0
+        "$NFT_CMD" -f "$NFT_PATH" 2>"$err_f" || load_rc=$?
+        if [ "$load_rc" -ne 0 ]; then
+          load_err="$(tr '\\n' ' ' < "$err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+          nft_live_action="failed_prior_active_ruleset_reload"
+          nft_verified=0
+          record_error "Prior ruleset reload 'nft -f ${{NFT_PATH}}' failed (rc=${{load_rc}}): ${{load_err:-unknown error}}"
+        else
+          post_tables_out="" post_tables_rc=0
+          post_tables_out="$("$NFT_CMD" list tables 2>"$err_f")" || post_tables_rc=$?
+          if [ "$post_tables_rc" -ne 0 ]; then
+            post_err="$(tr '\\n' ' ' < "$err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+            nft_live_action="failed_prior_active_ruleset_reload"
+            nft_verified=0
+            record_error "Post-reload verification 'nft list tables' failed (rc=${{post_tables_rc}}): ${{post_err:-unknown error}}"
+          else
+            verify_rc=0
+            verify_msg="$(python3 - "$NFT_PATH" "$post_tables_out" "$prior_declares_sh" <<'PY_VERIFY_RELOAD'
+import re, sys
+from pathlib import Path
+
+def sanitize_nft_lines(raw_text: str) -> list[str]:
+    collapsed = re.sub(r"\\\\\\r?\\n", " ", raw_text)
+    cleaned: list[str] = []
+    for raw in collapsed.splitlines():
+        out: list[str] = []
+        in_quote = False
+        esc = False
+        for ch in raw:
+            if in_quote:
+                if esc:
+                    esc = False
+                elif ch == "\\\\":
+                    esc = True
+                elif ch == '"':
+                    in_quote = False
+                    out.append('"')
+                continue
+            if ch == "#":
+                break
+            if ch == '"':
+                in_quote = True
+                out.append('"')
+                continue
+            out.append(ch)
+        line = "".join(out).strip()
+        if line:
+            cleaned.append(line)
+    return cleaned
+
+try:
+    conf_text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+except OSError as exc:
+    print(f"cannot read {{sys.argv[1]}}: {{exc}}")
+    sys.exit(1)
+
+live_tables = {{ln.strip() for ln in sys.argv[2].splitlines() if ln.strip()}}
+prior_declares_sh = sys.argv[3] == "1"
+expected_tables = set()
+known_families = {{"ip", "ip6", "inet", "arp", "bridge", "netdev"}}
+for line in sanitize_nft_lines(conf_text):
+    for stmt in line.split(";"):
+        stmt = stmt.strip()
+        if not stmt:
+            continue
+        m = re.match(r"^(?:add\\s+)?table\\s+([A-Za-z0-9_-]+)(?:\\s+([A-Za-z0-9_-]+))?", stmt)
+        if m:
+            t1, t2 = m.group(1), m.group(2)
+            if t1 in known_families and t2:
+                expected_tables.add(f"table {{t1}} {{t2}}")
+            elif t1 not in known_families:
+                expected_tables.add(f"table ip {{t1}}")
+missing = sorted(expected_tables - live_tables)
+if missing:
+    print("missing expected prior table(s): " + ", ".join(missing))
+    sys.exit(1)
+if not prior_declares_sh and "table inet secure_home_host" in live_tables:
+    print("table inet secure_home_host still present after reload")
+    sys.exit(1)
+PY_VERIFY_RELOAD
+)" || verify_rc=$?
+            if [ "$verify_rc" -ne 0 ]; then
+              nft_live_action="failed_prior_active_ruleset_reload"
+              nft_verified=0
+              record_error "Post-reload verification failed: ${{verify_msg:-table state mismatch}}"
+            else
+              nft_live_action="reloaded_prior_active_ruleset"
+              nft_verified=1
+            fi
+          fi
+        fi
+      fi
+      rm -f "$err_f"
+    fi
+  else
+    # Case 3: Previously absent managed table or nftables.service was inactive -> delete ONLY inet secure_home_host and verify absent
+    if delete_secure_home_table_if_present && verify_secure_home_table_absent; then
+      nft_live_action="deleted_secure_home_table_only"
+      nft_verified=1
+    else
+      nft_live_action="failed_delete_secure_home_table"
+      nft_verified=0
+    fi
+  fi
+
+  # Restore disabled unit state whenever nftables.service was not previously enabled
+  # (including prior active-but-disabled hosts), strictly WITHOUT `--now` or `stop`.
+  if command -v "$SYSTEMCTL_CMD" >/dev/null 2>&1; then
+    if [ ! -f "${{ROLLBACK_DIR}}/nftables.service.was_enabled" ]; then
+      dis_err_f="$(mktemp "${{ROLLBACK_DIR}}/.sc-err.XXXXXX")"
+      dis_rc=0
+      "$SYSTEMCTL_CMD" disable nftables.service 2>"$dis_err_f" || dis_rc=$?
+      if [ "$dis_rc" -ne 0 ]; then
+        dis_err="$(tr '\\n' ' ' < "$dis_err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+        record_error "Failed to restore disabled state of nftables.service (rc=${{dis_rc}}): ${{dis_err:-unknown error}}"
+      fi
+      rm -f "$dis_err_f"
     fi
   fi
 fi
@@ -502,60 +951,153 @@ fi
 # 3. Restore persistent /etc/ssh/sshd_config.d/00-secure-home-hardening.conf (if --harden-ssh)
 if [ "$HARDEN_SSH" = "1" ]; then
   if [ -f "${{ROLLBACK_DIR}}/sshd-00-secure-home-hardening.conf.orig" ]; then
-    mkdir -p "$(dirname "$SSHD_PATH")"
-    tmp_ssh="$(mktemp "$(dirname "$SSHD_PATH")/.sshd-restore.XXXXXX")"
-    cp "${{ROLLBACK_DIR}}/sshd-00-secure-home-hardening.conf.orig" "$tmp_ssh"
-    orig_ssh_mode="$(cat "${{ROLLBACK_DIR}}/sshd-00-secure-home-hardening.conf.mode" 2>/dev/null || echo 0644)"
-    chmod "$orig_ssh_mode" "$tmp_ssh"
-    mv -f "$tmp_ssh" "$SSHD_PATH"
-    sshd_action="restored_original"
-  elif [ -f "${{ROLLBACK_DIR}}/sshd-00-secure-home-hardening.conf.absent" ]; then
-    rm -f "$SSHD_PATH"
-    sshd_action="removed_new"
-  fi
-  if [ "$STAGING_MODE" = "0" ] && command -v sshd >/dev/null 2>&1; then
-    if sshd -t 2>/dev/null; then
-      "$SYSTEMCTL_CMD" reload ssh 2>/dev/null || "$SYSTEMCTL_CMD" reload sshd 2>/dev/null || true
+    if mkdir -p "$(dirname "$SSHD_PATH")"; then
+      tmp_ssh=""
+      if tmp_ssh="$(mktemp "$(dirname "$SSHD_PATH")/.sshd-restore.XXXXXX")"; then
+        orig_ssh_mode="$(cat "${{ROLLBACK_DIR}}/sshd-00-secure-home-hardening.conf.mode" 2>/dev/null || echo 0644)"
+        if cp "${{ROLLBACK_DIR}}/sshd-00-secure-home-hardening.conf.orig" "$tmp_ssh" \
+           && chmod "$orig_ssh_mode" "$tmp_ssh" \
+           && mv -f "$tmp_ssh" "$SSHD_PATH"; then
+          sshd_action="restored_original"
+        else
+          rm -f "$tmp_ssh"
+          sshd_action="failed"
+          record_error "Failed to restore ${{SSHD_PATH}} from rollback snapshot"
+        fi
+      else
+        sshd_action="failed"
+        record_error "Failed to create temporary file to restore ${{SSHD_PATH}}"
+      fi
+    else
+      sshd_action="failed"
+      record_error "Failed to create parent directory for ${{SSHD_PATH}}"
     fi
+  elif [ -f "${{ROLLBACK_DIR}}/sshd-00-secure-home-hardening.conf.absent" ]; then
+    if rm -f "$SSHD_PATH"; then
+      sshd_action="removed_new"
+    else
+      sshd_action="failed"
+      record_error "Failed to remove newly created ${{SSHD_PATH}}"
+    fi
+  fi
+  if [ "$STAGING_MODE" = "0" ] || [ "${{SECURE_HOME_TEST_RUN_LIVE_SSH_RESTORE:-0}}" = "1" ]; then
+    if [ "$sshd_action" != "failed" ]; then
+      if command -v "$SSHD_CMD" >/dev/null 2>&1; then
+        ssh_err_f="$(mktemp "${{ROLLBACK_DIR}}/.sshd-err.XXXXXX")"
+        sshd_t_rc=0
+        "$SSHD_CMD" -t 2>"$ssh_err_f" || sshd_t_rc=$?
+        if [ "$sshd_t_rc" -ne 0 ]; then
+          ssh_err="$(tr '\\n' ' ' < "$ssh_err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+          sshd_live_action="failed_validation"
+          record_error "Restored SSH configuration failed 'sshd -t' (rc=${{sshd_t_rc}}): ${{ssh_err:-unknown error}}"
+        else
+          if "$SYSTEMCTL_CMD" reload ssh 2>"$ssh_err_f" || "$SYSTEMCTL_CMD" reload sshd 2>>"$ssh_err_f"; then
+            sshd_live_action="reloaded"
+          else
+            ssh_err="$(tr '\\n' ' ' < "$ssh_err_f" | sed -e 's/[[:space:]]\\+/ /g' -e 's/^ //;s/ $//')"
+            sshd_live_action="failed_reload"
+            record_error "Failed to reload ssh/sshd after rollback: ${{ssh_err:-unknown error}}"
+          fi
+        fi
+        rm -f "$ssh_err_f"
+      else
+        sshd_live_action="failed_validation"
+        record_error "sshd binary '${{SSHD_CMD}}' unavailable; cannot validate or reload restored SSH config"
+      fi
+    else
+      sshd_live_action="failed_restore"
+    fi
+  else
+    sshd_live_action="skipped_staging"
   fi
 fi
 
 # 4. Restore prior /opt/secure-home/provenance.json so a rolled-back apply never
 #    leaves stale stage / ha_firewall_phase metadata behind for repeat --apply.
 if [ -f "${{ROLLBACK_DIR}}/provenance.json.orig" ]; then
-  mkdir -p "$(dirname "$PROV_PATH")"
-  tmp_prov="$(mktemp "$(dirname "$PROV_PATH")/.prov-restore.XXXXXX")"
-  cp "${{ROLLBACK_DIR}}/provenance.json.orig" "$tmp_prov"
-  orig_prov_mode="$(cat "${{ROLLBACK_DIR}}/provenance.json.mode" 2>/dev/null || echo 0644)"
-  chmod "$orig_prov_mode" "$tmp_prov"
-  mv -f "$tmp_prov" "$PROV_PATH"
-  prov_action="restored_original"
+  if mkdir -p "$(dirname "$PROV_PATH")"; then
+    tmp_prov=""
+    if tmp_prov="$(mktemp "$(dirname "$PROV_PATH")/.prov-restore.XXXXXX")"; then
+      orig_prov_mode="$(cat "${{ROLLBACK_DIR}}/provenance.json.mode" 2>/dev/null || echo 0644)"
+      if cp "${{ROLLBACK_DIR}}/provenance.json.orig" "$tmp_prov" \
+         && chmod "$orig_prov_mode" "$tmp_prov" \
+         && mv -f "$tmp_prov" "$PROV_PATH"; then
+        prov_action="restored_original"
+      else
+        rm -f "$tmp_prov"
+        prov_action="failed"
+        record_error "Failed to restore ${{PROV_PATH}} from rollback snapshot"
+      fi
+    else
+      prov_action="failed"
+      record_error "Failed to create temporary file to restore ${{PROV_PATH}}"
+    fi
+  else
+    prov_action="failed"
+    record_error "Failed to create parent directory for ${{PROV_PATH}}"
+  fi
 elif [ -f "${{ROLLBACK_DIR}}/provenance.json.absent" ]; then
-  rm -f "$PROV_PATH"
-  prov_action="removed_new"
+  if rm -f "$PROV_PATH"; then
+    prov_action="removed_new"
+  else
+    prov_action="failed"
+    record_error "Failed to remove newly created ${{PROV_PATH}}"
+  fi
 fi
 
 restored_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-python3 - "${{ROLLBACK_DIR}}/rollback-status.json" "$restored_at" "$STAGING_MODE" "$nft_action" "$nft_live_action" "$sshd_action" "$nft_warning" "$prov_action" <<'PY_STATUS'
+python3 - "${{ROLLBACK_DIR}}/rollback-status.json" "$restored_at" "$STAGING_MODE" "$nft_action" "$nft_live_action" "$nft_verified" "$sshd_action" "$sshd_live_action" "$nft_warning" "$prov_action" "$overall_rc" "${{ERRORS[@]+"${{ERRORS[@]}}"}}" <<'PY_STATUS'
 import json, os, sys
 from pathlib import Path
 
+out_path = Path(sys.argv[1])
+restored_at = sys.argv[2]
+staging_mode = sys.argv[3] == "1"
+nft_action = sys.argv[4]
+nft_live_action = sys.argv[5]
+nft_verified = sys.argv[6] == "1"
+sshd_action = sys.argv[7]
+sshd_live_action = sys.argv[8]
+nft_warning = sys.argv[9]
+prov_action = sys.argv[10]
+exit_code = int(sys.argv[11])
+errors = list(sys.argv[12:])
+
+restored = exit_code == 0 and len(errors) == 0
+any_restored = (
+    nft_action in ("restored_original", "removed_new")
+    or sshd_action in ("restored_original", "removed_new")
+    or prov_action in ("restored_original", "removed_new")
+    or nft_verified
+)
+if restored:
+    outcome = "restored"
+elif any_restored:
+    outcome = "partial"
+else:
+    outcome = "failed"
+
 payload = {{
-    "restored": True,
-    "restored_at_utc": sys.argv[2],
-    "staging_mode": sys.argv[3] == "1",
-    "nftables_action": sys.argv[4],
-    "nftables_live_action": sys.argv[5],
-    "sshd_action": sys.argv[6],
-    "provenance_action": sys.argv[8],
-    "exit_code": 0,
+    "restored": restored,
+    "outcome": outcome,
+    "restored_at_utc": restored_at,
+    "staging_mode": staging_mode,
+    "nftables_action": nft_action,
+    "nftables_live_action": nft_live_action,
+    "nftables_verified": nft_verified,
+    "sshd_action": sshd_action,
+    "sshd_live_action": sshd_live_action,
+    "provenance_action": prov_action,
+    "errors": errors,
+    "exit_code": 0 if restored else (exit_code if exit_code != 0 else 1),
 }}
-if sys.argv[7]:
-    payload["nftables_warning"] = sys.argv[7]
-out = Path(sys.argv[1])
-out.write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
-os.chmod(out, 0o644)
+if nft_warning:
+    payload["nftables_warning"] = nft_warning
+out_path.write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+os.chmod(out_path, 0o644)
 PY_STATUS
+
+exit "$overall_rc"
 """
 
 script_path.write_text(content, encoding="utf-8")
@@ -648,6 +1190,7 @@ main() {
   local tailscale_iface=""
   local ha_firewall_phase=""
   local stage=""
+  local confirm_provenance_recovery=0
   local memory_cgroup_only=0
   local operator_user=""
   local override_uid=""
@@ -691,6 +1234,9 @@ Host baseline & scoping options:
                                     phase1 - Stage A onboarding lock-down (drops non-loopback 8123/tcp)
                                     phase2 - Stage A steady-state (LAN/Tailscale 8123/tcp + LAN 5353/1900/udp)
                                   (default: preserves recorded phase in provenance.json on repeat --apply)
+  --confirm-provenance-recovery   Explicitly recover from damaged/corrupt/incomplete provenance.json or
+                                  provenance.incomplete.json; REQUIRES explicit --stage and
+                                  --ha-firewall-phase (never guesses 'full' during recovery)
   --uid <num>                     Override numeric secure-home UID (1..65534) for Stage B tmpfs mount unit
   --gid <num>                     Override numeric secure-home GID (1..65534) for Stage B tmpfs mount unit
   --enable-memory-cgroup          Idempotently append cgroup_enable=memory cgroup_memory=1 to cmdline.txt
@@ -770,6 +1316,10 @@ EOF
         [ "$#" -ge 2 ] || { printf 'Missing argument for --stage\n' >&2; exit 2; }
         stage="$2"
         shift 2
+        ;;
+      --confirm-provenance-recovery)
+        confirm_provenance_recovery=1
+        shift
         ;;
       --memory-cgroup-only)
         memory_cgroup_only=1
@@ -887,6 +1437,7 @@ EOF
 
   if [ "$memory_cgroup_only" -eq 1 ]; then
     if [ "$harden_ssh" -eq 1 ] || [ -n "$ha_firewall_phase" ] || [ -n "$stage" ] \
+       || [ "$confirm_provenance_recovery" -eq 1 ] \
        || [ -n "$lan_subnet" ] || [ -n "$lan_iface" ] || [ -n "$tailscale_iface" ] \
        || [ -n "$override_uid" ] || [ -n "$override_gid" ] \
        || [ "$disable_modem_manager" -eq 1 ] || [ "$disable_bluetooth" -eq 1 ] \
@@ -1024,79 +1575,274 @@ PY
   fi
 
   # -------------------------------------------------------------------------
-  # Resolve defaults from existing provenance.json (preserves stage, HA
-  # firewall phase, and interface names across repeat --apply invocations!)
+  # Validate explicit CLI --stage / --ha-firewall-phase / recovery intent and
+  # classify existing provenance state strictly BEFORE mutating anything!
+  #
+  # Refuses (exit 2, ZERO host mutation) on damaged, corrupt, invalid, or
+  # incomplete provenance rather than silently falling back to stage=full!
   # -------------------------------------------------------------------------
 
+  local explicit_stage="$stage"
+  local explicit_ha_phase="$ha_firewall_phase"
+
+  if [ -n "$explicit_stage" ]; then
+    case "$explicit_stage" in
+      stage-a|full) ;;
+      *)
+        log_err "Invalid --stage value '${explicit_stage}' (expected 'stage-a' or 'full')."
+        exit 2
+        ;;
+    esac
+  fi
+
+  if [ -n "$explicit_ha_phase" ]; then
+    case "$explicit_ha_phase" in
+      none|phase1|phase2) ;;
+      *)
+        log_err "Invalid --ha-firewall-phase value '${explicit_ha_phase}' (expected 'none', 'phase1', or 'phase2')."
+        exit 2
+        ;;
+    esac
+  fi
+
+  if [ "$confirm_provenance_recovery" -eq 1 ]; then
+    if [ -z "$explicit_stage" ] || [ -z "$explicit_ha_phase" ]; then
+      log_err "PROVENANCE_RECOVERY_INCOMPLETE_ARGS: --confirm-provenance-recovery requires BOTH explicit --stage <stage-a|full> AND explicit --ha-firewall-phase <none|phase1|phase2> (refusing to guess defaults during recovery)."
+      exit 2
+    fi
+  fi
+
   assert_safe_rooted_path "$target_root" "/opt/secure-home/provenance.json" || exit 1
-  local existing_prov_path
+  assert_safe_rooted_path "$target_root" "/opt/secure-home/provenance.incomplete.json" || exit 1
+
+  local existing_prov_path existing_inc_path
   if [ "$staging_mode" -eq 1 ]; then
     existing_prov_path="${target_root}/opt/secure-home/provenance.json"
+    existing_inc_path="${target_root}/opt/secure-home/provenance.incomplete.json"
   else
     existing_prov_path="/opt/secure-home/provenance.json"
+    existing_inc_path="/opt/secure-home/provenance.incomplete.json"
   fi
 
-  local prev_stage="" prev_ha_phase="" prev_lan_iface="" prev_ts_iface=""
-  if [ -f "$existing_prov_path" ] && [ ! -L "$existing_prov_path" ]; then
-    local prov_defaults
-    prov_defaults="$(python3 - "$existing_prov_path" <<'PY'
-import json, re, sys
+  local prov_classification=""
+  prov_classification="$(python3 - "$existing_prov_path" "$existing_inc_path" <<'PY'
+import json
+import os
+import re
+import sys
 from pathlib import Path
-try:
-    obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-except Exception:
-    print("|||")
+
+prov_path = Path(sys.argv[1])
+inc_path = Path(sys.argv[2])
+
+prov_exists = os.path.lexists(prov_path)
+inc_exists = os.path.lexists(inc_path)
+
+if not prov_exists and not inc_exists:
+    print("CLEAN_FRESH|||||")
     sys.exit(0)
+
+issues: list[tuple[str, str]] = []
+if inc_exists:
+    issues.append(("INCOMPLETE_PROVENANCE", "/opt/secure-home/provenance.incomplete.json exists from an interrupted or rolled-back run"))
+
+obj = None
+if prov_exists:
+    if not prov_path.is_file():
+        issues.append(("DAMAGED_PROVENANCE", "/opt/secure-home/provenance.json is not a regular file"))
+    else:
+        try:
+            raw = prov_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            issues.append(("DAMAGED_PROVENANCE", f"/opt/secure-home/provenance.json unreadable: {exc}"))
+        else:
+            if not raw.strip():
+                issues.append(("DAMAGED_PROVENANCE", "/opt/secure-home/provenance.json is empty"))
+            else:
+                try:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    issues.append(("DAMAGED_PROVENANCE", f"/opt/secure-home/provenance.json is invalid JSON: {exc}"))
+                else:
+                    if not isinstance(parsed, dict):
+                        issues.append(("DAMAGED_PROVENANCE", "/opt/secure-home/provenance.json root must be a JSON object"))
+                    else:
+                        obj = parsed
+
+if obj is None:
+    if not issues:
+        issues.append(("DAMAGED_PROVENANCE", "incomplete provenance state without valid provenance.json"))
+    detail = "; ".join(f"{c}: {m}" for c, m in issues).replace("\n", " ").replace("|", "/")
+    print(f"DAMAGED|||||{detail}")
+    sys.exit(0)
+
 iface_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$")
-st = obj.get("stage", "") if obj.get("stage") in ("stage-a", "full") else ""
-hp = obj.get("ha_firewall_phase", "") if obj.get("ha_firewall_phase") in ("none", "phase1", "phase2") else ""
-raw_li = obj.get("lan_iface", "")
-raw_ti = obj.get("tailscale_iface", "")
-li = raw_li if (isinstance(raw_li, str) and raw_li != "lo" and iface_re.fullmatch(raw_li)) else ""
-ti = raw_ti if (isinstance(raw_ti, str) and raw_ti != "lo" and iface_re.fullmatch(raw_ti)) else ""
-print(f"{st}|{hp}|{li}|{ti}")
+
+if obj.get("schema_version") != "1.0.0":
+    issues.append(("DAMAGED_PROVENANCE", f"invalid or missing schema_version={obj.get('schema_version')!r}"))
+if obj.get("status") not in (None, "COMPLETE"):
+    issues.append(("DAMAGED_PROVENANCE", f"non-complete provenance status={obj.get('status')!r}"))
+if not isinstance(obj.get("manifest_sha256"), str) or not obj["manifest_sha256"].strip():
+    issues.append(("DAMAGED_PROVENANCE", "missing or invalid manifest_sha256"))
+
+files = obj.get("files")
+if not isinstance(files, list) or not files or not all(isinstance(x, dict) and isinstance(x.get("id"), str) for x in files):
+    issues.append(("DAMAGED_PROVENANCE", "missing or invalid files list in provenance.json"))
+
+has_stage = "stage" in obj
+has_ha_phase = "ha_firewall_phase" in obj
+
+stage_val = ""
+ha_phase_val = ""
+lan_val = ""
+ts_val = ""
+
+if has_stage:
+    raw_st = obj["stage"]
+    if isinstance(raw_st, str) and raw_st in ("stage-a", "full"):
+        stage_val = raw_st
+    else:
+        issues.append(("INVALID_STAGE", f"invalid recorded stage={raw_st!r} (expected 'stage-a' or 'full')"))
+
+if has_ha_phase:
+    raw_hp = obj["ha_firewall_phase"]
+    if isinstance(raw_hp, str) and raw_hp in ("none", "phase1", "phase2"):
+        ha_phase_val = raw_hp
+    else:
+        issues.append(("INVALID_HA_FIREWALL_PHASE", f"invalid recorded ha_firewall_phase={raw_hp!r} (expected 'none', 'phase1', or 'phase2')"))
+
+if has_stage != has_ha_phase:
+    issues.append(("DAMAGED_PROVENANCE", "partial provenance schema (only one of 'stage' or 'ha_firewall_phase' is present)"))
+
+if "lan_iface" in obj:
+    raw_li = obj["lan_iface"]
+    if isinstance(raw_li, str) and raw_li != "lo" and iface_re.fullmatch(raw_li):
+        lan_val = raw_li
+    else:
+        issues.append(("INVALID_PROVENANCE_INTERFACE", f"invalid recorded lan_iface={raw_li!r}"))
+
+if "tailscale_iface" in obj:
+    raw_ti = obj["tailscale_iface"]
+    if isinstance(raw_ti, str) and raw_ti != "lo" and iface_re.fullmatch(raw_ti):
+        ts_val = raw_ti
+    else:
+        issues.append(("INVALID_PROVENANCE_INTERFACE", f"invalid recorded tailscale_iface={raw_ti!r}"))
+
+if lan_val and ts_val and lan_val == ts_val:
+    issues.append(("INVALID_PROVENANCE_INTERFACE", f"recorded lan_iface and tailscale_iface are identical ({lan_val!r})"))
+
+if isinstance(files, list):
+    for item in files:
+        if isinstance(item, dict) and item.get("id") == "nftables-home-pi" and "ha_firewall_phase" in item:
+            f_hp = item["ha_firewall_phase"]
+            if not isinstance(f_hp, str) or f_hp not in ("none", "phase1", "phase2"):
+                issues.append(("INVALID_HA_FIREWALL_PHASE", f"invalid nftables-home-pi ha_firewall_phase={f_hp!r}"))
+            elif ha_phase_val and f_hp != ha_phase_val:
+                issues.append(("INVALID_HA_FIREWALL_PHASE", f"conflicting top-level ({ha_phase_val}) vs nftables-home-pi ({f_hp}) ha_firewall_phase"))
+
+if issues:
+    detail = "; ".join(f"{c}: {m}" for c, m in issues).replace("\n", " ").replace("|", "/")
+    print(f"DAMAGED|||||{detail}")
+    sys.exit(0)
+
+if has_stage and has_ha_phase:
+    print(f"VALID_CURRENT|{stage_val}|{ha_phase_val}|{lan_val}|{ts_val}|")
+    sys.exit(0)
+
+# Supported legacy pre-PR-#193 provenance.json (neither stage nor ha_firewall_phase key exists)
+applied_at = obj.get("applied_at_utc") or obj.get("generated_at_utc")
+if not isinstance(applied_at, str) or not applied_at.strip():
+    print("DAMAGED|||||DAMAGED_PROVENANCE: legacy provenance.json missing applied_at_utc")
+    sys.exit(0)
+
+file_ids = {item["id"] for item in files}
+if {"tmpfiles-secure-home", "systemd-secrets-mount"}.issubset(file_ids):
+    print(f"VALID_LEGACY_FULL|full|none|{lan_val}|{ts_val}|")
+else:
+    print(f"AMBIGUOUS_LEGACY|||{lan_val}|{ts_val}|legacy provenance.json lacks stage/ha_firewall_phase and does not include Stage B entries")
 PY
 )"
-    IFS='|' read -r prev_stage prev_ha_phase prev_lan_iface prev_ts_iface <<< "$prov_defaults"
-  fi
 
-  if [ -z "$stage" ]; then
-    if [ -n "$prev_stage" ]; then
-      stage="$prev_stage"
-      log_info "Preserving recorded stage='${stage}' from /opt/secure-home/provenance.json"
-    else
-      stage="full"
-    fi
-  fi
-  case "$stage" in
-    stage-a|full) ;;
-    *)
-      log_err "Invalid --stage value '${stage}' (expected 'stage-a' or 'full')."
-      exit 2
+  local prov_state="" prev_stage="" prev_ha_phase="" prev_lan_iface="" prev_ts_iface="" prov_detail=""
+  IFS='|' read -r prov_state prev_stage prev_ha_phase prev_lan_iface prev_ts_iface prov_detail <<< "$prov_classification"
+
+  case "$prov_state" in
+    CLEAN_FRESH)
+      if [ -z "$stage" ]; then
+        stage="full"
+      fi
+      if [ -z "$ha_firewall_phase" ]; then
+        ha_firewall_phase="none"
+      fi
       ;;
-  esac
-
-  if [ -z "$ha_firewall_phase" ]; then
-    if [ -n "$prev_ha_phase" ]; then
-      ha_firewall_phase="$prev_ha_phase"
-      log_info "Preserving recorded ha_firewall_phase='${ha_firewall_phase}' from /opt/secure-home/provenance.json"
-    else
-      ha_firewall_phase="none"
-    fi
-  fi
-  case "$ha_firewall_phase" in
-    none|phase1|phase2) ;;
+    VALID_CURRENT)
+      if [ -z "$stage" ]; then
+        stage="$prev_stage"
+        log_info "Preserving recorded stage='${stage}' from /opt/secure-home/provenance.json"
+      fi
+      if [ -z "$ha_firewall_phase" ]; then
+        ha_firewall_phase="$prev_ha_phase"
+        log_info "Preserving recorded ha_firewall_phase='${ha_firewall_phase}' from /opt/secure-home/provenance.json"
+      fi
+      if [ -z "$lan_iface" ] && [ -n "$prev_lan_iface" ]; then
+        lan_iface="$prev_lan_iface"
+      fi
+      if [ -z "$tailscale_iface" ] && [ -n "$prev_ts_iface" ]; then
+        tailscale_iface="$prev_ts_iface"
+      fi
+      ;;
+    VALID_LEGACY_FULL)
+      log_info "Recognized supported legacy pre-stage provenance.json (Stage B entries present -> stage='full', ha_firewall_phase='none')."
+      if [ -z "$stage" ]; then
+        stage="$prev_stage"
+      fi
+      if [ -z "$ha_firewall_phase" ]; then
+        ha_firewall_phase="$prev_ha_phase"
+      fi
+      if [ -z "$lan_iface" ] && [ -n "$prev_lan_iface" ]; then
+        lan_iface="$prev_lan_iface"
+      fi
+      if [ -z "$tailscale_iface" ] && [ -n "$prev_ts_iface" ]; then
+        tailscale_iface="$prev_ts_iface"
+      fi
+      ;;
+    AMBIGUOUS_LEGACY)
+      if [ -z "$explicit_stage" ]; then
+        log_err "AMBIGUOUS_LEGACY_PROVENANCE: ${prov_detail}. Refusing to assume stage='full' on an existing host without Stage B provenance entries."
+        log_err "Inspect host state and re-run with explicit '--stage <stage-a|full>' (and '--ha-firewall-phase <none|phase1|phase2>')."
+        exit 2
+      fi
+      if [ -z "$ha_firewall_phase" ]; then
+        ha_firewall_phase="none"
+      fi
+      if [ -z "$lan_iface" ] && [ -n "$prev_lan_iface" ]; then
+        lan_iface="$prev_lan_iface"
+      fi
+      if [ -z "$tailscale_iface" ] && [ -n "$prev_ts_iface" ]; then
+        tailscale_iface="$prev_ts_iface"
+      fi
+      ;;
+    DAMAGED)
+      if [ "$confirm_provenance_recovery" -ne 1 ]; then
+        log_err "Refusing to proceed against damaged or incomplete host provenance (${prov_detail})."
+        log_err "Zero host files, directories, users, systemd units, rollback snapshots, or firewall rules were modified."
+        log_err "Recovery: inspect host state and /var/lib/secure-home/rollback/LATEST (restore from rollback if appropriate), OR explicitly re-establish host intent with:"
+        log_err "  bash deploy/pi/prepare-host.sh --apply --stage <stage-a|full> --ha-firewall-phase <none|phase1|phase2> --confirm-provenance-recovery ..."
+        exit 2
+      fi
+      log_warn "Confirmed provenance recovery (--confirm-provenance-recovery): replacing damaged/incomplete provenance (${prov_detail}) with explicit stage='${stage}', ha_firewall_phase='${ha_firewall_phase}'."
+      ;;
     *)
-      log_err "Invalid --ha-firewall-phase value '${ha_firewall_phase}' (expected 'none', 'phase1', or 'phase2')."
+      log_err "DAMAGED_PROVENANCE: unexpected provenance classification '${prov_state}'; refusing to mutate host."
       exit 2
       ;;
   esac
 
   if [ -z "$lan_iface" ]; then
-    lan_iface="${prev_lan_iface:-eth0}"
+    lan_iface="eth0"
   fi
   if [ -z "$tailscale_iface" ]; then
-    tailscale_iface="${prev_ts_iface:-tailscale0}"
+    tailscale_iface="tailscale0"
   fi
 
   validate_iface_name() {

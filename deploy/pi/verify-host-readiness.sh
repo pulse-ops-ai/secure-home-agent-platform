@@ -27,6 +27,8 @@ TARGET_ROOT="/"
 FIXTURE_ENV=""
 REQUIRE_SSH_HARDENING=0
 REQUESTED_STAGE=""
+REQUESTED_HA_PHASE=""
+REQUIRE_ONBOARDING_READY=0
 
 usage() {
   cat <<'EOF'
@@ -36,6 +38,11 @@ Options:
   --root <dir>              Inspect a staged root directory instead of / (offline fixture mode)
   --fixture-env <file>      Key=value fixture metadata file for offline tests (never sourced)
   --stage <stage-a|full>    Verify Stage A or full host baseline (default: reads provenance.json, else full)
+  --expected-ha-firewall-phase <none|phase1|phase2>
+                            Assert expected HA firewall phase on disk, in provenance.json, and in live kernel nftables
+  --require-onboarding-ready, --onboarding-ready
+                            Strictly require effective live kernel Phase 1 HA onboarding isolation
+                            (non-loopback 8123/tcp drop, zero 8123/tcp accept) before reporting ready
   --require-ssh-hardening   Enforce optional SSH pubkey-only hardening (deferred/INFO by default)
   -h, --help                Show this help text
 EOF
@@ -60,6 +67,18 @@ while [ "$#" -gt 0 ]; do
         *) printf 'Invalid --stage value: %s (expected stage-a or full)\n' "$2" >&2; exit 2 ;;
       esac
       shift 2
+      ;;
+    --expected-ha-firewall-phase)
+      [ "$#" -ge 2 ] || { printf 'Missing argument for --expected-ha-firewall-phase\n' >&2; exit 2; }
+      case "$2" in
+        none|phase1|phase2) REQUESTED_HA_PHASE="$2" ;;
+        *) printf 'Invalid --expected-ha-firewall-phase value: %s (expected none, phase1, or phase2)\n' "$2" >&2; exit 2 ;;
+      esac
+      shift 2
+      ;;
+    --require-onboarding-ready|--onboarding-ready)
+      REQUIRE_ONBOARDING_READY=1
+      shift
       ;;
     --require-ssh-hardening)
       REQUIRE_SSH_HARDENING=1
@@ -111,6 +130,14 @@ fixture_get() {
     return 1
   fi
   awk -F= -v k="$key" '$1 == k {sub(/^[^=]*=/, ""); print; found=1; exit} END {exit(found ? 0 : 1)}' "$FIXTURE_ENV"
+}
+
+fixture_has_key() {
+  local key="$1"
+  if [ -z "$FIXTURE_ENV" ]; then
+    return 1
+  fi
+  awk -F= -v k="$key" '$1 == k {found=1; exit} END {exit(found ? 0 : 1)}' "$FIXTURE_ENV"
 }
 
 PASSES=0
@@ -185,49 +212,148 @@ unit_is_active() {
   command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit" 2>/dev/null
 }
 
-# Read non-secret stage/phase/interface metadata from provenance.json when available.
+# Read non-secret stage/phase/interface metadata from provenance.json strictly
+# (failing closed on damaged JSON or invalid stage/ha_firewall_phase values).
 EFFECTIVE_STAGE="${REQUESTED_STAGE:-full}"
 RECORDED_STAGE=""
-RECORDED_HA_PHASE="none"
+RECORDED_HA_PHASE=""
 EFFECTIVE_LAN_IFACE="eth0"
+EFFECTIVE_TAILSCALE_IFACE="tailscale0"
 LAN_IFACE_INVALID_IN_PROV=""
+PROV_PRE_STATUS="MISSING"
+PROV_PRE_ISSUES=""
 PROV_PRE_READ="$(host_path /opt/secure-home/provenance.json)"
-if [ -r "$PROV_PRE_READ" ] && command -v python3 >/dev/null 2>&1; then
+if [ -e "$PROV_PRE_READ" ] && command -v python3 >/dev/null 2>&1; then
   prov_meta="$(python3 - "$PROV_PRE_READ" <<'PY'
 import json, re, sys
-try:
-    obj = json.loads(open(sys.argv[1], encoding="utf-8").read())
-except Exception:
-    print("|||")
+from pathlib import Path
+
+p = Path(sys.argv[1])
+if not p.is_file():
+    print("DAMAGED|||||0|DAMAGED_PROVENANCE:not_regular_file")
     sys.exit(0)
+try:
+    raw_prov = p.read_text(encoding="utf-8")
+except OSError as exc:
+    msg = str(exc).replace("\n", " ").replace("|", "/")
+    print(f"DAMAGED|||||0|DAMAGED_PROVENANCE:unreadable:{msg}")
+    sys.exit(0)
+try:
+    obj = json.loads(raw_prov)
+except Exception as exc:
+    msg = str(exc).replace("\n", " ").replace("|", "/")
+    print(f"DAMAGED|||||0|DAMAGED_PROVENANCE:invalid_json:{msg}")
+    sys.exit(0)
+
+if not isinstance(obj, dict):
+    print("DAMAGED|||||0|DAMAGED_PROVENANCE:root_not_object")
+    sys.exit(0)
+
 iface_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$")
-st = obj.get("stage", "") if obj.get("stage") in ("stage-a", "full") else ""
-hp = obj.get("ha_firewall_phase", "") if obj.get("ha_firewall_phase") in ("none", "phase1", "phase2") else ""
-raw_li = obj.get("lan_iface")
+issues: list[str] = []
+
+files = obj.get("files")
+files_valid = (
+    isinstance(files, list)
+    and len(files) > 0
+    and all(isinstance(x, dict) and isinstance(x.get("id"), str) for x in files)
+)
+file_ids = {x["id"] for x in files} if files_valid else set()
+has_stage = "stage" in obj
+has_ha_phase = "ha_firewall_phase" in obj
+applied_at = obj.get("applied_at_utc") or obj.get("generated_at_utc")
+is_legacy_full = (
+    not has_stage
+    and not has_ha_phase
+    and obj.get("schema_version") == "1.0.0"
+    and obj.get("status") in (None, "COMPLETE")
+    and files_valid
+    and isinstance(applied_at, str)
+    and bool(applied_at.strip())
+    and {"tmpfiles-secure-home", "systemd-secrets-mount"}.issubset(file_ids)
+)
+
+if obj.get("schema_version") != "1.0.0" or obj.get("status") not in (None, "COMPLETE") or not files_valid or not obj.get("manifest_sha256"):
+    issues.append("BAD_SCHEMA")
+
+st = ""
+hp = ""
+if is_legacy_full:
+    st = "full"
+    hp = "none"
+else:
+    raw_st = obj.get("stage") if has_stage else None
+    if isinstance(raw_st, str) and raw_st in ("stage-a", "full"):
+        st = raw_st
+    else:
+        issues.append(f"INVALID_STAGE:{raw_st!r}")
+    raw_hp = obj.get("ha_firewall_phase") if has_ha_phase else None
+    if isinstance(raw_hp, str) and raw_hp in ("none", "phase1", "phase2"):
+        hp = raw_hp
+    else:
+        issues.append(f"INVALID_HA_FIREWALL_PHASE:{raw_hp!r}")
+
 li = ""
-li_bad = ""
-if raw_li is not None:
+li_bad = "0"
+if "lan_iface" in obj:
+    raw_li = obj["lan_iface"]
     if isinstance(raw_li, str) and raw_li != "lo" and iface_re.fullmatch(raw_li):
         li = raw_li
     else:
         li_bad = "1"
-print(f"{st}|{hp}|{li}|{li_bad}")
+        issues.append("BAD_LAN_IFACE")
+
+ti = ""
+if "tailscale_iface" in obj:
+    raw_ti = obj["tailscale_iface"]
+    if isinstance(raw_ti, str) and raw_ti != "lo" and iface_re.fullmatch(raw_ti):
+        ti = raw_ti
+    else:
+        issues.append("BAD_TAILSCALE_IFACE")
+
+if li and ti and li == ti:
+    issues.append(f"INVALID_PROVENANCE_INTERFACE:identical_lan_and_tailscale_iface:{li}")
+
+if files_valid:
+    for item in files:
+        if item.get("id") == "nftables-home-pi" and "ha_firewall_phase" in item:
+            f_hp = item["ha_firewall_phase"]
+            if not isinstance(f_hp, str) or f_hp not in ("none", "phase1", "phase2"):
+                issues.append(f"INVALID_HA_FIREWALL_PHASE:file_phase={f_hp!r}")
+            elif hp and f_hp != hp:
+                issues.append(f"INVALID_HA_FIREWALL_PHASE:conflicting_file_phase:{f_hp}!={hp}")
+
+status = "VALID" if not issues else "DAMAGED"
+issue_str = ";".join(issues).replace("|", "/")
+print(f"{status}|{st}|{hp}|{li}|{ti}|{li_bad}|{issue_str}")
 PY
 )"
-  IFS='|' read -r p_stage p_ha_phase p_lan_iface p_lan_iface_bad <<< "$prov_meta"
+  IFS='|' read -r PROV_PRE_STATUS p_stage p_ha_phase p_lan_iface p_ts_iface p_lan_iface_bad PROV_PRE_ISSUES <<< "$prov_meta"
   RECORDED_STAGE="$p_stage"
+  RECORDED_HA_PHASE="$p_ha_phase"
   if [ -z "$REQUESTED_STAGE" ] && [ -n "$p_stage" ]; then
     EFFECTIVE_STAGE="$p_stage"
-  fi
-  if [ -n "$p_ha_phase" ]; then
-    RECORDED_HA_PHASE="$p_ha_phase"
   fi
   if [ -n "$p_lan_iface" ]; then
     EFFECTIVE_LAN_IFACE="$p_lan_iface"
   fi
+  if [ -n "$p_ts_iface" ]; then
+    EFFECTIVE_TAILSCALE_IFACE="$p_ts_iface"
+  fi
   if [ "$p_lan_iface_bad" = "1" ]; then
     LAN_IFACE_INVALID_IN_PROV="1"
   fi
+fi
+
+EXPECTED_HA_PHASE=""
+if [ -n "$REQUESTED_HA_PHASE" ]; then
+  EXPECTED_HA_PHASE="$REQUESTED_HA_PHASE"
+elif [ -n "$RECORDED_HA_PHASE" ]; then
+  EXPECTED_HA_PHASE="$RECORDED_HA_PHASE"
+elif [ "$PROV_PRE_STATUS" = "MISSING" ]; then
+  EXPECTED_HA_PHASE="none"
+else
+  EXPECTED_HA_PHASE="invalid"
 fi
 
 # ---------------------------------------------------------------------------
@@ -565,8 +691,9 @@ fi
 
 section "6. Host Firewall (nftables)"
 
+NFT_CMD="${NFT_BIN:-nft}"
 nft_present="$(fixture_get "NFT_PRESENT" 2>/dev/null || echo '')"
-if [ "$nft_present" = "yes" ] || { [ -z "$nft_present" ] && command -v nft >/dev/null 2>&1; }; then
+if [ "$nft_present" = "yes" ] || { [ -z "$nft_present" ] && command -v "$NFT_CMD" >/dev/null 2>&1; }; then
   pass "nft binary present"
 else
   fail "nftables package (nft) is not installed"
@@ -592,6 +719,14 @@ else
   fail "Missing /etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf (Debian nftables.service ExecStop would run global 'nft flush ruleset')"
 fi
 
+if [ -n "$REQUESTED_HA_PHASE" ] && [ -n "$RECORDED_HA_PHASE" ] && [ "$REQUESTED_HA_PHASE" != "$RECORDED_HA_PHASE" ]; then
+  fail "HA_FIREWALL_PHASE_MISMATCH: --expected-ha-firewall-phase=${REQUESTED_HA_PHASE} conflicts with /opt/secure-home/provenance.json ha_firewall_phase=${RECORDED_HA_PHASE}"
+fi
+
+if [ "$REQUIRE_ONBOARDING_READY" -eq 1 ] && [ "$EXPECTED_HA_PHASE" != "phase1" ]; then
+  fail "ONBOARDING_NOT_READY: --require-onboarding-ready strictly requires ha_firewall_phase=phase1 (expected/recorded phase is '${EXPECTED_HA_PHASE}')"
+fi
+
 nft_conf="$(host_path /etc/nftables.conf)"
 if [ -r "$nft_conf" ]; then
   if grep -qE 'policy[[:space:]]+drop' "$nft_conf" 2>/dev/null; then
@@ -602,8 +737,10 @@ if [ -r "$nft_conf" ]; then
   if [ "$OFFLINE_MODE" -eq 0 ] && grep -qE '^[[:space:]]*define[[:space:]]+LAN_SUBNET[[:space:]]*=[[:space:]]*192\.0\.2\.0/24\b' "$nft_conf" 2>/dev/null; then
     fail "/etc/nftables.conf still contains RFC 5737 placeholder 192.0.2.0/24 (substitute household LAN CIDR)"
   fi
-  if command -v python3 >/dev/null 2>&1; then
-    phase_check="$(python3 - "$nft_conf" "$RECORDED_HA_PHASE" <<'PY'
+  if [ "$EXPECTED_HA_PHASE" = "invalid" ]; then
+    fail "INVALID_HA_FIREWALL_PHASE: cannot validate /etc/nftables.conf against invalid recorded provenance (${PROV_PRE_ISSUES})"
+  elif command -v python3 >/dev/null 2>&1; then
+    phase_check="$(python3 - "$nft_conf" "$EXPECTED_HA_PHASE" <<'PY'
 import re, sys
 from pathlib import Path
 text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
@@ -637,33 +774,669 @@ else:
 PY
 )"
     if [ "$phase_check" = "OK" ]; then
-      pass "/etc/nftables.conf matches managed ha_firewall_phase=${RECORDED_HA_PHASE}"
+      pass "/etc/nftables.conf matches managed ha_firewall_phase=${EXPECTED_HA_PHASE}"
     else
-      fail "/etc/nftables.conf failed ha_firewall_phase=${RECORDED_HA_PHASE} check (${phase_check#FAIL:})"
+      fail "/etc/nftables.conf failed ha_firewall_phase=${EXPECTED_HA_PHASE} check (${phase_check#FAIL:})"
     fi
   fi
 else
   fail "/etc/nftables.conf is missing or unreadable"
 fi
 
-live_ruleset="$(fixture_get "NFT_RULESET" 2>/dev/null || echo '')"
-if [ -z "$live_ruleset" ] && [ "$OFFLINE_MODE" -eq 0 ] && [ "$(id -u)" -eq 0 ] && command -v nft >/dev/null 2>&1; then
-  live_ruleset="$(nft list ruleset 2>/dev/null || echo '')"
-fi
-
-if [ -n "$live_ruleset" ]; then
-  if printf '%s\n' "$live_ruleset" | grep -qE 'hook input .*policy drop'; then
-    pass "Live kernel nftables ruleset enforces input policy drop"
-  else
-    fail "Live kernel nftables ruleset does NOT enforce input policy drop"
-  fi
-  if printf '%s\n' "$live_ruleset" | grep -qE 'chain[[:space:]]+docker_user_guard\b'; then
-    pass "Live kernel nftables ruleset includes chain docker_user_guard"
-  else
-    fail "Live kernel nftables ruleset is missing chain docker_user_guard (install deploy/pi/nftables-home-pi.conf)"
+# Verify effective live kernel `table inet secure_home_host` (fails closed on
+# missing table, unavailable live inspection, or phase mismatch between disk and kernel!)
+live_table_text=""
+live_inspect_error=""
+if fixture_has_key "NFT_RULESET"; then
+  live_table_text="$(fixture_get "NFT_RULESET" 2>/dev/null || echo '')"
+  if [ -z "$live_table_text" ]; then
+    live_inspect_error="MISSING_LIVE_TABLE: fixture NFT_RULESET is empty (table inet secure_home_host missing)"
   fi
 else
-  warn "Run with sudo to verify live kernel nftables ruleset (skipping privileged netfilter read)"
+  if ! command -v "$NFT_CMD" >/dev/null 2>&1; then
+    live_inspect_error="LIVE_INSPECTION_UNAVAILABLE: nft binary '${NFT_CMD}' not found; cannot inspect live kernel table inet secure_home_host"
+  else
+    nft_err_file="$(mktemp)"
+    nft_list_rc=0
+    live_table_text="$("$NFT_CMD" list table inet secure_home_host 2>"$nft_err_file")" || nft_list_rc=$?
+    nft_err_msg="$(tr '\n' ' ' < "$nft_err_file" | sed -e 's/[[:space:]]\+/ /g' -e 's/^ //;s/ $//')"
+    if [ "$nft_list_rc" -eq 0 ]; then
+      if [ -z "$live_table_text" ]; then
+        live_inspect_error="LIVE_INSPECTION_UNAVAILABLE: '${NFT_CMD} list table inet secure_home_host' returned empty output"
+      fi
+    else
+      nft_tables_rc=0
+      nft_tables_out=""
+      nft_tables_out="$("$NFT_CMD" list tables 2>"$nft_err_file")" || nft_tables_rc=$?
+      nft_tables_err="$(tr '\n' ' ' < "$nft_err_file" | sed -e 's/[[:space:]]\+/ /g' -e 's/^ //;s/ $//')"
+      if [ "$nft_tables_rc" -eq 0 ]; then
+        if printf '%s\n' "$nft_tables_out" | grep -qxE 'table[[:space:]]+inet[[:space:]]+secure_home_host'; then
+          live_inspect_error="LIVE_INSPECTION_UNAVAILABLE: '${NFT_CMD} list table inet secure_home_host' failed (${nft_err_msg:-rc=$nft_list_rc}) despite table being listed"
+        else
+          live_inspect_error="MISSING_LIVE_TABLE: live kernel is missing table inet secure_home_host (load /etc/nftables.conf or re-run prepare-host.sh --apply)"
+        fi
+      else
+        live_inspect_error="LIVE_INSPECTION_UNAVAILABLE: cannot read live kernel table inet secure_home_host (${nft_tables_err:-${nft_err_msg:-rc=$nft_list_rc}}; re-run with sudo)"
+      fi
+    fi
+    rm -f "$nft_err_file"
+  fi
+fi
+
+live_target_phase="$EXPECTED_HA_PHASE"
+if [ "$REQUIRE_ONBOARDING_READY" -eq 1 ]; then
+  live_target_phase="phase1"
+fi
+
+if [ -n "$live_inspect_error" ]; then
+  fail "$live_inspect_error"
+  if [ "$REQUIRE_ONBOARDING_READY" -eq 1 ]; then
+    fail "ONBOARDING_NOT_READY: cannot confirm Phase 1 onboarding isolation without live kernel table inet secure_home_host"
+  fi
+elif [ "$live_target_phase" = "invalid" ]; then
+  fail "INVALID_HA_FIREWALL_PHASE: cannot validate live table inet secure_home_host against invalid recorded provenance"
+elif command -v python3 >/dev/null 2>&1; then
+  live_check_res="$(python3 - "$live_target_phase" "$EFFECTIVE_LAN_IFACE" "$EFFECTIVE_TAILSCALE_IFACE" "$nft_conf" "$live_table_text" <<'PY'
+import ipaddress
+import re
+import sys
+from pathlib import Path
+
+phase = sys.argv[1]
+lan_iface = sys.argv[2]
+ts_iface = sys.argv[3]
+nft_conf_path = Path(sys.argv[4])
+raw_text = sys.argv[5]
+
+
+def blank_all_quotes(text: str) -> str:
+    """Replace contents of all double-quoted strings with empty quotes (quote-aware)."""
+    out: list[str] = []
+    in_quote = False
+    esc = False
+    for ch in text:
+        if in_quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+                out.append('"')
+            continue
+        if ch == '"':
+            in_quote = True
+            out.append('"')
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def strip_comments_outside_quotes(text: str) -> str:
+    """Strip `# ...` comments only when outside double-quoted strings."""
+    out: list[str] = []
+    in_quote = False
+    esc = False
+    in_comment = False
+    for ch in text:
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                out.append(ch)
+            continue
+        if in_quote:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+            continue
+        if ch == "#":
+            in_comment = True
+            continue
+        if ch == '"':
+            in_quote = True
+            out.append(ch)
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def strip_non_iface_quotes(stmt: str) -> str:
+    """Preserve quoted interface names after iifname/oifname; blank all other string literals."""
+    out: list[str] = []
+    idx = 0
+    n = len(stmt)
+    while idx < n:
+        ch = stmt[idx]
+        if ch == '"':
+            prefix = "".join(out)
+            keep_literal = bool(
+                re.search(r"\b(?:iifname|oifname)\s*(?:!=|==)?\s*(?:\{\s*(?:[^}]*,\s*)?)?$", prefix)
+            )
+            end = idx + 1
+            esc = False
+            while end < n:
+                c2 = stmt[end]
+                if esc:
+                    esc = False
+                elif c2 == "\\":
+                    esc = True
+                elif c2 == '"':
+                    end += 1
+                    break
+                end += 1
+            if keep_literal:
+                out.append(stmt[idx:end])
+            else:
+                out.append('""')
+            idx = end
+        else:
+            out.append(ch)
+            idx += 1
+    return "".join(out)
+
+
+def extract_block(text: str, header_re: str) -> str | None:
+    sanitized = blank_all_quotes(strip_comments_outside_quotes(text))
+    # Map matches on quote-blanked text back by searching directly with quote-aware brace scan:
+    # Since blank_all_quotes can shrink string lengths, locate block in comment-stripped text
+    # ensuring match occurs outside quotes.
+    no_comments = strip_comments_outside_quotes(text)
+    for m in re.finditer(header_re, no_comments):
+        # Verify match start is not inside quotes
+        in_q = False
+        esc = False
+        for ch in no_comments[: m.start()]:
+            if in_q:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_q = False
+            elif ch == '"':
+                in_q = True
+        if in_q:
+            continue
+        brace_start = no_comments.find("{", m.end() - 1)
+        if brace_start == -1:
+            continue
+        depth = 0
+        in_quote = False
+        esc = False
+        for idx in range(brace_start, len(no_comments)):
+            ch = no_comments[idx]
+            if in_quote:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_quote = False
+                continue
+            if ch == '"':
+                in_quote = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return no_comments[brace_start + 1 : idx]
+    _ = sanitized
+    return None
+
+
+def split_statements(body: str) -> list[str]:
+    stmts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_quote = False
+    esc = False
+    for ch in body:
+        if in_quote:
+            buf.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+            continue
+        if ch == '"':
+            in_quote = True
+            buf.append(ch)
+            continue
+        if ch == "{":
+            depth += 1
+            buf.append(ch)
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch in (";", "\n") and depth == 0:
+            stmt = "".join(buf).strip()
+            if stmt:
+                stmts.append(stmt)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+
+def extract_configured_lan_subnet(conf_path: Path) -> ipaddress.IPv4Network | None:
+    if not conf_path.is_file():
+        return None
+    try:
+        raw = conf_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    clean = strip_comments_outside_quotes(raw)
+    m = re.search(r"^\s*define\s+LAN_SUBNET\s*=\s*([0-9./]+)\b", clean, flags=re.M)
+    if not m:
+        return None
+    try:
+        net = ipaddress.IPv4Network(m.group(1), strict=False)
+    except ValueError:
+        return None
+    if net.prefixlen == 0:
+        return None
+    return net
+
+
+def _port_spec_contains(spec: str, target_port: int, op: str) -> bool:
+    s = spec.strip()
+    if op == "!=":
+        return not _port_spec_contains(s, target_port, "==")
+    if op in ("<", "<=", ">", ">="):
+        if not s.isdigit():
+            return True
+        v = int(s)
+        if op == "<":
+            return target_port < v
+        if op == "<=":
+            return target_port <= v
+        if op == ">":
+            return target_port > v
+        return target_port >= v
+    if s.startswith("{") and s.endswith("}"):
+        inner = s[1:-1]
+        for elem in inner.split(","):
+            elem = elem.strip()
+            if not elem:
+                continue
+            if _port_spec_contains(elem, target_port, "=="):
+                return True
+        return False
+    m_range = re.fullmatch(r"(\d+)\s*-\s*(\d+)", s)
+    if m_range:
+        lo, hi = int(m_range.group(1)), int(m_range.group(2))
+        return lo <= target_port <= hi
+    if s.isdigit():
+        return int(s) == target_port
+    return False
+
+
+_DPORT_RE = re.compile(
+    r"\b(tcp|udp|th)\s+dport\s*(?:(==|!=|<=|>=|<|>)\s*)?(\{[^}]*\}|\d+\s*-\s*\d+|\d+)"
+)
+
+
+def rule_matches_port(no_quotes_stmt: str, proto: str, target_port: int) -> bool:
+    allowed = {proto, "th"}
+    for m in _DPORT_RE.finditer(no_quotes_stmt):
+        p_kind, op, spec = m.group(1), (m.group(2) or "=="), m.group(3)
+        if p_kind in allowed and _port_spec_contains(spec, target_port, op):
+            return True
+    return False
+
+
+def has_explicit_tcp_or_th_dport(no_quotes_stmt: str) -> bool:
+    return any(m.group(1) in ("tcp", "th") for m in _DPORT_RE.finditer(no_quotes_stmt))
+
+
+def has_explicit_udp_only(no_quotes_stmt: str) -> bool:
+    if re.search(r"\b(?:tcp|th)\b", no_quotes_stmt):
+        return False
+    return bool(
+        re.search(r"\budp\s+(?:dport|sport)\b", no_quotes_stmt)
+        or re.search(r"\bmeta\s+l4proto\s+udp\b", no_quotes_stmt)
+    )
+
+
+def has_explicit_icmp_only(no_quotes_stmt: str) -> bool:
+    if re.search(r"\b(?:tcp|udp|th)\b", no_quotes_stmt):
+        return False
+    return bool(
+        re.search(r"\bicmpv?6?\s+type\b", no_quotes_stmt)
+        or re.search(r"\bmeta\s+l4proto\s+(?:icmp|icmpv6|ipv6-icmp)\b", no_quotes_stmt)
+    )
+
+
+def is_established_related_only(no_quotes_stmt: str) -> bool:
+    m = re.search(r"\bct\s+state\s+(\{[^}]*\}|[A-Za-z,]+)", no_quotes_stmt)
+    if not m:
+        return False
+    raw_states = m.group(1).strip("{}").replace(" ", "")
+    states = {tok for tok in raw_states.split(",") if tok}
+    return bool(states) and states.issubset({"established", "related"})
+
+
+def is_ct_invalid_only(no_quotes_stmt: str) -> bool:
+    m = re.search(r"\bct\s+state\s+(\{[^}]*\}|[A-Za-z,]+)", no_quotes_stmt)
+    if not m:
+        return False
+    raw_states = m.group(1).strip("{}").replace(" ", "")
+    states = {tok for tok in raw_states.split(",") if tok}
+    return states == {"invalid"}
+
+
+def is_strict_loopback_only(iface_clean: str) -> bool:
+    return bool(re.search(r'^\s*iifname\s+(?:==\s*)?"lo"(?:\s|$)', iface_clean))
+
+
+def is_safe_non_8123_rule(no_quotes_stmt: str, iface_clean: str) -> bool:
+    """Return True only if the rule cannot accept/branch on unsolicited non-loopback 8123/tcp."""
+    if is_strict_loopback_only(iface_clean):
+        return True
+    if is_established_related_only(no_quotes_stmt):
+        return True
+    if has_explicit_icmp_only(no_quotes_stmt):
+        return True
+    if has_explicit_udp_only(no_quotes_stmt):
+        return True
+    if has_explicit_tcp_or_th_dport(no_quotes_stmt) and not rule_matches_port(
+        no_quotes_stmt, "tcp", 8123
+    ):
+        return True
+    return False
+
+
+def rule_is_accept(no_quotes_stmt: str) -> bool:
+    return bool(re.search(r"\baccept\s*$", no_quotes_stmt))
+
+
+def rule_is_drop_or_reject(no_quotes_stmt: str) -> bool:
+    return bool(re.search(r"\b(?:drop|reject(?:\b.*)?)\s*$", no_quotes_stmt))
+
+
+def rule_is_jump_or_goto(no_quotes_stmt: str) -> bool:
+    return bool(re.search(r"\b(?:jump|goto)\s+\S+|\bvmap\b", no_quotes_stmt))
+
+
+def extract_ipv4_saddr(no_quotes_stmt: str) -> ipaddress.IPv4Network | None:
+    m = re.search(
+        r"\bip\s+saddr\s+(?:==\s*)?(\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?)\b",
+        no_quotes_stmt,
+    )
+    if not m:
+        return None
+    try:
+        return ipaddress.IPv4Network(m.group(1), strict=False)
+    except ValueError:
+        return None
+
+
+table_body = extract_block(raw_text, r"\btable\s+inet\s+secure_home_host\s*\{")
+if table_body is None:
+    print("FAIL|MISSING_LIVE_TABLE: live ruleset does not contain table inet secure_home_host")
+    sys.exit(0)
+
+input_body = extract_block(table_body, r"\bchain\s+input\s*\{")
+if input_body is None:
+    print("FAIL|LIVE_FIREWALL_INVALID: live table inet secure_home_host is missing chain input")
+    sys.exit(0)
+
+docker_guard_body = extract_block(table_body, r"\bchain\s+docker_user_guard\s*\{")
+if docker_guard_body is None:
+    print("FAIL|LIVE_FIREWALL_INVALID: live table inet secure_home_host is missing chain docker_user_guard")
+    sys.exit(0)
+
+# Strictly verify chain input base header with ALL quoted strings blanked so
+# `log prefix "policy drop "` can NEVER spoof `policy drop` on a `policy accept` chain!
+input_body_no_quotes = blank_all_quotes(input_body)
+if re.search(r"\bpolicy\s+accept\b", input_body_no_quotes):
+    print("FAIL|LIVE_FIREWALL_INVALID: live table inet secure_home_host chain input declares policy accept (expected policy drop)")
+    sys.exit(0)
+
+header_re = re.compile(
+    r"^\s*type\s+filter\s+hook\s+input\b[^;\n]*;\s*policy\s+drop\s*(?:;|\n|$)"
+)
+header_m = header_re.match(input_body_no_quotes)
+if not header_m:
+    print("FAIL|LIVE_FIREWALL_INVALID: live table inet secure_home_host chain input base header does NOT enforce hook input with policy drop")
+    sys.exit(0)
+
+# Split remaining rule statements in exact evaluation order (skipping the verified base header)
+raw_stmts = split_statements(input_body)
+rule_stmts: list[tuple[str, str]] = []
+for raw_s in raw_stmts:
+    nq = re.sub(r'\s+comment\s+""\s*$', "", blank_all_quotes(raw_s)).strip()
+    if not nq or re.match(r"^\s*type\s+filter\s+hook\s+input\b", nq) or re.fullmatch(r"policy\s+drop", nq):
+        continue
+    ic = re.sub(r'\s+comment\s+""\s*$', "", strip_non_iface_quotes(raw_s)).strip()
+    rule_stmts.append((nq, ic))
+
+lan_if_re = rf'^\s*iifname\s+(?:==\s*)?"{re.escape(lan_iface)}"\s+'
+ts_if_re = rf'^\s*iifname\s+(?:==\s*)?"{re.escape(ts_iface)}"\s+'
+tailscale_cgnat = ipaddress.IPv4Network("100.64.0.0/10")
+
+# Strict positive-allowlist grammar for the universal Stage A Phase 1 drop rule:
+# ONLY allows `iifname != "lo"`, matching TCP/TH dport covering 8123, optional
+# non-filtering counter/log actions, and `drop`. Explicitly rejects ANY narrowing
+# predicate (ip/ip6 daddr/saddr, meta nfproto, tcp sport, ct state, limit rate, etc.).
+_UNIVERSAL_P1_DROP_RE = re.compile(
+    r'^\s*iifname\s*!=\s*"lo"\s+'
+    r"(?:(?:meta\s+l4proto\s+tcp\s+)?tcp|th)\s+dport\s+(?:==\s*)?"
+    r"(?P<port_spec>\{[^}]*\}|\d+\s*-\s*\d+|\d+)"
+    r'(?:\s+(?:counter(?:\s+packets\s+\d+\s+bytes\s+\d+)?|log(?:\s+prefix\s+""|\s+level\s+\S+|\s+flags\s+\S+|\s+group\s+\d+|\s+snaplen\s+\d+|\s+queue-threshold\s+\d+)*))*'
+    r"\s+drop\s*$"
+)
+
+
+def is_universal_p1_8123_drop(iface_clean: str) -> bool:
+    m = _UNIVERSAL_P1_DROP_RE.fullmatch(iface_clean)
+    if not m:
+        return False
+    return _port_spec_contains(m.group("port_spec"), 8123, "==")
+
+
+p1_drop_indices = [
+    idx for idx, (_nq, ic) in enumerate(rule_stmts) if is_universal_p1_8123_drop(ic)
+]
+
+if phase == "phase1":
+    errs = []
+    if not p1_drop_indices:
+        errs.append(
+            'missing universal non-loopback `iifname != "lo" tcp dport 8123 ... drop` rule '
+            "(must not carry narrowing predicates such as ip/ip6 daddr, meta nfproto, ct state, or limit rate)"
+        )
+
+    for idx, (nq, ic) in enumerate(rule_stmts):
+        if rule_is_jump_or_goto(nq):
+            errs.append(
+                f"rule #{idx + 1} performs jump/goto/vmap (forbidden anywhere in phase1 input chain)"
+            )
+        elif not is_strict_loopback_only(ic) and rule_is_accept(nq):
+            if rule_matches_port(nq, "tcp", 8123):
+                errs.append(f"rule #{idx + 1} accepts TCP port 8123 (forbidden in phase1)")
+            elif not is_safe_non_8123_rule(nq, ic):
+                errs.append(
+                    f"rule #{idx + 1} performs blanket/broad accept (forbidden anywhere in phase1 input chain)"
+                )
+        if rule_is_accept(nq) and (
+            rule_matches_port(nq, "udp", 5353) or rule_matches_port(nq, "udp", 1900)
+        ):
+            errs.append(f"rule #{idx + 1} accepts UDP 5353/1900 discovery ports (forbidden in phase1)")
+
+    if errs:
+        print("FAIL|LIVE_FIREWALL_PHASE_MISMATCH: expected live ha_firewall_phase=phase1, but " + "; ".join(errs))
+    else:
+        print("OK|phase1")
+
+elif phase == "phase2":
+    errs = []
+    configured_lan_net = extract_configured_lan_subnet(nft_conf_path)
+    if configured_lan_net is None:
+        errs.append(f"cannot determine valid non-/0 LAN_SUBNET from {nft_conf_path}")
+
+    if p1_drop_indices:
+        errs.append("live chain input still contains phase1 non-loopback 8123/tcp drop rule")
+
+    lan_8123_idx: int | None = None
+    ts_8123_idx: int | None = None
+    udp_5353_idx: int | None = None
+    udp_1900_idx: int | None = None
+    ipv6_mdns_idx: int | None = None
+
+    for idx, (nq, ic) in enumerate(rule_stmts):
+        if rule_is_jump_or_goto(nq):
+            errs.append(
+                f"rule #{idx + 1} performs jump/goto/vmap (forbidden anywhere in phase2 input chain)"
+            )
+            continue
+
+        if (
+            rule_is_drop_or_reject(nq)
+            and rule_matches_port(nq, "tcp", 8123)
+            and not is_ct_invalid_only(nq)
+        ):
+            errs.append(f"rule #{idx + 1} drops/rejects TCP port 8123 (forbidden in phase2)")
+
+        saddr_v4 = extract_ipv4_saddr(nq)
+        # Reject any /0 (0.0.0.0/0), blanket, broad port-range, or unconfigured-subnet 8123/tcp accept rule!
+        if not is_strict_loopback_only(ic) and rule_is_accept(nq) and not is_safe_non_8123_rule(nq, ic):
+            if not rule_matches_port(nq, "tcp", 8123):
+                errs.append(
+                    f"rule #{idx + 1} performs blanket/unscoped accept (must scope HA 8123/tcp strictly to {lan_iface} {configured_lan_net} or {ts_iface} {tailscale_cgnat})"
+                )
+                continue
+            if saddr_v4 is not None and saddr_v4.prefixlen == 0:
+                errs.append(f"rule #{idx + 1} accepts 8123/tcp from 0.0.0.0/0 (forbidden)")
+                continue
+            exact_8123 = bool(re.search(r"\btcp\s+dport\s+8123\b", nq)) and not re.search(
+                r"\btcp\s+dport\s*(?:!=|<=|>=|<|>|\{|\d+\s*-)", nq
+            )
+            is_lan_match = (
+                exact_8123
+                and configured_lan_net is not None
+                and bool(re.search(lan_if_re, ic))
+                and saddr_v4 == configured_lan_net
+            )
+            is_ts_match = exact_8123 and bool(re.search(ts_if_re, ic)) and saddr_v4 == tailscale_cgnat
+            if is_lan_match and lan_8123_idx is None:
+                lan_8123_idx = idx
+            elif is_ts_match and ts_8123_idx is None:
+                ts_8123_idx = idx
+            elif not (is_lan_match or is_ts_match):
+                errs.append(
+                    f"rule #{idx + 1} accepts 8123/tcp for unexpected interface/subnet/port-spec "
+                    f"(expected exact tcp dport 8123 on {lan_iface} {configured_lan_net} or {ts_iface} {tailscale_cgnat})"
+                )
+
+        if configured_lan_net is not None and rule_is_accept(nq) and re.search(lan_if_re, ic):
+            if saddr_v4 == configured_lan_net:
+                if rule_matches_port(nq, "udp", 5353) and udp_5353_idx is None:
+                    udp_5353_idx = idx
+                if rule_matches_port(nq, "udp", 1900) and udp_1900_idx is None:
+                    udp_1900_idx = idx
+            if (
+                re.search(r"\bip6\s+saddr\s+fe80::/10\b", nq)
+                and rule_matches_port(nq, "udp", 5353)
+                and ipv6_mdns_idx is None
+            ):
+                ipv6_mdns_idx = idx
+
+    if lan_8123_idx is None:
+        errs.append(f"missing LAN ({lan_iface}, {configured_lan_net}) 8123/tcp accept rule")
+    if ts_8123_idx is None:
+        errs.append(f"missing Tailscale ({ts_iface}, 100.64.0.0/10) 8123/tcp accept rule")
+    if udp_5353_idx is None or udp_1900_idx is None:
+        errs.append(
+            f"missing LAN ({lan_iface}, {configured_lan_net}) IPv4 UDP 5353/1900 discovery accept rule(s)"
+        )
+    if ipv6_mdns_idx is None:
+        errs.append(f"missing LAN ({lan_iface}) IPv6 fe80::/10 UDP 5353 mDNS accept rule")
+
+    # Verify NO broad/unscoped drop/reject rule precedes ANY required Phase 2 accept rule!
+    max_accept_idx = max(
+        [
+            i
+            for i in (lan_8123_idx, ts_8123_idx, udp_5353_idx, udp_1900_idx, ipv6_mdns_idx)
+            if i is not None
+        ],
+        default=-1,
+    )
+    if max_accept_idx >= 0:
+        for idx in range(max_accept_idx):
+            nq, ic = rule_stmts[idx]
+            if is_ct_invalid_only(nq):
+                continue
+            if rule_is_drop_or_reject(nq) and not is_safe_non_8123_rule(nq, ic):
+                errs.append(
+                    f"rule #{idx + 1} broadly drops/rejects traffic before phase2 HA accept rule(s)"
+                )
+
+    if errs:
+        print("FAIL|LIVE_FIREWALL_PHASE_MISMATCH: expected live ha_firewall_phase=phase2, but " + "; ".join(errs))
+    else:
+        print("OK|phase2")
+
+elif phase == "none":
+    errs = []
+    if p1_drop_indices:
+        errs.append("live chain input still contains phase1 8123/tcp drop rule (expected phase none)")
+    for idx, (nq, ic) in enumerate(rule_stmts):
+        if rule_is_jump_or_goto(nq):
+            errs.append(
+                f"rule #{idx + 1} performs jump/goto/vmap (forbidden anywhere in phase none input chain)"
+            )
+        elif not is_strict_loopback_only(ic):
+            if rule_is_accept(nq) and not is_safe_non_8123_rule(nq, ic):
+                errs.append(f"rule #{idx + 1} permits 8123/tcp or blanket accept (forbidden in phase none)")
+            elif rule_is_drop_or_reject(nq) and rule_matches_port(nq, "tcp", 8123) and not is_ct_invalid_only(nq):
+                errs.append(f"rule #{idx + 1} contains explicit 8123/tcp drop/reject (expected phase none)")
+        if rule_is_accept(nq) and (
+            rule_matches_port(nq, "udp", 5353) or rule_matches_port(nq, "udp", 1900)
+        ):
+            errs.append(f"rule #{idx + 1} accepts UDP 5353/1900 discovery ports (forbidden in phase none)")
+
+    if errs:
+        print("FAIL|LIVE_FIREWALL_PHASE_MISMATCH: expected live ha_firewall_phase=none, but " + "; ".join(errs))
+    else:
+        print("OK|none")
+else:
+    print(f"FAIL|INVALID_HA_FIREWALL_PHASE: unsupported phase {phase!r}")
+PY
+)"
+  case "$live_check_res" in
+    OK\|*)
+      pass "Live kernel table inet secure_home_host enforces input policy drop, chain docker_user_guard, and effective ha_firewall_phase=${live_target_phase}"
+      if [ "$REQUIRE_ONBOARDING_READY" -eq 1 ]; then
+        pass "Stage A onboarding isolation verified in live kernel (ha_firewall_phase=phase1; non-loopback 8123/tcp dropped, zero 8123/tcp accept rules)"
+      fi
+      info "Live kernel table inet secure_home_host verified; separately confirm external LAN/Tailscale reachability from an operator workstation before claiming HA UI accessibility or isolation externally."
+      ;;
+    FAIL\|*)
+      fail "${live_check_res#FAIL|}"
+      if [ "$REQUIRE_ONBOARDING_READY" -eq 1 ]; then
+        fail "ONBOARDING_NOT_READY: live kernel table inet secure_home_host failed Phase 1 onboarding isolation verification"
+      fi
+      ;;
+    *)
+      fail "LIVE_INSPECTION_UNAVAILABLE: unexpected live nftables verifier output (${live_check_res:-empty})"
+      if [ "$REQUIRE_ONBOARDING_READY" -eq 1 ]; then
+        fail "ONBOARDING_NOT_READY: live kernel table inet secure_home_host verification failed unexpectedly"
+      fi
+      ;;
+  esac
+else
+  fail "LIVE_INSPECTION_UNAVAILABLE: python3 is required to verify live kernel table inet secure_home_host"
 fi
 
 # ---------------------------------------------------------------------------
@@ -979,36 +1752,81 @@ fi
 
 PROV_INC="$(host_path /opt/secure-home/provenance.incomplete.json)"
 if [ -e "$PROV_INC" ]; then
-  fail "/opt/secure-home/provenance.incomplete.json exists (previous prepare-host.sh run was interrupted or rolled back)"
+  fail "INCOMPLETE_PROVENANCE: /opt/secure-home/provenance.incomplete.json exists (previous prepare-host.sh run was interrupted or rolled back)"
 fi
 
 PROV_JSON="$(host_path /opt/secure-home/provenance.json)"
 if [ -r "$PROV_JSON" ] && command -v python3 >/dev/null 2>&1; then
-  prov_ok="$(python3 - "$PROV_JSON" "$REQUESTED_STAGE" <<'PY'
+  prov_ok="$(python3 - "$PROV_JSON" "$REQUESTED_STAGE" "$REQUESTED_HA_PHASE" <<'PY'
 import json, re, sys
 try:
     obj = json.loads(open(sys.argv[1], encoding="utf-8").read())
+    if not isinstance(obj, dict):
+        print("DAMAGED_PROVENANCE:root_not_object")
+        sys.exit(0)
     req_stage = sys.argv[2]
-    prov_stage = obj.get("stage", "full")
+    req_ha_phase = sys.argv[3]
+    files = obj.get("files")
+    files_valid = (
+        isinstance(files, list)
+        and len(files) > 0
+        and all(isinstance(x, dict) and isinstance(x.get("id"), str) for x in files)
+    )
+    file_ids = {x["id"] for x in files} if files_valid else set()
+    has_stage = "stage" in obj
+    has_ha_phase = "ha_firewall_phase" in obj
+    applied_at = obj.get("applied_at_utc") or obj.get("generated_at_utc")
+    is_legacy_full = (
+        not has_stage
+        and not has_ha_phase
+        and obj.get("schema_version") == "1.0.0"
+        and obj.get("status") in (None, "COMPLETE")
+        and files_valid
+        and isinstance(applied_at, str)
+        and bool(applied_at.strip())
+        and {"tmpfiles-secure-home", "systemd-secrets-mount"}.issubset(file_ids)
+    )
+    prov_stage = "full" if is_legacy_full else (obj.get("stage") if has_stage else None)
+    prov_ha_phase = "none" if is_legacy_full else (obj.get("ha_firewall_phase") if has_ha_phase else None)
     raw_li = obj.get("lan_iface")
+    raw_ti = obj.get("tailscale_iface")
     iface_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}$")
     if not (
         obj.get("schema_version") == "1.0.0"
         and obj.get("status") in (None, "COMPLETE")
-        and isinstance(obj.get("files"), list)
-        and obj.get("manifest_sha256")
+        and files_valid
+        and isinstance(obj.get("manifest_sha256"), str)
+        and bool(obj.get("manifest_sha256").strip())
     ):
-        print("BAD_SCHEMA")
-    elif prov_stage not in ("stage-a", "full"):
-        print(f"BAD_STAGE:{prov_stage}")
+        print("DAMAGED_PROVENANCE:BAD_SCHEMA")
+    elif not isinstance(prov_stage, str) or prov_stage not in ("stage-a", "full"):
+        print(f"INVALID_STAGE:{prov_stage!r}")
     elif req_stage and prov_stage != req_stage:
         print(f"STAGE_MISMATCH:expected={req_stage},recorded={prov_stage}")
-    elif raw_li is not None and (not isinstance(raw_li, str) or raw_li == "lo" or not iface_re.fullmatch(raw_li)):
+    elif not isinstance(prov_ha_phase, str) or prov_ha_phase not in ("none", "phase1", "phase2"):
+        print(f"INVALID_HA_FIREWALL_PHASE:{prov_ha_phase!r}")
+    elif req_ha_phase and prov_ha_phase != req_ha_phase:
+        print(f"HA_FIREWALL_PHASE_MISMATCH:expected={req_ha_phase},recorded={prov_ha_phase}")
+    elif "lan_iface" in obj and (not isinstance(raw_li, str) or raw_li == "lo" or not iface_re.fullmatch(raw_li)):
         print("BAD_LAN_IFACE")
+    elif "tailscale_iface" in obj and (not isinstance(raw_ti, str) or raw_ti == "lo" or not iface_re.fullmatch(raw_ti)):
+        print("BAD_TAILSCALE_IFACE")
+    elif isinstance(raw_li, str) and isinstance(raw_ti, str) and raw_li == raw_ti:
+        print("INVALID_PROVENANCE_INTERFACE:identical_lan_and_tailscale_iface")
     else:
-        print("OK")
+        file_phase_err = ""
+        for item in files:
+            if item.get("id") == "nftables-home-pi" and "ha_firewall_phase" in item:
+                f_hp = item["ha_firewall_phase"]
+                if not isinstance(f_hp, str) or f_hp not in ("none", "phase1", "phase2"):
+                    file_phase_err = f"INVALID_HA_FIREWALL_PHASE:file_phase={f_hp!r}"
+                    break
+                if f_hp != prov_ha_phase:
+                    file_phase_err = f"INVALID_HA_FIREWALL_PHASE:conflicting_file_phase:{f_hp}!={prov_ha_phase}"
+                    break
+        print(file_phase_err if file_phase_err else "OK")
 except Exception:
-    print("BAD_JSON")
+    print("DAMAGED_PROVENANCE:BAD_JSON")
 PY
 )"
   if [ "$prov_ok" = "OK" ]; then
@@ -1016,6 +1834,8 @@ PY
   else
     fail "/opt/secure-home/provenance.json validation failed (${prov_ok})"
   fi
+elif [ -e "$PROV_JSON" ] && [ ! -r "$PROV_JSON" ]; then
+  fail "DAMAGED_PROVENANCE: /opt/secure-home/provenance.json exists but is unreadable (check permissions or re-run with sudo)"
 else
   fail "/opt/secure-home/provenance.json is missing (run prepare-host.sh --apply)"
 fi
