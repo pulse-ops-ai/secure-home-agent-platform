@@ -8,16 +8,17 @@ off-host backup, schema-safe upgrade rollback, bare-metal hardware restore, and
 Stage A / Stage B authorization matrix for running **Home Assistant Container**
 on Debian 13 ARM64 (`home-agent-pi`).
 
-> **Status: lifecycle design and reviewable operational procedure ONLY — NOT
-> YET AUTHORIZED FOR LIVE EXECUTION.**
+> **Status: operational lifecycle procedure + inert Stage A descriptor ONLY —
+> NOT YET AUTHORIZED FOR LIVE EXECUTION.**
 >
-> This runbook is the operational companion to Proposed
-> [ADR-0028](../decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md).
-> No Home Assistant Compose file or configuration file exists under
-> [`deploy/`](../../deploy/README.md), neither
-> [`deploy/AGENTS.md`](../../deploy/AGENTS.md) nor
-> [`deploy/README.md`](../../deploy/README.md) has been amended, and no command
-> below has been applied to `home-agent-pi`.
+> This runbook is the operational companion to
+> [ADR-0028](../decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md)
+> (consult [`governance/STATE.md`](../../governance/STATE.md) for current
+> decision lifecycle). The inert Stage A deployment descriptor lives in
+> [`deploy/home-assistant/`](../../deploy/home-assistant/README.md); live
+> household Home Assistant config and downloaded voice model weights remain
+> strictly excluded from Git, and **no command below has been applied to
+> `home-agent-pi`**.
 >
 > - **Coding agents may NEVER run deployment commands or touch a live host**
 >   ([`deploy/AGENTS.md`](../../deploy/AGENTS.md)).
@@ -211,20 +212,24 @@ Record three non-secret provenance facts alongside every pin bump (and in
 2. Exact immutable `linux/arm64` manifest digest (`sha256:...`) for each image;
 3. Upgrade date and link to reviewed release notes.
 
-### 2.2 Reference container specification (non-authorized preview — NOT in `deploy/` yet)
+### 2.2 Reference container specification (aligned with inert `deploy/home-assistant/docker-compose.yml`)
 
-Until ADR-0028 is accepted and Tier (b) authoring is authorized, no file is
-created under `deploy/home-assistant/`. The target declarative posture for that
-future descriptor combines every control defined in §§2–9:
+The authored inert Stage A deployment descriptor lives in
+[`deploy/home-assistant/docker-compose.yml`](../../deploy/home-assistant/docker-compose.yml)
+(still strictly inert and **not authorized for live host execution** until
+explicit human operator execution authorization). Every service pins a concrete
+verified `linux/arm64` SHA-256 default (`${VAR:-sha256:...}`) so core-only
+`docker compose up -d` never fails variable interpolation before `--profile`
+filtering:
 
 ```yaml
-# REFERENCE SPECIFICATION ONLY — NOT INSTALLED UNDER deploy/ UNTIL ADR-0028
-# ACCEPTANCE AND EXPLICIT STAGE A AUTHORIZATION.
-name: home-assistant-pi
+# ILLUSTRATIVE REFERENCE ALIGNED WITH deploy/home-assistant/docker-compose.yml
+# INERT DESCRIPTOR — LIVE EXECUTION REQUIRES HUMAN OPERATOR AUTHORIZATION.
+name: secure-home-ha-stage-a
 
 services:
   home-assistant:
-    image: 'ghcr.io/home-assistant/home-assistant@sha256:${HA_IMAGE_DIGEST:?Set pinned linux/arm64 SHA-256 digest}'
+    image: 'ghcr.io/home-assistant/home-assistant@${HA_IMAGE_DIGEST:-sha256:f69e2ed497d2b2254c7646ee985d04c1761a290b6224b03d41bdd62f48490276}'
     container_name: home-assistant
     platform: linux/arm64
     # NETWORKING & FIREWALL INVARIANT (aligned verbatim with ADR-0028 & §7.2):
@@ -251,10 +256,10 @@ services:
       - SETGID
       - SETUID
     environment:
-      TZ: America/Chicago
+      TZ: '${TZ:-America/Chicago}'
     volumes:
       - type: bind
-        source: /var/lib/home-assistant/config
+        source: '${HA_CONFIG_DIR:-/var/lib/home-assistant/config}'
         target: /config
         read_only: false
       # OPTIONAL (OMIT BY DEFAULT — see §9.1): host `bluez` is retained on
@@ -282,15 +287,13 @@ services:
     healthcheck:
       test:
         - CMD
-        - curl
-        - '-fsS'
-        - '--max-time'
-        - '4'
-        - 'http://127.0.0.1:8123/manifest.json'
+        - python3
+        - '-c'
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8123/manifest.json', timeout=5)"
       interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 60s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
     logging:
       driver: json-file
       options:
@@ -309,7 +312,7 @@ services:
   wyoming-whisper:
     profiles:
       - voice-local
-    image: 'rhasspy/wyoming-whisper@sha256:${WYOMING_WHISPER_IMAGE_DIGEST:?Set pinned linux/arm64 SHA-256 digest}'
+    image: 'rhasspy/wyoming-whisper@${WYOMING_WHISPER_IMAGE_DIGEST:-sha256:cc2de7bc4e63d71761c549acc122401f7f72f525514f5986345008f749a98930}'
     container_name: wyoming-whisper
     platform: linux/arm64
     command:
@@ -317,6 +320,12 @@ services:
       - '${WYOMING_WHISPER_MODEL:-tiny-int8}'
       - '--language'
       - '${WYOMING_WHISPER_LANGUAGE:-en}'
+      - '--download-dir'
+      - '/data'
+      - '--compute-type'
+      - '${WYOMING_WHISPER_COMPUTE_TYPE:-int8}'
+      - '--beam-size'
+      - '${WYOMING_WHISPER_BEAM_SIZE:-1}'
     networks:
       - voice_local
     ports:
@@ -328,7 +337,7 @@ services:
       - ALL
     volumes:
       - type: bind
-        source: /var/lib/home-assistant/wyoming/whisper
+        source: '${HA_WYOMING_DIR:-/var/lib/home-assistant/wyoming}/whisper'
         target: /data
         read_only: false
     deploy:
@@ -344,13 +353,15 @@ services:
     healthcheck:
       test:
         - CMD
-        - python3
-        - '-c'
-        - "import socket; s = socket.create_connection(('127.0.0.1', 10300), 3); s.close()"
+        - /usr/src/.venv/bin/python3
+        - '-m'
+        - wyoming_faster_whisper.health_check
+        - '--uri'
+        - 'tcp://127.0.0.1:10300'
       interval: 30s
-      timeout: 5s
+      timeout: 15s
       retries: 3
-      start_period: 90s
+      start_period: 300s
     logging:
       driver: json-file
       options:
@@ -361,12 +372,14 @@ services:
   wyoming-piper:
     profiles:
       - voice-local
-    image: 'rhasspy/wyoming-piper@sha256:${WYOMING_PIPER_IMAGE_DIGEST:?Set pinned linux/arm64 SHA-256 digest}'
+    image: 'rhasspy/wyoming-piper@${WYOMING_PIPER_IMAGE_DIGEST:-sha256:4c1ad903203d95493e0cbf36e2b548acc55f445097a7b3eb5f0f475e87ec1ff5}'
     container_name: wyoming-piper
     platform: linux/arm64
     command:
       - '--voice'
       - '${WYOMING_PIPER_VOICE:-en_US-lessac-medium}'
+      - '--download-dir'
+      - '/data'
     networks:
       - voice_local
     ports:
@@ -378,7 +391,7 @@ services:
       - ALL
     volumes:
       - type: bind
-        source: /var/lib/home-assistant/wyoming/piper
+        source: '${HA_WYOMING_DIR:-/var/lib/home-assistant/wyoming}/piper'
         target: /data
         read_only: false
     deploy:
@@ -394,13 +407,15 @@ services:
     healthcheck:
       test:
         - CMD
-        - python3
-        - '-c'
-        - "import socket; s = socket.create_connection(('127.0.0.1', 10200), 3); s.close()"
+        - /usr/src/.venv/bin/python3
+        - '-m'
+        - wyoming_piper.health_check
+        - '--uri'
+        - 'tcp://127.0.0.1:10200'
       interval: 30s
-      timeout: 5s
+      timeout: 15s
       retries: 3
-      start_period: 60s
+      start_period: 300s
     logging:
       driver: json-file
       options:
@@ -1422,7 +1437,7 @@ open SQLite WAL descriptors.** Choose one of two consistent methods:
    - Stage the reviewed `deploy/home-assistant/` descriptor into
      `/opt/secure-home/home-assistant/` (`docker-compose.yml` and non-secret
      `.env`, `0750 root:root`), setting `HA_IMAGE_DIGEST` to the exact
-     `sha256` hex digest recorded in `ha-config-<TS>.manifest.json`'s
+     `sha256:<64-hex>` digest recorded in `ha-config-<TS>.manifest.json`'s
      `repo_digest` / `configured_image` (never a newer floating tag — avoids
      unexpected schema migration during disaster recovery!).
    - Run `docker compose -f /opt/secure-home/home-assistant/docker-compose.yml up -d`

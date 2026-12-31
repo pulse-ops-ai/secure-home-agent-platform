@@ -1,0 +1,239 @@
+# ==============================================================================
+# INERT STAGE A DEPLOYMENT DESCRIPTOR — AUTHORING IS NOT DEPLOYING
+# ==============================================================================
+#
+# Standalone Raspberry Pi 5 (linux/arm64, Debian 13 + Docker Compose) deployment
+# descriptor for Home Assistant Container plus optional loopback-only local
+# speech companions (`profiles: [voice-local]`) for Home Assistant Voice Preview
+# Edition. Governed by ADR-0002, ADR-0009, ADR-0011, and ADR-0028 (consult
+# governance/STATE.md for decision status).
+#
+# LIVE EXECUTION ON home-agent-pi REQUIRES EXPLICIT HUMAN OPERATOR EXECUTION
+# AUTHORIZATION. Coding agents may never run `docker compose up`, pull images,
+# or mutate live hosts (deploy/AGENTS.md).
+#
+# SECURITY AND ISOLATION INVARIANTS:
+#   - Every service pins an immutable linux/arm64 SHA-256 manifest digest
+#     (zero floating tags; concrete defaults prevent core-only interpolation
+#     failures before Docker Compose `--profile` filtering).
+#   - KERNEL MEMORY CGROUP PREREQUISITE: enable `cgroup_enable=memory
+#     cgroup_memory=1` via `deploy/pi/prepare-host.sh --apply
+#     --memory-cgroup-only` and reboot (`docker info --format
+#     '{{.MemoryLimit}}'` = `true`) BEFORE any launch, or Compose memory limits
+#     are silently ignored by the Linux kernel.
+#   - `home-assistant` uses `network_mode: host` for local household LAN
+#     discovery (mDNS/SSDP/HomeKit/Matter). Docker's `DOCKER-USER` forward chain
+#     does NOT filter `network_mode: host` traffic; host `nftables`
+#     `table inet secure_home_host` `chain input` (`policy drop`) is the
+#     authoritative host packet filter (Phase 1 drops non-loopback 8123/tcp for
+#     SSH-tunnel-only onboarding; Phase 2 opens household LAN/Tailscale).
+#   - `wyoming-whisper` and `wyoming-piper` (`profiles: [voice-local]`) attach
+#     strictly to the `voice_local` bridge (reachability only, never trust) and
+#     publish strictly to loopback (`127.0.0.1:10300` and `127.0.0.1:10200` —
+#     zero LAN exposure, Piper web UI port 5000/tcp disabled).
+#   - Disjoint persistent NVMe roots: `/var/lib/home-assistant/config` for Home
+#     Assistant vs. `/var/lib/home-assistant/wyoming/{whisper,piper}` for
+#     reproducible model weights (excluded from encrypted config backups).
+#   - ZERO mounts of `/var/lib/secure-home`, `/opt/secure-home`,
+#     `/run/secure-home/secrets`, `/var/run/docker.sock`, or `/run/dbus`.
+#   - ZERO Stage B services, ZERO Compose `secrets:` block, ZERO HA tokens.
+
+name: secure-home-ha-stage-a
+
+services:
+  home-assistant:
+    # Release: ghcr.io/home-assistant/home-assistant:2026.12.4 (built 2026-12-28T19:57:11Z)
+    # Parent multi-arch OCI index: sha256:c3df3045f5b54ba0d889fe0f584284fb0c0feb249e2cfd93c1908e831d6cbfea
+    # Exact linux/arm64 manifest digest:
+    image: 'ghcr.io/home-assistant/home-assistant@${HA_IMAGE_DIGEST:-sha256:f69e2ed497d2b2254c7646ee985d04c1761a290b6224b03d41bdd62f48490276}'
+    container_name: home-assistant
+    platform: linux/arm64
+    network_mode: host
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Minimal baseline capabilities for official s6-overlay `/init`.
+    # Forbidden capabilities (SYS_ADMIN, SYS_MODULE, SYS_PTRACE, SYS_RAWIO,
+    # NET_ADMIN, NET_RAW) are strictly omitted by default.
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    environment:
+      TZ: '${TZ:-America/Chicago}'
+    volumes:
+      - type: bind
+        source: '${HA_CONFIG_DIR:-/var/lib/home-assistant/config}'
+        target: /config
+        read_only: false
+      # Optional onboard Pi BLE D-Bus mount (`/run/dbus:/run/dbus:ro`) and
+      # deterministic USB radio coordinator (`/dev/serial/by-id/...`) are
+      # intentionally omitted by default (see deploy/home-assistant/README.md).
+    deploy:
+      resources:
+        limits:
+          cpus: '2.00'
+          memory: 2048M
+          pids: 256
+        reservations:
+          memory: 512M
+    restart: unless-stopped
+    stop_grace_period: 60s
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - '-c'
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8123/manifest.json', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '5'
+        compress: 'true'
+
+  # ============================================================================
+  # OPTIONAL V1 LOCAL-FIRST VOICE PROCESSING (`profiles: [voice-local]`)
+  # Launch (operator-only): `docker compose --profile voice-local up -d`
+  # - Loopback-only listeners (`127.0.0.1:10300`, `127.0.0.1:10200`)
+  # - Model cache strictly in `/var/lib/home-assistant/wyoming/` (backup-excluded)
+  # - ZERO Home Assistant tokens; ZERO `/var/lib/home-assistant/config` mount
+  # - One-time outbound HTTPS model download on first start, then 100% offline
+  # ============================================================================
+  wyoming-whisper:
+    profiles:
+      - voice-local
+    # Release: rhasspy/wyoming-whisper:3.13.0 (built 2026-12-15)
+    # Parent multi-arch OCI index: sha256:7f7a34703ccf5ba6bb9343be6c9194caa9422ef2be0cdadb2ea577f092b3dfdd
+    # Exact linux/arm64 manifest digest:
+    image: 'rhasspy/wyoming-whisper@${WYOMING_WHISPER_IMAGE_DIGEST:-sha256:cc2de7bc4e63d71761c549acc122401f7f72f525514f5986345008f749a98930}'
+    container_name: wyoming-whisper
+    platform: linux/arm64
+    command:
+      - '--model'
+      - '${WYOMING_WHISPER_MODEL:-tiny-int8}'
+      - '--language'
+      - '${WYOMING_WHISPER_LANGUAGE:-en}'
+      - '--download-dir'
+      - '/data'
+      - '--compute-type'
+      - '${WYOMING_WHISPER_COMPUTE_TYPE:-int8}'
+      - '--beam-size'
+      - '${WYOMING_WHISPER_BEAM_SIZE:-1}'
+    networks:
+      - voice_local
+    ports:
+      - '127.0.0.1:10300:10300'
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - type: bind
+        source: '${HA_WYOMING_DIR:-/var/lib/home-assistant/wyoming}/whisper'
+        target: /data
+        read_only: false
+    deploy:
+      resources:
+        limits:
+          cpus: '2.00'
+          memory: 1024M
+          pids: 128
+        reservations:
+          memory: 256M
+    restart: unless-stopped
+    stop_grace_period: 15s
+    healthcheck:
+      test:
+        - CMD
+        - /usr/src/.venv/bin/python3
+        - '-m'
+        - wyoming_faster_whisper.health_check
+        - '--uri'
+        - 'tcp://127.0.0.1:10300'
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 300s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '5'
+        compress: 'true'
+
+  wyoming-piper:
+    profiles:
+      - voice-local
+    # Release: rhasspy/wyoming-piper:2.5.7 (built 2026-12-15)
+    # Parent multi-arch OCI index: sha256:c20e2b4db66e4deafab706bc9200243f6848e87d42e17aa9c7c22b7f8b9d7020
+    # Exact linux/arm64 manifest digest:
+    image: 'rhasspy/wyoming-piper@${WYOMING_PIPER_IMAGE_DIGEST:-sha256:4c1ad903203d95493e0cbf36e2b548acc55f445097a7b3eb5f0f475e87ec1ff5}'
+    container_name: wyoming-piper
+    platform: linux/arm64
+    command:
+      - '--voice'
+      - '${WYOMING_PIPER_VOICE:-en_US-lessac-medium}'
+      - '--download-dir'
+      - '/data'
+    networks:
+      - voice_local
+    ports:
+      # Publish ONLY the Wyoming protocol port on loopback.
+      # Piper's optional web UI (`--web-server` / 5000/tcp) stays disabled.
+      - '127.0.0.1:10200:10200'
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - type: bind
+        source: '${HA_WYOMING_DIR:-/var/lib/home-assistant/wyoming}/piper'
+        target: /data
+        read_only: false
+    deploy:
+      resources:
+        limits:
+          cpus: '1.00'
+          memory: 512M
+          pids: 64
+        reservations:
+          memory: 128M
+    restart: unless-stopped
+    stop_grace_period: 15s
+    healthcheck:
+      test:
+        - CMD
+        - /usr/src/.venv/bin/python3
+        - '-m'
+        - wyoming_piper.health_check
+        - '--uri'
+        - 'tcp://127.0.0.1:10200'
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 300s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '5'
+        compress: 'true'
+
+networks:
+  # Reachability only, NEVER trust or authorization (ADR-0002).
+  # Non-internal so loopback port publishing (`127.0.0.1:10200`, `127.0.0.1:10300`)
+  # and one-time outbound HTTPS model downloads work while host nftables
+  # `docker_user_guard` drops unsolicited external ingress into `br-*`.
+  voice_local:
+    driver: bridge
