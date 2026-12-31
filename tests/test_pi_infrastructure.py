@@ -26,6 +26,7 @@ import shutil
 import sqlite3
 import subprocess
 import tarfile
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -203,11 +204,16 @@ def _create_stateful_nft_systemd_sim(
     """
     sim_dir.mkdir(parents=True, exist_ok=True)
     tables_file = sim_dir / "nft_tables.json"
+    defs_file = sim_dir / "nft_table_defs.json"
     units_file = sim_dir / "systemd_units.json"
     nft_log = sim_dir / "nft.log"
     sc_log = sim_dir / "systemctl.log"
 
     tables_file.write_text(json.dumps(initial_tables), encoding="utf-8")
+    defs_file.write_text(
+        json.dumps({t: f"table {t} {{\n}}" for t in initial_tables}),
+        encoding="utf-8",
+    )
     units_file.write_text(
         json.dumps(
             {
@@ -230,24 +236,218 @@ import json, re, sys
 from pathlib import Path
 
 tables_path = Path({str(tables_file)!r})
+defs_path = Path({str(defs_file)!r})
 log_path = Path({str(nft_log)!r})
 args = sys.argv[1:]
 with log_path.open("a", encoding="utf-8") as fh:
     fh.write(" ".join(args) + "\\n")
 
 tables = json.loads(tables_path.read_text(encoding="utf-8"))
+raw_defs = json.loads(defs_path.read_text(encoding="utf-8")) if defs_path.is_file() else {{}}
+defs = {{t: raw_defs.get(t, "table " + t + " {{\\n}}") for t in tables}}
 
 def save() -> None:
     tables_path.write_text(json.dumps(tables), encoding="utf-8")
+    defs_path.write_text(json.dumps(defs), encoding="utf-8")
+
+def strip_comments_and_continuations(text: str) -> str:
+    collapsed = re.sub(r"\\\\\\r?\\n", " ", text)
+    out = []
+    in_q = False
+    esc = False
+    in_comment = False
+    for ch in collapsed:
+        if in_comment:
+            if ch == "\\n":
+                in_comment = False
+                out.append(ch)
+            continue
+        if in_q:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\\\":
+                esc = True
+            elif ch == '"':
+                in_q = False
+            continue
+        if ch == "#":
+            in_comment = True
+            continue
+        if ch == '"':
+            in_q = True
+            out.append(ch)
+            continue
+        out.append(ch)
+    return "".join(out)
+
+def check_syntax(clean: str) -> str | None:
+    depth = 0
+    in_q = False
+    esc = False
+    outside_q = []
+    for ch in clean:
+        if in_q:
+            if esc:
+                esc = False
+            elif ch == "\\\\":
+                esc = True
+            elif ch == '"':
+                in_q = False
+            continue
+        if ch == '"':
+            in_q = True
+            continue
+        outside_q.append(ch)
+        if ch == "{{":
+            depth += 1
+        elif ch == "}}":
+            depth -= 1
+            if depth < 0:
+                return "unmatched closing brace"
+    if in_q:
+        return "unterminated string literal"
+    if depth != 0:
+        return "unbalanced braces"
+    out_text = "".join(outside_q)
+    if "INVALID_NFT_SYNTAX" in out_text or "broken syntax" in out_text:
+        return "syntax error token"
+    return None
+
+def expand_defines(clean: str) -> str:
+    defines = {{}}
+    kept_lines = []
+    for ln in clean.splitlines():
+        m = re.match(r"^\\s*define\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(.+?)\\s*$", ln)
+        if m:
+            defines[m.group(1)] = m.group(2)
+        else:
+            kept_lines.append(ln)
+    body = "\\n".join(kept_lines)
+    for name in sorted(defines.keys(), key=len, reverse=True):
+        body = re.sub(r"\\$" + re.escape(name) + r"\\b", lambda _m, v=defines[name]: v, body)
+    return body
+
+def apply_conf(conf: str) -> None:
+    global tables, defs
+    clean = strip_comments_and_continuations(conf)
+    err = check_syntax(clean)
+    if err:
+        print(f"Error: {{err}}", file=sys.stderr)
+        sys.exit(1)
+    body = expand_defines(clean)
+    n = len(body)
+    idx = 0
+    known_fams = {{"ip", "ip6", "inet", "arp", "bridge", "netdev"}}
+    while idx < n:
+        while idx < n and body[idx] in " \\t\\r\\n;":
+            idx += 1
+        if idx >= n:
+            break
+        rest = body[idx:]
+        m_fr = re.match(r"^flush\\s+ruleset\\b", rest)
+        if m_fr:
+            tables = []
+            defs = {{}}
+            idx += m_fr.end()
+            continue
+        m_ft = re.match(r"^flush\\s+table\\s+([A-Za-z0-9_-]+)\\s+([A-Za-z0-9_-]+)", rest)
+        if m_ft:
+            k = f"{{m_ft.group(1)}} {{m_ft.group(2)}}"
+            if k in tables:
+                defs[k] = "table " + k + " {{\\n}}"
+            idx += m_ft.end()
+            continue
+        m_dt = re.match(r"^delete\\s+table\\s+([A-Za-z0-9_-]+)\\s+([A-Za-z0-9_-]+)", rest)
+        if m_dt:
+            k = f"{{m_dt.group(1)}} {{m_dt.group(2)}}"
+            tables = [t for t in tables if t != k]
+            defs.pop(k, None)
+            idx += m_dt.end()
+            continue
+        m_tb = re.match(r"^(?:add\\s+)?table\\s+([A-Za-z0-9_-]+)(?:\\s+([A-Za-z0-9_-]+))?", rest)
+        if m_tb:
+            t1, t2 = m_tb.group(1), m_tb.group(2)
+            if t1 in known_fams and t2:
+                k = f"{{t1}} {{t2}}"
+            else:
+                k = f"ip {{t1}}"
+            pos = idx + m_tb.end()
+            while pos < n and body[pos] in " \\t":
+                pos += 1
+            if pos < n and body[pos] == "{{":
+                depth = 0
+                in_q = False
+                esc = False
+                end_pos = pos
+                while end_pos < n:
+                    ch = body[end_pos]
+                    if in_q:
+                        if esc:
+                            esc = False
+                        elif ch == "\\\\":
+                            esc = True
+                        elif ch == '"':
+                            in_q = False
+                    else:
+                        if ch == '"':
+                            in_q = True
+                        elif ch == "{{":
+                            depth += 1
+                        elif ch == "}}":
+                            depth -= 1
+                            if depth == 0:
+                                end_pos += 1
+                                break
+                    end_pos += 1
+                block_text = body[pos:end_pos]
+                if k not in tables:
+                    tables.append(k)
+                defs[k] = f"table {{k}} {{block_text}}"
+                idx = end_pos
+                continue
+            if k not in tables:
+                tables.append(k)
+            defs.setdefault(k, "table " + k + " {{\\n}}")
+            idx = pos
+            continue
+        # Advance to next newline or semicolon outside quotes
+        in_q = False
+        esc = False
+        while idx < n:
+            ch = body[idx]
+            if in_q:
+                if esc:
+                    esc = False
+                elif ch == "\\\\":
+                    esc = True
+                elif ch == '"':
+                    in_q = False
+            elif ch == '"':
+                in_q = True
+            elif ch in ";\\n":
+                idx += 1
+                break
+            idx += 1
 
 if args == ["flush", "ruleset"]:
     tables = []
+    defs = {{}}
     save()
     sys.exit(0)
+if len(args) >= 4 and args[0] == "flush" and args[1] == "table":
+    key = f"{{args[2]}} {{args[3]}}"
+    if key in tables:
+        defs[key] = "table " + key + " {{\\n}}"
+        save()
+        sys.exit(0)
+    print("Error: No such file or directory", file=sys.stderr)
+    sys.exit(1)
 if len(args) >= 4 and args[0] == "delete" and args[1] == "table":
     key = f"{{args[2]}} {{args[3]}}"
     if key in tables:
         tables = [t for t in tables if t != key]
+        defs.pop(key, None)
         save()
         sys.exit(0)
     print("Error: No such file or directory", file=sys.stderr)
@@ -255,7 +455,7 @@ if len(args) >= 4 and args[0] == "delete" and args[1] == "table":
 if len(args) >= 4 and args[0] == "list" and args[1] == "table":
     key = f"{{args[2]}} {{args[3]}}"
     if key in tables:
-        print("table " + key + " {{}}")
+        print(defs.get(key, "table " + key + " {{\\n}}"))
         sys.exit(0)
     print("Error: No such file or directory", file=sys.stderr)
     sys.exit(1)
@@ -265,35 +465,26 @@ if args == ["list", "tables"]:
     sys.exit(0)
 if args == ["list", "ruleset"]:
     for t in tables:
-        print("table " + t + " {{}}")
+        print(defs.get(t, "table " + t + " {{\\n}}"))
     sys.exit(0)
 if len(args) >= 3 and args[0] == "-c" and args[1] == "-f":
-    conf = Path(args[2]).read_text(encoding="utf-8", errors="replace")
-    if "INVALID_NFT_SYNTAX" in conf or conf.count("{{") != conf.count("}}"):
-        print("Error: syntax error in simulated nft -c -f", file=sys.stderr)
+    conf = (
+        sys.stdin.read()
+        if args[2] == "-"
+        else Path(args[2]).read_text(encoding="utf-8", errors="replace")
+    )
+    err = check_syntax(strip_comments_and_continuations(conf))
+    if err:
+        print(f"Error: {{err}} in simulated nft -c -f", file=sys.stderr)
         sys.exit(1)
     sys.exit(0)
 if len(args) >= 2 and args[0] == "-f":
-    conf = Path(args[1]).read_text(encoding="utf-8", errors="replace")
-    if "INVALID_NFT_SYNTAX" in conf or conf.count("{{") != conf.count("}}"):
-        print("Error: syntax error in simulated nft -f", file=sys.stderr)
-        sys.exit(1)
-    for raw in conf.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        if re.search(r"\\bflush\\s+ruleset\\b", line):
-            tables = []
-        m_del = re.match(r"^delete\\s+table\\s+([A-Za-z0-9_-]+)\\s+([A-Za-z0-9_-]+)", line)
-        if m_del:
-            k = f"{{m_del.group(1)}} {{m_del.group(2)}}"
-            tables = [t for t in tables if t != k]
-            continue
-        m_add = re.match(r"^table\\s+([A-Za-z0-9_-]+)\\s+([A-Za-z0-9_-]+)", line)
-        if m_add:
-            k = f"{{m_add.group(1)}} {{m_add.group(2)}}"
-            if k not in tables:
-                tables.append(k)
+    conf = (
+        sys.stdin.read()
+        if args[1] == "-"
+        else Path(args[1]).read_text(encoding="utf-8", errors="replace")
+    )
+    apply_conf(conf)
     save()
     sys.exit(0)
 sys.exit(0)
@@ -3931,18 +4122,359 @@ def _snapshot_entire_tree(root: Path) -> dict[str, tuple[str, str]]:
     return snap
 
 
-def test_post_pr193_finding1_rollback_real_namespace_and_failure_reporting(
+def _make_stage_a_live_readiness_host(tmp_path: Path, name: str, phase: str) -> tuple[Path, Path]:
+    """Create a Stage A host root + fixture-env omitting NFT_RULESET so live `nft` runs."""
+    r = _seed_staging_root(tmp_path / name, operator="piop")
+    res = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--stage",
+        "stage-a",
+        "--root",
+        str(r),
+        "--lan-subnet",
+        "198.51.100.0/24",
+        "--ha-firewall-phase",
+        phase,
+        "--enable-memory-cgroup",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    (r / "etc" / "os-release").write_text(
+        'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n', encoding="utf-8"
+    )
+    (r / "sys" / "fs" / "cgroup").mkdir(parents=True, exist_ok=True)
+    (r / "sys" / "fs" / "cgroup" / "cgroup.controllers").write_text(
+        "cpuset cpu io memory pids\n", encoding="utf-8"
+    )
+    (r / "var" / "log" / "journal").mkdir(parents=True, exist_ok=True)
+    (r / "etc" / "resolv.conf").write_text("nameserver 192.0.2.53\n", encoding="utf-8")
+    fenv = _write_fixture_env(
+        tmp_path / f"{name}.env",
+        {
+            "UNAME_M": "aarch64",
+            "UNAME_R": "6.12.47+rpt-rpi-2712",
+            "DPKG_ARCH": "arm64",
+            "NPROC": "4",
+            "MEM_MIB": "8064",
+            "DISK_FREE_GIB": "200",
+            "DISK_USED_PCT": "12",
+            "ROOT_MOUNT_OPTS": "rw,noatime",
+            "ACTIVE_UNITS": "systemd-timesyncd.service,docker.service,nftables.service",
+            "NTP_SYNC": "yes",
+            "DOCKER_VERSION": "Docker version 29.7.1",
+            "COMPOSE_VERSION": "Docker Compose version v5.3.1",
+            "NFT_PRESENT": "yes",
+            "LISTENING_PORTS": "22",
+            "UNATTENDED_UPGRADES_INSTALLED": "yes",
+            "PRESENT_TOOLS": "sqlite3,jq,git",
+            "ETH0_STATE": "up",
+            "WLAN0_STATE": "down",
+        },
+    )
+    return r, fenv
+
+
+def _run_finding3_live_readiness_matrix(
+    p1_root: Path,
+    p1_env: Path,
+    p2_root: Path,
+    p2_env: Path,
+    run_with_loaded_nft: Callable[[Path | None, list[str], str], subprocess.CompletedProcess[str]],
+) -> None:
+    """Shared Finding 3 live readiness assertion matrix (runs in stateful & real-ns tests)."""
+    p1_nft = p1_root / "etc" / "nftables.conf"
+    p2_nft = p2_root / "etc" / "nftables.conf"
+
+    # 1. Matching Phase 1 on disk + Phase 1 live -> PASS + onboarding ready!
+    ok_p1 = run_with_loaded_nft(
+        p1_nft,
+        [
+            "--root",
+            str(p1_root),
+            "--fixture-env",
+            str(p1_env),
+            "--stage",
+            "stage-a",
+            "--expected-ha-firewall-phase",
+            "phase1",
+            "--require-onboarding-ready",
+        ],
+        "f3-ok-p1",
+    )
+    assert ok_p1.returncode == 0, ok_p1.stdout + ok_p1.stderr
+    assert "effective ha_firewall_phase=phase1" in ok_p1.stdout
+    assert "Stage A onboarding isolation verified in live kernel" in ok_p1.stdout
+    assert "separately confirm external LAN/Tailscale reachability" in ok_p1.stdout
+
+    # 2. Matching Phase 2 on disk + Phase 2 live -> phase2 PASSES, onboarding-ready FAILS
+    ok_p2 = run_with_loaded_nft(
+        p2_nft,
+        [
+            "--root",
+            str(p2_root),
+            "--fixture-env",
+            str(p2_env),
+            "--stage",
+            "stage-a",
+            "--expected-ha-firewall-phase",
+            "phase2",
+        ],
+        "f3-ok-p2",
+    )
+    assert ok_p2.returncode == 0, ok_p2.stdout + ok_p2.stderr
+    assert "effective ha_firewall_phase=phase2" in ok_p2.stdout
+
+    fail_p2_onboard = run_with_loaded_nft(
+        p2_nft,
+        [
+            "--root",
+            str(p2_root),
+            "--fixture-env",
+            str(p2_env),
+            "--stage",
+            "stage-a",
+            "--require-onboarding-ready",
+        ],
+        "f3-fail-p2-onboard",
+    )
+    assert fail_p2_onboard.returncode == 1
+    assert "ONBOARDING_NOT_READY" in fail_p2_onboard.stdout
+    assert "LIVE_FIREWALL_PHASE_MISMATCH" in fail_p2_onboard.stdout
+
+    # 3. EXACT Finding 3 repro: Phase 1 on disk + Phase 2 live -> MUST FAIL!
+    mismatch_p1_p2 = run_with_loaded_nft(
+        p2_nft,
+        [
+            "--root",
+            str(p1_root),
+            "--fixture-env",
+            str(p1_env),
+            "--stage",
+            "stage-a",
+            "--expected-ha-firewall-phase",
+            "phase1",
+            "--require-onboarding-ready",
+        ],
+        "f3-mismatch-p1-p2",
+    )
+    assert mismatch_p1_p2.returncode == 1
+    assert "LIVE_FIREWALL_PHASE_MISMATCH" in mismatch_p1_p2.stdout
+    assert "ONBOARDING_NOT_READY" in mismatch_p1_p2.stdout
+
+    # 4. Reverse mismatch: Phase 2 on disk + Phase 1 live -> MUST FAIL!
+    mismatch_p2_p1 = run_with_loaded_nft(
+        p1_nft,
+        [
+            "--root",
+            str(p2_root),
+            "--fixture-env",
+            str(p2_env),
+            "--stage",
+            "stage-a",
+            "--expected-ha-firewall-phase",
+            "phase2",
+        ],
+        "f3-mismatch-p2-p1",
+    )
+    assert mismatch_p2_p1.returncode == 1
+    assert "LIVE_FIREWALL_PHASE_MISMATCH" in mismatch_p2_p1.stdout
+
+    # 5. Provenance vs CLI --expected-ha-firewall-phase mismatch -> HA_FIREWALL_PHASE_MISMATCH
+    cli_mismatch = run_with_loaded_nft(
+        p1_nft,
+        [
+            "--root",
+            str(p1_root),
+            "--fixture-env",
+            str(p1_env),
+            "--stage",
+            "stage-a",
+            "--expected-ha-firewall-phase",
+            "phase2",
+        ],
+        "f3-cli-mismatch",
+    )
+    assert cli_mismatch.returncode == 1
+    assert "HA_FIREWALL_PHASE_MISMATCH" in cli_mismatch.stdout
+
+    # 6. Missing live `table inet secure_home_host` -> MISSING_LIVE_TABLE
+    missing_tbl = run_with_loaded_nft(
+        None,
+        [
+            "--root",
+            str(p1_root),
+            "--fixture-env",
+            str(p1_env),
+            "--stage",
+            "stage-a",
+            "--require-onboarding-ready",
+        ],
+        "f3-missing-tbl",
+    )
+    assert missing_tbl.returncode == 1
+    assert "MISSING_LIVE_TABLE" in missing_tbl.stdout
+    assert "ONBOARDING_NOT_READY" in missing_tbl.stdout
+
+
+def _run_b1_and_codex_p1_bypass_matrix(
+    p1_root: Path,
+    p1_env: Path,
+    p2_root: Path,
+    p2_env: Path,
+    run_with_conf_text: Callable[[str, list[str], str], subprocess.CompletedProcess[str]],
+) -> None:
+    """Shared B1 + Codex P1 live firewall bypass matrix (runs in stateful & real-ns tests)."""
+    p1_base = (p1_root / "etc" / "nftables.conf").read_text(encoding="utf-8")
+    p2_base = (p2_root / "etc" / "nftables.conf").read_text(encoding="utf-8")
+    p1_ready_args = [
+        "--root",
+        str(p1_root),
+        "--fixture-env",
+        str(p1_env),
+        "--stage",
+        "stage-a",
+        "--expected-ha-firewall-phase",
+        "phase1",
+        "--require-onboarding-ready",
+    ]
+    p2_ready_args = [
+        "--root",
+        str(p2_root),
+        "--fixture-env",
+        str(p2_env),
+        "--stage",
+        "stage-a",
+        "--expected-ha-firewall-phase",
+        "phase2",
+    ]
+
+    # B1.1: `policy accept` spoofed by `log prefix "policy drop "` MUST FAIL
+    spoofed_policy = p1_base.replace(
+        "type filter hook input priority filter; policy drop;",
+        'type filter hook input priority filter; policy accept;\n    log prefix "policy drop "',
+        1,
+    )
+    res_spoof = run_with_conf_text(spoofed_policy, p1_ready_args, "b1-policy-spoof")
+    assert res_spoof.returncode == 1
+    assert "LIVE_FIREWALL_INVALID" in res_spoof.stdout
+    assert "policy accept" in res_spoof.stdout
+
+    # B1.2a: Blanket `iifname "eth0" counter accept` before Phase 1 drop MUST FAIL
+    blanket_before_p1 = p1_base.replace(
+        'iifname "lo" accept',
+        'iifname "lo" accept\n    iifname "eth0" counter accept',
+        1,
+    )
+    res_blanket = run_with_conf_text(blanket_before_p1, p1_ready_args, "b1-blanket-accept")
+    assert res_blanket.returncode == 1
+    assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_blanket.stdout
+
+    # B1.2b: Port ranges, sets, and `th dport 8123` before Phase 1 drop MUST FAIL
+    for rtag, rule_line in (
+        ("range", "tcp dport 8000-8200 counter accept"),
+        ("set-range", "tcp dport { 80, 8000-8200 } counter accept"),
+        ("th-dport", "th dport 8123 counter accept"),
+    ):
+        range_p1 = p1_base.replace(
+            'iifname "lo" accept', f'iifname "lo" accept\n    {rule_line}', 1
+        )
+        res_range = run_with_conf_text(range_p1, p1_ready_args, f"b1-{rtag}")
+        assert res_range.returncode == 1, f"{rtag} bypass MUST fail"
+        assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_range.stdout
+
+    # B1.2c: `tcp dport 8123 jump allow_ha` before Phase 1 drop MUST FAIL
+    jump_p1 = p1_base.replace(
+        "table inet secure_home_host {",
+        "table inet secure_home_host {\n  chain allow_ha {\n    accept\n  }\n",
+        1,
+    ).replace(
+        'iifname "lo" accept',
+        'iifname "lo" accept\n    tcp dport 8123 jump allow_ha',
+        1,
+    )
+    res_jump = run_with_conf_text(jump_p1, p1_ready_args, "b1-jump-bypass")
+    assert res_jump.returncode == 1
+    assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_jump.stdout
+
+    # B1.2d: Phase 2 shadowed by earlier `tcp dport 8123 drop` MUST FAIL
+    shadowed_p2 = p2_base.replace(
+        'iifname "lo" accept',
+        'iifname "lo" accept\n    tcp dport 8123 counter drop',
+        1,
+    )
+    res_shadow = run_with_conf_text(shadowed_p2, p2_ready_args, "b1-p2-shadowed")
+    assert res_shadow.returncode == 1
+    assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_shadow.stdout
+
+    # B1.3: Phase 2 wrong subnet (`10.0.0.0/8`) and `0.0.0.0/0` MUST FAIL
+    for stag, bad_subnet in (("wrong-subnet", "10.0.0.0/8"), ("any-subnet", "0.0.0.0/0")):
+        bad_sub_p2 = p2_base.replace(
+            "define LAN_SUBNET      = 198.51.100.0/24",
+            f"define LAN_SUBNET      = {bad_subnet}",
+            1,
+        )
+        res_sub = run_with_conf_text(bad_sub_p2, p2_ready_args, f"b1-p2-{stag}")
+        assert res_sub.returncode == 1, f"{stag} ({bad_subnet}) MUST fail"
+        assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_sub.stdout
+
+    # Codex P1 #1: Phase 2 containing `jump allow_all` + `chain allow_all { accept }` MUST FAIL
+    p2_jump_all = p2_base.replace(
+        "table inet secure_home_host {",
+        "table inet secure_home_host {\n  chain allow_all {\n    accept\n  }\n",
+        1,
+    ).replace(
+        'iifname "lo" accept',
+        'iifname "lo" accept\n    jump allow_all',
+        1,
+    )
+    res_p2_jump = run_with_conf_text(p2_jump_all, p2_ready_args, "codex-p1-p2-jump-allow-all")
+    assert res_p2_jump.returncode == 1
+    assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_p2_jump.stdout
+
+    # Codex P1 #2a: Narrowed Phase 1 drop (`ip daddr 192.0.2.1`) + trailing `counter accept` FAIL
+    p1_narrow_daddr = p1_base.replace(
+        'iifname != "lo" tcp dport 8123 counter drop',
+        'iifname != "lo" ip daddr 192.0.2.1 tcp dport 8123 counter drop\n    counter accept',
+        1,
+    )
+    res_narrow_daddr = run_with_conf_text(
+        p1_narrow_daddr, p1_ready_args, "codex-p1-narrow-ip-daddr"
+    )
+    assert res_narrow_daddr.returncode == 1
+    assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_narrow_daddr.stdout
+    assert "ONBOARDING_NOT_READY" in res_narrow_daddr.stdout
+
+    # Codex P1 #2b: IPv4-only narrowed Phase 1 drop (`meta nfproto ipv4`) MUST FAIL
+    p1_narrow_nfproto = p1_base.replace(
+        'iifname != "lo" tcp dport 8123 counter drop',
+        'iifname != "lo" meta nfproto ipv4 tcp dport 8123 counter drop',
+        1,
+    )
+    res_narrow_nf = run_with_conf_text(p1_narrow_nfproto, p1_ready_args, "codex-p1-narrow-nfproto")
+    assert res_narrow_nf.returncode == 1
+    assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_narrow_nf.stdout
+    assert "ONBOARDING_NOT_READY" in res_narrow_nf.stdout
+
+    # Codex P1 #2c: Legitimate universal Phase 1 drop followed by trailing `counter accept` FAIL
+    p1_trailing_accept = p1_base.replace(
+        'iifname != "lo" tcp dport 8123 counter drop',
+        'iifname != "lo" tcp dport 8123 counter drop\n    counter accept',
+        1,
+    )
+    res_trailing = run_with_conf_text(p1_trailing_accept, p1_ready_args, "codex-p1-trailing-accept")
+    assert res_trailing.returncode == 1
+    assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_trailing.stdout
+    assert "ONBOARDING_NOT_READY" in res_trailing.stdout
+
+
+def test_post_pr193_finding1_rollback_stateful_and_failure_reporting(
     tmp_path: Path,
 ) -> None:
-    """Finding 1: Real unshare -Urn atomic rollback restores prior inet secure_home_host
+    """Finding 1 (unconditional stateful): atomic rollback restores prior inet secure_home_host
     and deletes previously-absent table while preserving Docker/Tailscale; any nft/sshd
     rollback or verification failure sets restored=false, records errors, and exits nonzero."""
-    assert _can_unshare_nft(), "Real unshare -Urn nft is required for Finding 1 verification"
-    nft_bin = shutil.which("nft")
-    assert nft_bin is not None
-
-    # --- 1a. Real unshare -Urn: prior Phase 1 inet secure_home_host -> Phase 2 -> restore ---
-    root_1a = _seed_staging_root(tmp_path / "ns-prior-existed", operator="piop")
+    # --- 1a. Stateful: prior Phase 1 inet secure_home_host -> Phase 2 -> atomic restore ---
+    root_1a = _seed_staging_root(tmp_path / "sim-prior-existed", operator="piop")
     p1_res = _run_bash(
         DEPLOY_PI / "prepare-host.sh",
         "--apply",
@@ -3959,7 +4491,7 @@ def test_post_pr193_finding1_rollback_real_namespace_and_failure_reporting(
     p1_conf_path = tmp_path / "p1.nft"
     p1_conf_path.write_bytes((root_1a / "etc" / "nftables.conf").read_bytes())
 
-    p2_root_render = _seed_staging_root(tmp_path / "ns-p2-render", operator="piop")
+    p2_root_render = _seed_staging_root(tmp_path / "sim-p2-render", operator="piop")
     p2_res = _run_bash(
         DEPLOY_PI / "prepare-host.sh",
         "--apply",
@@ -3976,68 +4508,71 @@ def test_post_pr193_finding1_rollback_real_namespace_and_failure_reporting(
     p2_conf_path = tmp_path / "p2.nft"
     p2_conf_path.write_bytes((p2_root_render / "etc" / "nftables.conf").read_bytes())
 
-    sc_stub_1a = tmp_path / "sc-active-enabled"
-    sc_stub_1a.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-    sc_stub_1a.chmod(0o755)
-
-    ns_driver_1a = tmp_path / "driver_1a.sh"
-    ns_driver_1a.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-export NFT_BIN="{nft_bin}"
-export SYSTEMCTL_BIN="{sc_stub_1a}"
-export SECURE_HOME_TEST_SNAPSHOT_NFT_STATE=1
-export SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE=1
-
-# Seed Docker & Tailscale tables + live Phase 1 inet secure_home_host
-"$NFT_BIN" -f - <<'NFT'
-table ip filter {{
-  chain FORWARD {{
-    type filter hook forward priority filter; policy accept;
-  }}
-}}
-table ip nat {{
-  chain POSTROUTING {{
-    type nat hook postrouting priority srcnat; policy accept;
-  }}
-}}
-table inet tailscale {{
-  chain input {{
-    type filter hook input priority filter; policy accept;
-  }}
-}}
-NFT
-"$NFT_BIN" -f "{p1_conf_path}"
-
-# Snapshot prior Phase 1 live table + disk config
-source "{DEPLOY_PI / "prepare-host.sh"}"
-RB_DIR="$(create_remote_access_rollback_snapshot "{root_1a}" 1 0)"
-printf '%s\\n' "$RB_DIR" > "{tmp_path / "rb_1a.path"}"
-
-# Transition live kernel and disk to Phase 2
-cp "{p2_conf_path}" "{root_1a / "etc" / "nftables.conf"}"
-"$NFT_BIN" -f "{p2_conf_path}"
-"$NFT_BIN" list table inet secure_home_host | grep -q 'tcp dport 8123.*accept'
-
-# Execute generated restore-remote-access.sh -> must atomically restore Phase 1!
-bash "$RB_DIR/restore-remote-access.sh"
-"$NFT_BIN" list tables > "{tmp_path / "tables_1a.after"}"
-"$NFT_BIN" list table inet secure_home_host > "{tmp_path / "sh_1a.after"}"
-""",
-        encoding="utf-8",
+    sim_1a = _create_stateful_nft_systemd_sim(
+        tmp_path / "sim-1a",
+        host_root=root_1a,
+        initial_tables=["ip filter", "ip nat", "inet tailscale"],
+        nftables_active=True,
+        nftables_enabled=True,
     )
-    ns_driver_1a.chmod(0o755)
+    assert (
+        subprocess.run(
+            [str(sim_1a["nft"]), "-f", str(p1_conf_path)], capture_output=True, check=False
+        ).returncode
+        == 0
+    )
+    snap_1a = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'create_remote_access_rollback_snapshot "{root_1a}" 1 0',
+        ],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_SNAPSHOT_NFT_STATE": "1",
+            "SYSTEMCTL_BIN": str(sim_1a["systemctl"]),
+            "NFT_BIN": str(sim_1a["nft"]),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert snap_1a.returncode == 0, snap_1a.stderr
+    rb_dir_1a = Path(snap_1a.stdout.strip())
+    assert (rb_dir_1a / "prior-secure-home-table.existed").is_file()
+    assert (rb_dir_1a / "prior-secure-home-table.nft").is_file()
+
+    # Transition live simulator and disk to Phase 2
+    (root_1a / "etc" / "nftables.conf").write_bytes(p2_conf_path.read_bytes())
+    assert (
+        subprocess.run(
+            [str(sim_1a["nft"]), "-f", str(p2_conf_path)], capture_output=True, check=False
+        ).returncode
+        == 0
+    )
+    p2_live = subprocess.run(
+        [str(sim_1a["nft"]), "list", "table", "inet", "secure_home_host"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "tcp dport 8123 ct state new" in p2_live.stdout
+
+    # Run restore-remote-access.sh -> atomically restores Phase 1 & preserves Docker/Tailscale!
     run_1a = subprocess.run(
-        ["unshare", "-Urn", "bash", str(ns_driver_1a)],
+        ["bash", str(rb_dir_1a / "restore-remote-access.sh")],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE": "1",
+            "SYSTEMCTL_BIN": str(sim_1a["systemctl"]),
+            "NFT_BIN": str(sim_1a["nft"]),
+        },
         capture_output=True,
         text=True,
         check=False,
     )
     assert run_1a.returncode == 0, run_1a.stdout + run_1a.stderr
-    rb_dir_1a = Path((tmp_path / "rb_1a.path").read_text(encoding="utf-8").strip())
-    assert (rb_dir_1a / "prior-secure-home-table.existed").is_file()
-    assert (rb_dir_1a / "prior-secure-home-table.nft").is_file()
-
     status_1a = json.loads((rb_dir_1a / "rollback-status.json").read_text(encoding="utf-8"))
     assert status_1a["restored"] is True
     assert status_1a["outcome"] == "restored"
@@ -4045,101 +4580,94 @@ bash "$RB_DIR/restore-remote-access.sh"
     assert status_1a["nftables_verified"] is True
     assert status_1a["errors"] == []
     assert status_1a["exit_code"] == 0
-
-    tables_1a = (tmp_path / "tables_1a.after").read_text(encoding="utf-8")
-    for expected_tbl in (
-        "table ip filter",
-        "table ip nat",
-        "table inet tailscale",
-        "table inet secure_home_host",
-    ):
-        assert expected_tbl in tables_1a
-    sh_1a_after = (tmp_path / "sh_1a.after").read_text(encoding="utf-8")
+    assert json.loads(sim_1a["tables_file"].read_text(encoding="utf-8")) == [
+        "ip filter",
+        "ip nat",
+        "inet tailscale",
+        "inet secure_home_host",
+    ]
+    sh_1a_after = subprocess.run(
+        [str(sim_1a["nft"]), "list", "table", "inet", "secure_home_host"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
     assert 'iifname != "lo" tcp dport 8123' in sh_1a_after
     assert "tcp dport 8123 ct state new" not in sh_1a_after
     assert (root_1a / "etc" / "nftables.conf").read_bytes() == p1_conf_path.read_bytes()
 
-    # --- 1b. Real unshare -Urn: previously absent inet secure_home_host -> Phase 1 -> restore ---
-    root_1b = _seed_staging_root(tmp_path / "ns-prior-absent", operator="piop")
-    sc_stub_1b = tmp_path / "sc-inactive"
-    sc_stub_1b.write_text(
-        '#!/usr/bin/env bash\ncase "$1" in is-active|is-enabled) exit 3 ;; *) exit 0 ;; esac\n',
-        encoding="utf-8",
+    # --- 1b. Stateful: previously absent inet secure_home_host -> Phase 1 -> restore ---
+    root_1b = _seed_staging_root(tmp_path / "sim-prior-absent", operator="piop")
+    sim_1b = _create_stateful_nft_systemd_sim(
+        tmp_path / "sim-1b",
+        host_root=root_1b,
+        initial_tables=["ip filter", "ip nat", "inet tailscale"],
+        nftables_active=False,
+        nftables_enabled=False,
     )
-    sc_stub_1b.chmod(0o755)
-
-    ns_driver_1b = tmp_path / "driver_1b.sh"
-    ns_driver_1b.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-export NFT_BIN="{nft_bin}"
-export SYSTEMCTL_BIN="{sc_stub_1b}"
-export SECURE_HOME_TEST_SNAPSHOT_NFT_STATE=1
-export SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE=1
-
-"$NFT_BIN" -f - <<'NFT'
-table ip filter {{
-  chain FORWARD {{
-    type filter hook forward priority filter; policy accept;
-  }}
-}}
-table ip nat {{
-  chain POSTROUTING {{
-    type nat hook postrouting priority srcnat; policy accept;
-  }}
-}}
-table inet tailscale {{
-  chain input {{
-    type filter hook input priority filter; policy accept;
-  }}
-}}
-NFT
-
-source "{DEPLOY_PI / "prepare-host.sh"}"
-RB_DIR="$(create_remote_access_rollback_snapshot "{root_1b}" 1 0)"
-printf '%s\\n' "$RB_DIR" > "{tmp_path / "rb_1b.path"}"
-
-mkdir -p "{root_1b / "etc"}"
-cp "{p1_conf_path}" "{root_1b / "etc" / "nftables.conf"}"
-"$NFT_BIN" -f "{p1_conf_path}"
-"$NFT_BIN" list tables | grep -qx 'table inet secure_home_host'
-
-bash "$RB_DIR/restore-remote-access.sh"
-"$NFT_BIN" list tables > "{tmp_path / "tables_1b.after"}"
-""",
-        encoding="utf-8",
+    snap_1b = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'create_remote_access_rollback_snapshot "{root_1b}" 1 0',
+        ],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_SNAPSHOT_NFT_STATE": "1",
+            "SYSTEMCTL_BIN": str(sim_1b["systemctl"]),
+            "NFT_BIN": str(sim_1b["nft"]),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    ns_driver_1b.chmod(0o755)
+    assert snap_1b.returncode == 0, snap_1b.stderr
+    rb_dir_1b = Path(snap_1b.stdout.strip())
+    assert (rb_dir_1b / "prior-secure-home-table.absent").is_file()
+    (root_1b / "etc").mkdir(parents=True, exist_ok=True)
+    (root_1b / "etc" / "nftables.conf").write_bytes(p1_conf_path.read_bytes())
+    assert (
+        subprocess.run(
+            [str(sim_1b["nft"]), "-f", str(p1_conf_path)], capture_output=True, check=False
+        ).returncode
+        == 0
+    )
     run_1b = subprocess.run(
-        ["unshare", "-Urn", "bash", str(ns_driver_1b)],
+        ["bash", str(rb_dir_1b / "restore-remote-access.sh")],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE": "1",
+            "SYSTEMCTL_BIN": str(sim_1b["systemctl"]),
+            "NFT_BIN": str(sim_1b["nft"]),
+        },
         capture_output=True,
         text=True,
         check=False,
     )
     assert run_1b.returncode == 0, run_1b.stdout + run_1b.stderr
-    rb_dir_1b = Path((tmp_path / "rb_1b.path").read_text(encoding="utf-8").strip())
-    assert (rb_dir_1b / "prior-secure-home-table.absent").is_file()
     status_1b = json.loads((rb_dir_1b / "rollback-status.json").read_text(encoding="utf-8"))
     assert status_1b["restored"] is True
     assert status_1b["outcome"] == "restored"
     assert status_1b["nftables_live_action"] == "deleted_secure_home_table_only"
     assert status_1b["nftables_verified"] is True
     assert status_1b["errors"] == []
-    tables_1b = (tmp_path / "tables_1b.after").read_text(encoding="utf-8").splitlines()
-    assert "table inet secure_home_host" not in tables_1b
-    for keep_tbl in ("table ip filter", "table ip nat", "table inet tailscale"):
-        assert keep_tbl in tables_1b
+    assert json.loads(sim_1b["tables_file"].read_text(encoding="utf-8")) == [
+        "ip filter",
+        "ip nat",
+        "inet tailscale",
+    ]
 
-    # --- 1c-i. Real unshare -Urn: corrupted prior-secure-home-table.nft fails closed! ---
+    # --- 1c-i. Stateful: corrupted prior-secure-home-table.nft fails closed! ---
     (rb_dir_1a / "prior-secure-home-table.nft").write_text(
         "table inet secure_home_host { broken syntax !!!\n", encoding="utf-8"
     )
     corrupt_run = subprocess.run(
-        ["unshare", "-Urn", "bash", str(rb_dir_1a / "restore-remote-access.sh")],
+        ["bash", str(rb_dir_1a / "restore-remote-access.sh")],
         env={
             **os.environ,
-            "NFT_BIN": nft_bin,
-            "SYSTEMCTL_BIN": str(sc_stub_1a),
+            "NFT_BIN": str(sim_1a["nft"]),
+            "SYSTEMCTL_BIN": str(sim_1a["systemctl"]),
             "SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE": "1",
         },
         capture_output=True,
@@ -4213,16 +4741,20 @@ bash "$RB_DIR/restore-remote-access.sh"
     assert len(st_fail_reload["errors"]) >= 1
 
     # --- 1c-iii & iv. Failing `nft delete table` AND lying `nft delete` post-verify failure ---
+    sc_stub_inactive = tmp_path / "sc-inactive"
+    sc_stub_inactive.write_text(
+        '#!/usr/bin/env bash\ncase "$1" in is-active|is-enabled) exit 3 ;; *) exit 0 ;; esac\n',
+        encoding="utf-8",
+    )
+    sc_stub_inactive.chmod(0o755)
     for fail_mode in ("delete_fails", "delete_lies"):
         r_del = tmp_path / f"fail-{fail_mode}"
         (r_del / "etc").mkdir(parents=True)
         (r_del / "etc" / "nftables.conf").write_text("# empty\n", encoding="utf-8")
         stub_nft_del = tmp_path / f"nft-{fail_mode}"
-        if fail_mode == "delete_fails":
-            del_body = 'echo "Error: netlink EBUSY" >&2; exit 1'
-        else:
-            # Exits 0 without deleting -> post-delete `nft list tables` still lists the table!
-            del_body = "exit 0"
+        del_body = (
+            'echo "Error: netlink EBUSY" >&2; exit 1' if fail_mode == "delete_fails" else "exit 0"
+        )
         stub_nft_del.write_text(
             "#!/usr/bin/env bash\n"
             'if [ "$1" = "list" ] && [ "$2" = "tables" ]; then\n'
@@ -4259,7 +4791,7 @@ bash "$RB_DIR/restore-remote-access.sh"
                 **os.environ,
                 "SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE": "1",
                 "NFT_BIN": str(stub_nft_del),
-                "SYSTEMCTL_BIN": str(sc_stub_1b),
+                "SYSTEMCTL_BIN": str(sc_stub_inactive),
             },
             capture_output=True,
             text=True,
@@ -4344,6 +4876,9 @@ bash "$RB_DIR/restore-remote-access.sh"
         encoding="utf-8",
     )
     bad_sshd.chmod(0o755)
+    sc_stub_active = tmp_path / "sc-active-enabled"
+    sc_stub_active.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    sc_stub_active.chmod(0o755)
     snap_ssh = subprocess.run(
         [
             "bash",
@@ -4363,7 +4898,7 @@ bash "$RB_DIR/restore-remote-access.sh"
             **os.environ,
             "SECURE_HOME_TEST_RUN_LIVE_SSH_RESTORE": "1",
             "SSHD_BIN": str(bad_sshd),
-            "SYSTEMCTL_BIN": str(sc_stub_1a),
+            "SYSTEMCTL_BIN": str(sc_stub_active),
         },
         capture_output=True,
         text=True,
@@ -4691,209 +5226,39 @@ def test_post_pr193_finding2_damaged_provenance_preserves_stage_a_isolation(
     assert "AMBIGUOUS_LEGACY_PROVENANCE" in ambig_refuse.stderr
 
 
-def test_post_pr193_finding3_live_firewall_readiness_real_namespace(tmp_path: Path) -> None:
-    """Finding 3: verify-host-readiness.sh inspects real live kernel `table inet secure_home_host`
-    inside unshare -Urn, catches disk-vs-kernel phase mismatches, missing table, unavailable
-    inspection, enforces --expected-ha-firewall-phase & --require-onboarding-ready, and keeps
-    check-drift.sh strictly configuration-drift focused."""
-    assert _can_unshare_nft(), "Real unshare -Urn nft is required for Finding 3 verification"
-    nft_bin = shutil.which("nft")
-    assert nft_bin is not None
+def test_post_pr193_finding3_live_firewall_readiness_stateful(tmp_path: Path) -> None:
+    """Finding 3 (unconditional stateful): verify-host-readiness.sh inspects live
+    `table inet secure_home_host` via stateful NFT_BIN, catches disk-vs-kernel phase
+    mismatches, missing table, unavailable inspection, enforces --expected-ha-firewall-phase
+    & --require-onboarding-ready, and keeps check-drift.sh strictly on-disk."""
+    p1_root, p1_env = _make_stage_a_live_readiness_host(tmp_path, "f3-sim-p1", "phase1")
+    p2_root, p2_env = _make_stage_a_live_readiness_host(tmp_path, "f3-sim-p2", "phase2")
 
-    def _make_stage_a_host(name: str, phase: str) -> tuple[Path, Path]:
-        r = _seed_staging_root(tmp_path / name, operator="piop")
-        res = _run_bash(
-            DEPLOY_PI / "prepare-host.sh",
-            "--apply",
-            "--stage",
-            "stage-a",
-            "--root",
-            str(r),
-            "--lan-subnet",
-            "198.51.100.0/24",
-            "--ha-firewall-phase",
-            phase,
-            "--enable-memory-cgroup",
-        )
-        assert res.returncode == 0, res.stdout + res.stderr
-        (r / "etc" / "os-release").write_text(
-            'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n', encoding="utf-8"
-        )
-        (r / "sys" / "fs" / "cgroup").mkdir(parents=True, exist_ok=True)
-        (r / "sys" / "fs" / "cgroup" / "cgroup.controllers").write_text(
-            "cpuset cpu io memory pids\n", encoding="utf-8"
-        )
-        (r / "var" / "log" / "journal").mkdir(parents=True, exist_ok=True)
-        (r / "etc" / "resolv.conf").write_text("nameserver 192.0.2.53\n", encoding="utf-8")
-        # Deliberately OMIT NFT_RULESET so verify-host-readiness.sh queries real live `nft`!
-        fenv = _write_fixture_env(
-            tmp_path / f"{name}.env",
-            {
-                "UNAME_M": "aarch64",
-                "UNAME_R": "6.12.47+rpt-rpi-2712",
-                "DPKG_ARCH": "arm64",
-                "NPROC": "4",
-                "MEM_MIB": "8064",
-                "DISK_FREE_GIB": "200",
-                "DISK_USED_PCT": "12",
-                "ROOT_MOUNT_OPTS": "rw,noatime",
-                "ACTIVE_UNITS": "systemd-timesyncd.service,docker.service,nftables.service",
-                "NTP_SYNC": "yes",
-                "DOCKER_VERSION": "Docker version 29.7.1",
-                "COMPOSE_VERSION": "Docker Compose version v5.3.1",
-                "NFT_PRESENT": "yes",
-                "LISTENING_PORTS": "22",
-                "UNATTENDED_UPGRADES_INSTALLED": "yes",
-                "PRESENT_TOOLS": "sqlite3,jq,git",
-                "ETH0_STATE": "up",
-                "WLAN0_STATE": "down",
-            },
-        )
-        return r, fenv
-
-    p1_root, p1_env = _make_stage_a_host("f3-p1", "phase1")
-    p2_root, p2_env = _make_stage_a_host("f3-p2", "phase2")
-    p1_nft = p1_root / "etc" / "nftables.conf"
-    p2_nft = p2_root / "etc" / "nftables.conf"
-
-    def _run_in_ns(
-        load_nft: Path | None, ready_args: list[str]
+    def _run_stateful(
+        load_nft: Path | None, ready_args: list[str], tag: str
     ) -> subprocess.CompletedProcess[str]:
-        load_cmd = f'"{nft_bin}" -f "{load_nft}"' if load_nft is not None else ":"
-        quoted_args = " ".join(f'"{a}"' for a in ready_args)
-        script = (
-            "set -euo pipefail\n"
-            f'export NFT_BIN="{nft_bin}"\n'
-            f"{load_cmd}\n"
-            f'bash "{DEPLOY_PI / "verify-host-readiness.sh"}" {quoted_args}\n'
+        sim = _create_stateful_nft_systemd_sim(
+            tmp_path / f"sim-{tag}",
+            host_root=p1_root,
+            initial_tables=["ip filter", "ip nat", "inet tailscale"],
+            nftables_active=True,
+            nftables_enabled=True,
         )
-        return subprocess.run(
-            ["unshare", "-Urn", "bash", "-c", script],
-            capture_output=True,
-            text=True,
-            check=False,
+        if load_nft is not None:
+            load_res = subprocess.run(
+                [str(sim["nft"]), "-f", str(load_nft)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert load_res.returncode == 0, load_res.stderr
+        return _run_bash(
+            DEPLOY_PI / "verify-host-readiness.sh",
+            *ready_args,
+            env_extra={"NFT_BIN": str(sim["nft"])},
         )
 
-    # 1. Matching Phase 1 on disk + Phase 1 in live kernel namespace -> PASS + onboarding ready!
-    ok_p1 = _run_in_ns(
-        p1_nft,
-        [
-            "--root",
-            str(p1_root),
-            "--fixture-env",
-            str(p1_env),
-            "--stage",
-            "stage-a",
-            "--expected-ha-firewall-phase",
-            "phase1",
-            "--require-onboarding-ready",
-        ],
-    )
-    assert ok_p1.returncode == 0, ok_p1.stdout + ok_p1.stderr
-    assert "effective ha_firewall_phase=phase1" in ok_p1.stdout
-    assert "Stage A onboarding isolation verified in live kernel" in ok_p1.stdout
-    assert "separately confirm external LAN/Tailscale reachability" in ok_p1.stdout
-
-    # 2. Matching Phase 2 on disk + Phase 2 in live kernel -> phase2 PASSES, onboarding-ready FAILS
-    ok_p2 = _run_in_ns(
-        p2_nft,
-        [
-            "--root",
-            str(p2_root),
-            "--fixture-env",
-            str(p2_env),
-            "--stage",
-            "stage-a",
-            "--expected-ha-firewall-phase",
-            "phase2",
-        ],
-    )
-    assert ok_p2.returncode == 0, ok_p2.stdout + ok_p2.stderr
-    assert "effective ha_firewall_phase=phase2" in ok_p2.stdout
-
-    fail_p2_onboard = _run_in_ns(
-        p2_nft,
-        [
-            "--root",
-            str(p2_root),
-            "--fixture-env",
-            str(p2_env),
-            "--stage",
-            "stage-a",
-            "--require-onboarding-ready",
-        ],
-    )
-    assert fail_p2_onboard.returncode == 1
-    assert "ONBOARDING_NOT_READY" in fail_p2_onboard.stdout
-    assert "LIVE_FIREWALL_PHASE_MISMATCH" in fail_p2_onboard.stdout
-
-    # 3. EXACT Finding 3 repro: Phase 1 on disk + Phase 2 loaded in live kernel -> MUST FAIL!
-    mismatch_p1_p2 = _run_in_ns(
-        p2_nft,
-        [
-            "--root",
-            str(p1_root),
-            "--fixture-env",
-            str(p1_env),
-            "--stage",
-            "stage-a",
-            "--expected-ha-firewall-phase",
-            "phase1",
-            "--require-onboarding-ready",
-        ],
-    )
-    assert mismatch_p1_p2.returncode == 1
-    assert "LIVE_FIREWALL_PHASE_MISMATCH" in mismatch_p1_p2.stdout
-
-    # 4. Reverse mismatch: Phase 2 on disk + Phase 1 loaded in live kernel -> MUST FAIL!
-    mismatch_p2_p1 = _run_in_ns(
-        p1_nft,
-        [
-            "--root",
-            str(p2_root),
-            "--fixture-env",
-            str(p2_env),
-            "--stage",
-            "stage-a",
-            "--expected-ha-firewall-phase",
-            "phase2",
-        ],
-    )
-    assert mismatch_p2_p1.returncode == 1
-    assert "LIVE_FIREWALL_PHASE_MISMATCH" in mismatch_p2_p1.stdout
-
-    # 5. Provenance vs CLI --expected-ha-firewall-phase mismatch -> HA_FIREWALL_PHASE_MISMATCH
-    cli_mismatch = _run_in_ns(
-        p1_nft,
-        [
-            "--root",
-            str(p1_root),
-            "--fixture-env",
-            str(p1_env),
-            "--stage",
-            "stage-a",
-            "--expected-ha-firewall-phase",
-            "phase2",
-        ],
-    )
-    assert cli_mismatch.returncode == 1
-    assert "HA_FIREWALL_PHASE_MISMATCH" in cli_mismatch.stdout
-
-    # 6. Missing live `table inet secure_home_host` in kernel namespace -> MISSING_LIVE_TABLE
-    missing_tbl = _run_in_ns(
-        None,
-        [
-            "--root",
-            str(p1_root),
-            "--fixture-env",
-            str(p1_env),
-            "--stage",
-            "stage-a",
-            "--require-onboarding-ready",
-        ],
-    )
-    assert missing_tbl.returncode == 1
-    assert "MISSING_LIVE_TABLE" in missing_tbl.stdout
+    _run_finding3_live_readiness_matrix(p1_root, p1_env, p2_root, p2_env, _run_stateful)
 
     # 7. Unavailable live inspection (missing binary & EPERM stub) -> LIVE_INSPECTION_UNAVAILABLE
     no_nft = _run_bash(
@@ -4909,6 +5274,7 @@ def test_post_pr193_finding3_live_firewall_readiness_real_namespace(tmp_path: Pa
     )
     assert no_nft.returncode == 1
     assert "LIVE_INSPECTION_UNAVAILABLE" in no_nft.stdout
+    assert "ONBOARDING_NOT_READY" in no_nft.stdout
 
     eperm_nft = tmp_path / "eperm-nft"
     eperm_nft.write_text(
@@ -4929,6 +5295,7 @@ def test_post_pr193_finding3_live_firewall_readiness_real_namespace(tmp_path: Pa
     )
     assert eperm_res.returncode == 1
     assert "LIVE_INSPECTION_UNAVAILABLE" in eperm_res.stdout
+    assert "ONBOARDING_NOT_READY" in eperm_res.stdout
 
     # 8. check-drift.sh remains strictly on-disk configuration drift (zero live nft calls!)
     drift_only = _run_bash(
@@ -4944,237 +5311,42 @@ def test_post_pr193_finding3_live_firewall_readiness_real_namespace(tmp_path: Pa
     assert json.loads(drift_only.stdout)["overall"] == "COMPLIANT"
 
 
-def test_adversarial_review_b1_s1_s2_a1_a2_regressions(tmp_path: Path) -> None:
-    """Adversarial review regressions (B1, S1, S2, A1, A2) verified in real unshare -Urn nft."""
-    assert _can_unshare_nft(), "Real unshare -Urn nft is required for adversarial regressions"
-    nft_bin = shutil.which("nft")
-    assert nft_bin is not None
+def test_adversarial_review_b1_s1_s2_a1_a2_and_codex_p1_stateful(tmp_path: Path) -> None:
+    """Adversarial review & Codex P1 regressions (unconditional stateful on every CI runner)."""
+    p1_root, p1_env = _make_stage_a_live_readiness_host(tmp_path, "adv-sim-p1", "phase1")
+    p2_root, p2_env = _make_stage_a_live_readiness_host(tmp_path, "adv-sim-p2", "phase2")
+    p1_base = (p1_root / "etc" / "nftables.conf").read_text(encoding="utf-8")
 
-    def _make_stage_a_ready(name: str, phase: str) -> tuple[Path, Path]:
-        r = _seed_staging_root(tmp_path / name, operator="piop")
-        res = _run_bash(
-            DEPLOY_PI / "prepare-host.sh",
-            "--apply",
-            "--stage",
-            "stage-a",
-            "--root",
-            str(r),
-            "--lan-subnet",
-            "198.51.100.0/24",
-            "--ha-firewall-phase",
-            phase,
-            "--enable-memory-cgroup",
-        )
-        assert res.returncode == 0, res.stdout + res.stderr
-        (r / "etc" / "os-release").write_text(
-            'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n', encoding="utf-8"
-        )
-        (r / "sys" / "fs" / "cgroup").mkdir(parents=True, exist_ok=True)
-        (r / "sys" / "fs" / "cgroup" / "cgroup.controllers").write_text(
-            "cpuset cpu io memory pids\n", encoding="utf-8"
-        )
-        (r / "var" / "log" / "journal").mkdir(parents=True, exist_ok=True)
-        (r / "etc" / "resolv.conf").write_text("nameserver 192.0.2.53\n", encoding="utf-8")
-        fenv = _write_fixture_env(
-            tmp_path / f"{name}.env",
-            {
-                "UNAME_M": "aarch64",
-                "UNAME_R": "6.12.47+rpt-rpi-2712",
-                "DPKG_ARCH": "arm64",
-                "NPROC": "4",
-                "MEM_MIB": "8064",
-                "DISK_FREE_GIB": "200",
-                "DISK_USED_PCT": "12",
-                "ROOT_MOUNT_OPTS": "rw,noatime",
-                "ACTIVE_UNITS": "systemd-timesyncd.service,docker.service,nftables.service",
-                "NTP_SYNC": "yes",
-                "DOCKER_VERSION": "Docker version 29.7.1",
-                "COMPOSE_VERSION": "Docker Compose version v5.3.1",
-                "NFT_PRESENT": "yes",
-                "LISTENING_PORTS": "22",
-                "UNATTENDED_UPGRADES_INSTALLED": "yes",
-                "PRESENT_TOOLS": "sqlite3,jq,git",
-                "ETH0_STATE": "up",
-                "WLAN0_STATE": "down",
-            },
-        )
-        return r, fenv
-
-    def _run_ready_with_live_nft(
-        live_conf_text: str,
-        ready_args: list[str],
-        tag: str,
+    def _run_stateful_conf(
+        live_conf_text: str, ready_args: list[str], tag: str
     ) -> subprocess.CompletedProcess[str]:
-        conf_file = tmp_path / f"live-{tag}.nft"
+        conf_file = tmp_path / f"sim-live-{tag}.nft"
         conf_file.write_text(live_conf_text, encoding="utf-8")
-        quoted_args = " ".join(f'"{a}"' for a in ready_args)
-        script = (
-            "set -euo pipefail\n"
-            f'export NFT_BIN="{nft_bin}"\n'
-            f'"{nft_bin}" -f "{conf_file}"\n'
-            f'bash "{DEPLOY_PI / "verify-host-readiness.sh"}" {quoted_args}\n'
+        sim = _create_stateful_nft_systemd_sim(
+            tmp_path / f"sim-adv-{tag}",
+            host_root=p1_root,
+            initial_tables=["ip filter", "ip nat", "inet tailscale"],
+            nftables_active=True,
+            nftables_enabled=True,
         )
-        return subprocess.run(
-            ["unshare", "-Urn", "bash", "-c", script],
+        load_res = subprocess.run(
+            [str(sim["nft"]), "-f", str(conf_file)],
             capture_output=True,
             text=True,
             check=False,
         )
-
-    p1_root, p1_env = _make_stage_a_ready("adv-p1", "phase1")
-    p2_root, p2_env = _make_stage_a_ready("adv-p2", "phase2")
-    p1_base = (p1_root / "etc" / "nftables.conf").read_text(encoding="utf-8")
-    p2_base = (p2_root / "etc" / "nftables.conf").read_text(encoding="utf-8")
-
-    # --- B1.1: `policy accept` spoofed by `log prefix "policy drop "` MUST FAIL ---
-    spoofed_policy = p1_base.replace(
-        "type filter hook input priority filter; policy drop;",
-        'type filter hook input priority filter; policy accept;\n    log prefix "policy drop "',
-        1,
-    )
-    res_spoof = _run_ready_with_live_nft(
-        spoofed_policy,
-        [
-            "--root",
-            str(p1_root),
-            "--fixture-env",
-            str(p1_env),
-            "--stage",
-            "stage-a",
-            "--expected-ha-firewall-phase",
-            "phase1",
-            "--require-onboarding-ready",
-        ],
-        "b1-policy-spoof",
-    )
-    assert res_spoof.returncode == 1
-    assert "LIVE_FIREWALL_INVALID" in res_spoof.stdout
-    assert "policy accept" in res_spoof.stdout
-
-    # --- B1.2a: Blanket `iifname "eth0" counter accept` before Phase 1 drop MUST FAIL ---
-    blanket_before_p1 = p1_base.replace(
-        'iifname "lo" accept',
-        'iifname "lo" accept\n    iifname "eth0" counter accept',
-        1,
-    )
-    res_blanket = _run_ready_with_live_nft(
-        blanket_before_p1,
-        [
-            "--root",
-            str(p1_root),
-            "--fixture-env",
-            str(p1_env),
-            "--stage",
-            "stage-a",
-            "--require-onboarding-ready",
-        ],
-        "b1-blanket-accept",
-    )
-    assert res_blanket.returncode == 1
-    assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_blanket.stdout
-
-    # --- B1.2b: Port-range `tcp dport 8000-8200 accept` & set range before Phase 1 drop FAIL ---
-    for rtag, rule_line in (
-        ("range", "tcp dport 8000-8200 counter accept"),
-        ("set-range", "tcp dport { 80, 8000-8200 } counter accept"),
-        ("th-dport", "th dport 8123 counter accept"),
-    ):
-        range_p1 = p1_base.replace(
-            'iifname "lo" accept',
-            f'iifname "lo" accept\n    {rule_line}',
-            1,
+        assert load_res.returncode == 0, f"{tag}: {load_res.stderr}"
+        return _run_bash(
+            DEPLOY_PI / "verify-host-readiness.sh",
+            *ready_args,
+            env_extra={"NFT_BIN": str(sim["nft"])},
         )
-        res_range = _run_ready_with_live_nft(
-            range_p1,
-            [
-                "--root",
-                str(p1_root),
-                "--fixture-env",
-                str(p1_env),
-                "--stage",
-                "stage-a",
-                "--require-onboarding-ready",
-            ],
-            f"b1-{rtag}",
-        )
-        assert res_range.returncode == 1, f"{rtag} bypass MUST fail"
-        assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_range.stdout
 
-    # --- B1.2c: `tcp dport 8123 jump allow_ha` before Phase 1 drop MUST FAIL ---
-    jump_p1 = p1_base.replace(
-        "table inet secure_home_host {",
-        "table inet secure_home_host {\n  chain allow_ha {\n    accept\n  }\n",
-        1,
-    ).replace(
-        'iifname "lo" accept',
-        'iifname "lo" accept\n    tcp dport 8123 jump allow_ha',
-        1,
-    )
-    res_jump = _run_ready_with_live_nft(
-        jump_p1,
-        [
-            "--root",
-            str(p1_root),
-            "--fixture-env",
-            str(p1_env),
-            "--stage",
-            "stage-a",
-            "--require-onboarding-ready",
-        ],
-        "b1-jump-bypass",
-    )
-    assert res_jump.returncode == 1
-    assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_jump.stdout
-
-    # --- B1.2d: Phase 2 shadowed by earlier `tcp dport 8123 drop` MUST FAIL ---
-    shadowed_p2 = p2_base.replace(
-        'iifname "lo" accept',
-        'iifname "lo" accept\n    tcp dport 8123 counter drop',
-        1,
-    )
-    res_shadow = _run_ready_with_live_nft(
-        shadowed_p2,
-        [
-            "--root",
-            str(p2_root),
-            "--fixture-env",
-            str(p2_env),
-            "--stage",
-            "stage-a",
-            "--expected-ha-firewall-phase",
-            "phase2",
-        ],
-        "b1-p2-shadowed",
-    )
-    assert res_shadow.returncode == 1
-    assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_shadow.stdout
-
-    # --- B1.3: Phase 2 wrong subnet (`10.0.0.0/8`) and `0.0.0.0/0` MUST FAIL ---
-    for stag, bad_subnet in (("wrong-subnet", "10.0.0.0/8"), ("any-subnet", "0.0.0.0/0")):
-        bad_sub_p2 = p2_base.replace(
-            "define LAN_SUBNET      = 198.51.100.0/24",
-            f"define LAN_SUBNET      = {bad_subnet}",
-            1,
-        )
-        res_sub = _run_ready_with_live_nft(
-            bad_sub_p2,
-            [
-                "--root",
-                str(p2_root),
-                "--fixture-env",
-                str(p2_env),
-                "--stage",
-                "stage-a",
-                "--expected-ha-firewall-phase",
-                "phase2",
-            ],
-            f"b1-p2-{stag}",
-        )
-        assert res_sub.returncode == 1, f"{stag} ({bad_subnet}) MUST fail"
-        assert "LIVE_FIREWALL_PHASE_MISMATCH" in res_sub.stdout
+    # All B1 + Codex P1 live firewall bypasses run unconditionally!
+    _run_b1_and_codex_p1_bypass_matrix(p1_root, p1_env, p2_root, p2_env, _run_stateful_conf)
 
     # --- S1.1: PY_FLUSH catches `comment "foo # bar"; }; }; flush ruleset` (preserves Docker!) ---
-    s1_root = _seed_staging_root(tmp_path / "s1-quoted-hash", operator="piop")
+    s1_root = _seed_staging_root(tmp_path / "s1-sim-quoted-hash", operator="piop")
     (s1_root / "etc").mkdir(parents=True)
     tricky_flush = (
         "#!/usr/sbin/nft -f\n"
@@ -5182,105 +5354,129 @@ def test_adversarial_review_b1_s1_s2_a1_a2_regressions(tmp_path: Path) -> None:
         'tcp dport 22 accept comment "foo # bar"; }; }; flush ruleset\n'
     )
     (s1_root / "etc" / "nftables.conf").write_text(tricky_flush, encoding="utf-8")
-    sc_active = tmp_path / "sc-adv-active"
-    sc_active.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-    sc_active.chmod(0o755)
-
-    s1_driver = tmp_path / "s1_driver.sh"
-    s1_driver.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-export NFT_BIN="{nft_bin}"
-export SYSTEMCTL_BIN="{sc_active}"
-export SECURE_HOME_TEST_SNAPSHOT_NFT_STATE=1
-export SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE=1
-
-"$NFT_BIN" -f - <<'NFT'
-table ip filter {{
-  chain FORWARD {{
-    type filter hook forward priority filter; policy accept;
-  }}
-}}
-table ip nat {{
-  chain POSTROUTING {{
-    type nat hook postrouting priority srcnat; policy accept;
-  }}
-}}
-table inet tailscale {{
-  chain input {{
-    type filter hook input priority filter; policy accept;
-  }}
-}}
-NFT
-
-source "{DEPLOY_PI / "prepare-host.sh"}"
-RB_DIR="$(create_remote_access_rollback_snapshot "{s1_root}" 1 0)"
-printf '%s\\n' "$RB_DIR" > "{tmp_path / "s1_rb.path"}"
-
-"$NFT_BIN" -f "{p1_root / "etc" / "nftables.conf"}"
-bash "$RB_DIR/restore-remote-access.sh"
-"$NFT_BIN" list tables > "{tmp_path / "s1_tables.after"}"
-""",
-        encoding="utf-8",
+    sim_s1 = _create_stateful_nft_systemd_sim(
+        tmp_path / "sim-s1-quoted-hash",
+        host_root=s1_root,
+        initial_tables=["ip filter", "ip nat", "inet tailscale"],
+        nftables_active=True,
+        nftables_enabled=True,
     )
-    s1_driver.chmod(0o755)
+    s1_snap = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'create_remote_access_rollback_snapshot "{s1_root}" 1 0',
+        ],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_SNAPSHOT_NFT_STATE": "1",
+            "SYSTEMCTL_BIN": str(sim_s1["systemctl"]),
+            "NFT_BIN": str(sim_s1["nft"]),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert s1_snap.returncode == 0, s1_snap.stderr
+    s1_rb_dir = Path(s1_snap.stdout.strip())
+    assert (
+        subprocess.run(
+            [str(sim_s1["nft"]), "-f", str(p1_root / "etc" / "nftables.conf")],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
     s1_run = subprocess.run(
-        ["unshare", "-Urn", "bash", str(s1_driver)],
+        ["bash", str(s1_rb_dir / "restore-remote-access.sh")],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE": "1",
+            "SYSTEMCTL_BIN": str(sim_s1["systemctl"]),
+            "NFT_BIN": str(sim_s1["nft"]),
+        },
         capture_output=True,
         text=True,
         check=False,
     )
     assert s1_run.returncode == 0, s1_run.stdout + s1_run.stderr
-    s1_rb_dir = Path((tmp_path / "s1_rb.path").read_text(encoding="utf-8").strip())
     s1_status = json.loads((s1_rb_dir / "rollback-status.json").read_text(encoding="utf-8"))
     assert s1_status["nftables_live_action"] == "skipped_global_flush_reload"
     assert s1_status["restored"] is True
     assert s1_status["nftables_verified"] is True
-    s1_tables = (tmp_path / "s1_tables.after").read_text(encoding="utf-8").splitlines()
-    assert "table inet secure_home_host" not in s1_tables
-    for keep_t in ("table ip filter", "table ip nat", "table inet tailscale"):
-        assert keep_t in s1_tables
+    assert json.loads(sim_s1["tables_file"].read_text(encoding="utf-8")) == [
+        "ip filter",
+        "ip nat",
+        "inet tailscale",
+    ]
 
     # --- S1.2: PY_SNAP_SAFE allows valid `comment "do not flush ruleset"` cleanly ---
-    s1_snap_root = _seed_staging_root(tmp_path / "s1-snap-comment", operator="piop")
+    s1_snap_root = _seed_staging_root(tmp_path / "s1-sim-snap-comment", operator="piop")
     (s1_snap_root / "etc").mkdir(parents=True)
     p1_commented = p1_base.replace(
         'comment "SSH from local household LAN"',
         'comment "do not flush ruleset"',
         1,
     )
-    p1_commented_file = tmp_path / "p1-commented.nft"
+    p1_commented_file = tmp_path / "sim-p1-commented.nft"
     p1_commented_file.write_text(p1_commented, encoding="utf-8")
     (s1_snap_root / "etc" / "nftables.conf").write_text(p1_commented, encoding="utf-8")
-
-    s1_snap_driver = tmp_path / "s1_snap_driver.sh"
-    s1_snap_driver.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-export NFT_BIN="{nft_bin}"
-export SYSTEMCTL_BIN="{sc_active}"
-export SECURE_HOME_TEST_SNAPSHOT_NFT_STATE=1
-export SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE=1
-
-"$NFT_BIN" -f "{p1_commented_file}"
-source "{DEPLOY_PI / "prepare-host.sh"}"
-RB_DIR="$(create_remote_access_rollback_snapshot "{s1_snap_root}" 1 0)"
-printf '%s\\n' "$RB_DIR" > "{tmp_path / "s1_snap_rb.path"}"
-
-"$NFT_BIN" -f "{p2_root / "etc" / "nftables.conf"}"
-bash "$RB_DIR/restore-remote-access.sh"
-""",
-        encoding="utf-8",
+    sim_snap = _create_stateful_nft_systemd_sim(
+        tmp_path / "sim-s1-snap",
+        host_root=s1_snap_root,
+        initial_tables=["ip filter", "inet tailscale"],
+        nftables_active=True,
+        nftables_enabled=True,
     )
-    s1_snap_driver.chmod(0o755)
+    assert (
+        subprocess.run(
+            [str(sim_snap["nft"]), "-f", str(p1_commented_file)],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    s1_snap_create = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'create_remote_access_rollback_snapshot "{s1_snap_root}" 1 0',
+        ],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_SNAPSHOT_NFT_STATE": "1",
+            "SYSTEMCTL_BIN": str(sim_snap["systemctl"]),
+            "NFT_BIN": str(sim_snap["nft"]),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert s1_snap_create.returncode == 0, s1_snap_create.stderr
+    s1_snap_dir = Path(s1_snap_create.stdout.strip())
+    assert (
+        subprocess.run(
+            [str(sim_snap["nft"]), "-f", str(p2_root / "etc" / "nftables.conf")],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
     s1_snap_run = subprocess.run(
-        ["unshare", "-Urn", "bash", str(s1_snap_driver)],
+        ["bash", str(s1_snap_dir / "restore-remote-access.sh")],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE": "1",
+            "SYSTEMCTL_BIN": str(sim_snap["systemctl"]),
+            "NFT_BIN": str(sim_snap["nft"]),
+        },
         capture_output=True,
         text=True,
         check=False,
     )
     assert s1_snap_run.returncode == 0, s1_snap_run.stdout + s1_snap_run.stderr
-    s1_snap_dir = Path((tmp_path / "s1_snap_rb.path").read_text(encoding="utf-8").strip())
     s1_snap_status = json.loads((s1_snap_dir / "rollback-status.json").read_text(encoding="utf-8"))
     assert s1_snap_status["restored"] is True
     assert s1_snap_status["nftables_live_action"] == "restored_prior_secure_home_table"
@@ -5319,7 +5515,6 @@ bash "$RB_DIR/restore-remote-access.sh"
         )
         assert snap_unr.returncode == 0, snap_unr.stderr
         unr_rb_dir = Path(snap_unr.stdout.strip())
-        # Force Step 1 to restore /etc/nftables.conf with mode 0000 (unreadable to PY_FLUSH)
         (unr_rb_dir / "nftables.conf.mode").write_text("0000\n", encoding="utf-8")
         try:
             unr_res = subprocess.run(
@@ -5347,45 +5542,57 @@ bash "$RB_DIR/restore-remote-access.sh"
                 (unr_root / "etc" / "nftables.conf").chmod(0o640)
 
     # --- A2: PY_VERIFY_RELOAD handles `add table` and backslash line continuations ---
-    a2_root = _seed_staging_root(tmp_path / "a2-add-table", operator="piop")
+    a2_root = _seed_staging_root(tmp_path / "a2-sim-add-table", operator="piop")
     (a2_root / "etc").mkdir(parents=True)
     add_table_conf = "#!/usr/sbin/nft -f\nadd table \\\ninet prior_cont {}\n"
     (a2_root / "etc" / "nftables.conf").write_text(add_table_conf, encoding="utf-8")
-    a2_driver = tmp_path / "a2_driver.sh"
-    a2_driver.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-export NFT_BIN="{nft_bin}"
-export SYSTEMCTL_BIN="{sc_active}"
-export SECURE_HOME_TEST_SNAPSHOT_NFT_STATE=1
-export SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE=1
-
-"$NFT_BIN" -f - <<'NFT'
-table ip filter {{
-  chain FORWARD {{
-    type filter hook forward priority filter; policy accept;
-  }}
-}}
-NFT
-
-source "{DEPLOY_PI / "prepare-host.sh"}"
-RB_DIR="$(create_remote_access_rollback_snapshot "{a2_root}" 1 0)"
-printf '%s\\n' "$RB_DIR" > "{tmp_path / "a2_rb.path"}"
-
-"$NFT_BIN" -f "{p1_root / "etc" / "nftables.conf"}"
-bash "$RB_DIR/restore-remote-access.sh"
-""",
-        encoding="utf-8",
+    sim_a2 = _create_stateful_nft_systemd_sim(
+        tmp_path / "sim-a2-add-table",
+        host_root=a2_root,
+        initial_tables=["ip filter"],
+        nftables_active=True,
+        nftables_enabled=True,
     )
-    a2_driver.chmod(0o755)
+    a2_snap = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{DEPLOY_PI / "prepare-host.sh"}" && '
+            f'create_remote_access_rollback_snapshot "{a2_root}" 1 0',
+        ],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_SNAPSHOT_NFT_STATE": "1",
+            "SYSTEMCTL_BIN": str(sim_a2["systemctl"]),
+            "NFT_BIN": str(sim_a2["nft"]),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert a2_snap.returncode == 0, a2_snap.stderr
+    a2_rb_dir = Path(a2_snap.stdout.strip())
+    assert (
+        subprocess.run(
+            [str(sim_a2["nft"]), "-f", str(p1_root / "etc" / "nftables.conf")],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
     a2_run = subprocess.run(
-        ["unshare", "-Urn", "bash", str(a2_driver)],
+        ["bash", str(a2_rb_dir / "restore-remote-access.sh")],
+        env={
+            **os.environ,
+            "SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE": "1",
+            "SYSTEMCTL_BIN": str(sim_a2["systemctl"]),
+            "NFT_BIN": str(sim_a2["nft"]),
+        },
         capture_output=True,
         text=True,
         check=False,
     )
     assert a2_run.returncode == 0, a2_run.stdout + a2_run.stderr
-    a2_rb_dir = Path((tmp_path / "a2_rb.path").read_text(encoding="utf-8").strip())
     a2_status = json.loads((a2_rb_dir / "rollback-status.json").read_text(encoding="utf-8"))
     assert a2_status["restored"] is True
     assert a2_status["nftables_live_action"] == "reloaded_prior_active_ruleset"
@@ -5460,3 +5667,373 @@ bash "$RB_DIR/restore-remote-access.sh"
             assert "provenance.json is missing" not in r_unr.stdout
         finally:
             prov_file.chmod(0o644)
+
+
+@pytest.mark.skipif(
+    not _can_unshare_nft(),
+    reason="Real unshare -Urn nft unavailable on host runner",
+)
+def test_post_pr193_finding1_rollback_real_namespace(tmp_path: Path) -> None:
+    """Real Linux kernel netfilter (unshare -Urn nft) verification for Finding 1, S1, and A2."""
+    nft_bin = shutil.which("nft")
+    assert nft_bin is not None
+
+    root_1a = _seed_staging_root(tmp_path / "ns-prior-existed", operator="piop")
+    assert (
+        _run_bash(
+            DEPLOY_PI / "prepare-host.sh",
+            "--apply",
+            "--stage",
+            "stage-a",
+            "--root",
+            str(root_1a),
+            "--lan-subnet",
+            "198.51.100.0/24",
+            "--ha-firewall-phase",
+            "phase1",
+        ).returncode
+        == 0
+    )
+    p1_conf_path = tmp_path / "ns-p1.nft"
+    p1_conf_path.write_bytes((root_1a / "etc" / "nftables.conf").read_bytes())
+
+    p2_root_render = _seed_staging_root(tmp_path / "ns-p2-render", operator="piop")
+    assert (
+        _run_bash(
+            DEPLOY_PI / "prepare-host.sh",
+            "--apply",
+            "--stage",
+            "stage-a",
+            "--root",
+            str(p2_root_render),
+            "--lan-subnet",
+            "198.51.100.0/24",
+            "--ha-firewall-phase",
+            "phase2",
+        ).returncode
+        == 0
+    )
+    p2_conf_path = tmp_path / "ns-p2.nft"
+    p2_conf_path.write_bytes((p2_root_render / "etc" / "nftables.conf").read_bytes())
+
+    sc_active = tmp_path / "ns-sc-active"
+    sc_active.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    sc_active.chmod(0o755)
+    sc_inactive = tmp_path / "ns-sc-inactive"
+    sc_inactive.write_text(
+        '#!/usr/bin/env bash\ncase "$1" in is-active|is-enabled) exit 3 ;; *) exit 0 ;; esac\n',
+        encoding="utf-8",
+    )
+    sc_inactive.chmod(0o755)
+
+    # 1. Atomic Phase 1 -> Phase 2 -> restore Phase 1 preserving Docker/Tailscale tables
+    ns_driver_1a = tmp_path / "ns_driver_1a.sh"
+    ns_driver_1a.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+export NFT_BIN="{nft_bin}"
+export SYSTEMCTL_BIN="{sc_active}"
+export SECURE_HOME_TEST_SNAPSHOT_NFT_STATE=1
+export SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE=1
+
+"$NFT_BIN" -f - <<'NFT'
+table ip filter {{
+  chain FORWARD {{
+    type filter hook forward priority filter; policy accept;
+  }}
+}}
+table ip nat {{
+  chain POSTROUTING {{
+    type nat hook postrouting priority srcnat; policy accept;
+  }}
+}}
+table inet tailscale {{
+  chain input {{
+    type filter hook input priority filter; policy accept;
+  }}
+}}
+NFT
+"$NFT_BIN" -f "{p1_conf_path}"
+
+source "{DEPLOY_PI / "prepare-host.sh"}"
+RB_DIR="$(create_remote_access_rollback_snapshot "{root_1a}" 1 0)"
+printf '%s\\n' "$RB_DIR" > "{tmp_path / "ns_rb_1a.path"}"
+
+cp "{p2_conf_path}" "{root_1a / "etc" / "nftables.conf"}"
+"$NFT_BIN" -f "{p2_conf_path}"
+"$NFT_BIN" list table inet secure_home_host | grep -q 'tcp dport 8123.*accept'
+
+bash "$RB_DIR/restore-remote-access.sh"
+"$NFT_BIN" list tables > "{tmp_path / "ns_tables_1a.after"}"
+"$NFT_BIN" list table inet secure_home_host > "{tmp_path / "ns_sh_1a.after"}"
+""",
+        encoding="utf-8",
+    )
+    ns_driver_1a.chmod(0o755)
+    run_1a = subprocess.run(
+        ["unshare", "-Urn", "bash", str(ns_driver_1a)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run_1a.returncode == 0, run_1a.stdout + run_1a.stderr
+    rb_dir_1a = Path((tmp_path / "ns_rb_1a.path").read_text(encoding="utf-8").strip())
+    st_1a = json.loads((rb_dir_1a / "rollback-status.json").read_text(encoding="utf-8"))
+    assert st_1a["restored"] is True
+    assert st_1a["nftables_live_action"] == "restored_prior_secure_home_table"
+    assert st_1a["nftables_verified"] is True
+    tables_1a = (tmp_path / "ns_tables_1a.after").read_text(encoding="utf-8")
+    for expected_tbl in (
+        "table ip filter",
+        "table ip nat",
+        "table inet tailscale",
+        "table inet secure_home_host",
+    ):
+        assert expected_tbl in tables_1a
+    sh_1a_after = (tmp_path / "ns_sh_1a.after").read_text(encoding="utf-8")
+    assert 'iifname != "lo" tcp dport 8123' in sh_1a_after
+    assert "tcp dport 8123 ct state new" not in sh_1a_after
+
+    # 2. Previously absent table deleted cleanly while preserving Docker/Tailscale tables
+    root_1b = _seed_staging_root(tmp_path / "ns-prior-absent", operator="piop")
+    ns_driver_1b = tmp_path / "ns_driver_1b.sh"
+    ns_driver_1b.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+export NFT_BIN="{nft_bin}"
+export SYSTEMCTL_BIN="{sc_inactive}"
+export SECURE_HOME_TEST_SNAPSHOT_NFT_STATE=1
+export SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE=1
+
+"$NFT_BIN" -f - <<'NFT'
+table ip filter {{
+  chain FORWARD {{
+    type filter hook forward priority filter; policy accept;
+  }}
+}}
+table ip nat {{
+  chain POSTROUTING {{
+    type nat hook postrouting priority srcnat; policy accept;
+  }}
+}}
+table inet tailscale {{
+  chain input {{
+    type filter hook input priority filter; policy accept;
+  }}
+}}
+NFT
+
+source "{DEPLOY_PI / "prepare-host.sh"}"
+RB_DIR="$(create_remote_access_rollback_snapshot "{root_1b}" 1 0)"
+printf '%s\\n' "$RB_DIR" > "{tmp_path / "ns_rb_1b.path"}"
+
+mkdir -p "{root_1b / "etc"}"
+cp "{p1_conf_path}" "{root_1b / "etc" / "nftables.conf"}"
+"$NFT_BIN" -f "{p1_conf_path}"
+bash "$RB_DIR/restore-remote-access.sh"
+"$NFT_BIN" list tables > "{tmp_path / "ns_tables_1b.after"}"
+""",
+        encoding="utf-8",
+    )
+    ns_driver_1b.chmod(0o755)
+    run_1b = subprocess.run(
+        ["unshare", "-Urn", "bash", str(ns_driver_1b)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run_1b.returncode == 0, run_1b.stdout + run_1b.stderr
+    rb_dir_1b = Path((tmp_path / "ns_rb_1b.path").read_text(encoding="utf-8").strip())
+    st_1b = json.loads((rb_dir_1b / "rollback-status.json").read_text(encoding="utf-8"))
+    assert st_1b["restored"] is True
+    assert st_1b["nftables_live_action"] == "deleted_secure_home_table_only"
+    assert st_1b["nftables_verified"] is True
+    tables_1b = (tmp_path / "ns_tables_1b.after").read_text(encoding="utf-8").splitlines()
+    assert "table inet secure_home_host" not in tables_1b
+    for keep_tbl in ("table ip filter", "table ip nat", "table inet tailscale"):
+        assert keep_tbl in tables_1b
+
+    # 3. Corrupted prior-secure-home-table.nft fails closed in real kernel nft -c -f
+    (rb_dir_1a / "prior-secure-home-table.nft").write_text(
+        "table inet secure_home_host { broken syntax !!!\n", encoding="utf-8"
+    )
+    corrupt_run = subprocess.run(
+        ["unshare", "-Urn", "bash", str(rb_dir_1a / "restore-remote-access.sh")],
+        env={
+            **os.environ,
+            "NFT_BIN": nft_bin,
+            "SYSTEMCTL_BIN": str(sc_active),
+            "SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE": "1",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert corrupt_run.returncode != 0
+    st_corrupt = json.loads((rb_dir_1a / "rollback-status.json").read_text(encoding="utf-8"))
+    assert st_corrupt["restored"] is False
+    assert st_corrupt["nftables_live_action"] == "failed_prior_secure_home_table_restore"
+    assert st_corrupt["nftables_verified"] is False
+    assert any("nft -c -f" in e for e in st_corrupt["errors"])
+
+    # 4. S1 quoted `#` PY_FLUSH + valid `comment "do not flush ruleset"` PY_SNAP_SAFE + A2 add table
+    s1_root = _seed_staging_root(tmp_path / "ns-s1-quoted-hash", operator="piop")
+    (s1_root / "etc").mkdir(parents=True)
+    (s1_root / "etc" / "nftables.conf").write_text(
+        "#!/usr/sbin/nft -f\n"
+        "table inet prior { chain input { "
+        'tcp dport 22 accept comment "foo # bar"; }; }; flush ruleset\n',
+        encoding="utf-8",
+    )
+    s1_driver = tmp_path / "ns_s1_driver.sh"
+    s1_driver.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+export NFT_BIN="{nft_bin}"
+export SYSTEMCTL_BIN="{sc_active}"
+export SECURE_HOME_TEST_SNAPSHOT_NFT_STATE=1
+export SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE=1
+
+"$NFT_BIN" -f - <<'NFT'
+table ip filter {{
+  chain FORWARD {{
+    type filter hook forward priority filter; policy accept;
+  }}
+}}
+table inet tailscale {{
+  chain input {{
+    type filter hook input priority filter; policy accept;
+  }}
+}}
+NFT
+source "{DEPLOY_PI / "prepare-host.sh"}"
+RB_DIR="$(create_remote_access_rollback_snapshot "{s1_root}" 1 0)"
+printf '%s\\n' "$RB_DIR" > "{tmp_path / "ns_s1_rb.path"}"
+"$NFT_BIN" -f "{p1_conf_path}"
+bash "$RB_DIR/restore-remote-access.sh"
+"$NFT_BIN" list tables > "{tmp_path / "ns_s1_tables.after"}"
+""",
+        encoding="utf-8",
+    )
+    s1_driver.chmod(0o755)
+    s1_run = subprocess.run(
+        ["unshare", "-Urn", "bash", str(s1_driver)], capture_output=True, text=True, check=False
+    )
+    assert s1_run.returncode == 0, s1_run.stdout + s1_run.stderr
+    s1_st = json.loads(
+        (
+            Path((tmp_path / "ns_s1_rb.path").read_text(encoding="utf-8").strip())
+            / "rollback-status.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert s1_st["nftables_live_action"] == "skipped_global_flush_reload"
+    assert s1_st["restored"] is True
+    s1_tbls = (tmp_path / "ns_s1_tables.after").read_text(encoding="utf-8").splitlines()
+    assert "table ip filter" in s1_tbls
+    assert "table inet tailscale" in s1_tbls
+    assert "table inet secure_home_host" not in s1_tbls
+
+    # Valid comment "do not flush ruleset" + A2 add table backslash continuation in real kernel nft
+    s1_snap_root = _seed_staging_root(tmp_path / "ns-s1-comment", operator="piop")
+    (s1_snap_root / "etc").mkdir(parents=True)
+    p1_commented = p1_conf_path.read_text(encoding="utf-8").replace(
+        'comment "SSH from local household LAN"',
+        'comment "do not flush ruleset"',
+        1,
+    )
+    p1_c_file = tmp_path / "ns-p1-commented.nft"
+    p1_c_file.write_text(p1_commented, encoding="utf-8")
+    (s1_snap_root / "etc" / "nftables.conf").write_text(p1_commented, encoding="utf-8")
+    a2_root = _seed_staging_root(tmp_path / "ns-a2-add-table", operator="piop")
+    (a2_root / "etc").mkdir(parents=True)
+    (a2_root / "etc" / "nftables.conf").write_text(
+        "#!/usr/sbin/nft -f\nadd table \\\ninet prior_cont {}\n", encoding="utf-8"
+    )
+    combo_driver = tmp_path / "ns_combo_driver.sh"
+    combo_driver.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+export NFT_BIN="{nft_bin}"
+export SYSTEMCTL_BIN="{sc_active}"
+export SECURE_HOME_TEST_SNAPSHOT_NFT_STATE=1
+export SECURE_HOME_TEST_RUN_LIVE_NFT_RESTORE=1
+source "{DEPLOY_PI / "prepare-host.sh"}"
+
+"$NFT_BIN" -f "{p1_c_file}"
+RB_C="$(create_remote_access_rollback_snapshot "{s1_snap_root}" 1 0)"
+"$NFT_BIN" -f "{p2_conf_path}"
+bash "$RB_C/restore-remote-access.sh"
+printf '%s\\n' "$RB_C" > "{tmp_path / "ns_rb_c.path"}"
+
+"$NFT_BIN" delete table inet secure_home_host
+RB_A2="$(create_remote_access_rollback_snapshot "{a2_root}" 1 0)"
+"$NFT_BIN" -f "{p1_conf_path}"
+bash "$RB_A2/restore-remote-access.sh"
+printf '%s\\n' "$RB_A2" > "{tmp_path / "ns_rb_a2.path"}"
+""",
+        encoding="utf-8",
+    )
+    combo_driver.chmod(0o755)
+    combo_run = subprocess.run(
+        ["unshare", "-Urn", "bash", str(combo_driver)], capture_output=True, text=True, check=False
+    )
+    assert combo_run.returncode == 0, combo_run.stdout + combo_run.stderr
+    st_c = json.loads(
+        (
+            Path((tmp_path / "ns_rb_c.path").read_text(encoding="utf-8").strip())
+            / "rollback-status.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert st_c["restored"] is True
+    assert st_c["nftables_live_action"] == "restored_prior_secure_home_table"
+    st_a2 = json.loads(
+        (
+            Path((tmp_path / "ns_rb_a2.path").read_text(encoding="utf-8").strip())
+            / "rollback-status.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert st_a2["restored"] is True
+    assert st_a2["nftables_live_action"] == "reloaded_prior_active_ruleset"
+
+
+@pytest.mark.skipif(
+    not _can_unshare_nft(),
+    reason="Real unshare -Urn nft unavailable on host runner",
+)
+def test_post_pr193_finding3_and_adversarial_live_firewall_real_namespace(
+    tmp_path: Path,
+) -> None:
+    """Real Linux kernel netfilter (unshare -Urn nft) verification for Finding 3, B1, & Codex P1."""
+    nft_bin = shutil.which("nft")
+    assert nft_bin is not None
+
+    p1_root, p1_env = _make_stage_a_live_readiness_host(tmp_path, "ns-f3-p1", "phase1")
+    p2_root, p2_env = _make_stage_a_live_readiness_host(tmp_path, "ns-f3-p2", "phase2")
+
+    def _run_ns_file(
+        load_nft: Path | None, ready_args: list[str], _tag: str
+    ) -> subprocess.CompletedProcess[str]:
+        load_cmd = f'"{nft_bin}" -f "{load_nft}"' if load_nft is not None else ":"
+        quoted_args = " ".join(f'"{a}"' for a in ready_args)
+        script = (
+            "set -euo pipefail\n"
+            f'export NFT_BIN="{nft_bin}"\n'
+            f"{load_cmd}\n"
+            f'bash "{DEPLOY_PI / "verify-host-readiness.sh"}" {quoted_args}\n'
+        )
+        return subprocess.run(
+            ["unshare", "-Urn", "bash", "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _run_ns_conf(
+        live_conf_text: str, ready_args: list[str], tag: str
+    ) -> subprocess.CompletedProcess[str]:
+        conf_file = tmp_path / f"ns-live-{tag}.nft"
+        conf_file.write_text(live_conf_text, encoding="utf-8")
+        return _run_ns_file(conf_file, ready_args, tag)
+
+    _run_finding3_live_readiness_matrix(p1_root, p1_env, p2_root, p2_env, _run_ns_file)
+    _run_b1_and_codex_p1_bypass_matrix(p1_root, p1_env, p2_root, p2_env, _run_ns_conf)

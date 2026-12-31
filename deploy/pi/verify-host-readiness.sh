@@ -830,6 +830,9 @@ fi
 
 if [ -n "$live_inspect_error" ]; then
   fail "$live_inspect_error"
+  if [ "$REQUIRE_ONBOARDING_READY" -eq 1 ]; then
+    fail "ONBOARDING_NOT_READY: cannot confirm Phase 1 onboarding isolation without live kernel table inet secure_home_host"
+  fi
 elif [ "$live_target_phase" = "invalid" ]; then
   fail "INVALID_HA_FIREWALL_PHASE: cannot validate live table inet secure_home_host against invalid recorded provenance"
 elif command -v python3 >/dev/null 2>&1; then
@@ -1222,39 +1225,50 @@ lan_if_re = rf'^\s*iifname\s+(?:==\s*)?"{re.escape(lan_iface)}"\s+'
 ts_if_re = rf'^\s*iifname\s+(?:==\s*)?"{re.escape(ts_iface)}"\s+'
 tailscale_cgnat = ipaddress.IPv4Network("100.64.0.0/10")
 
-# Locate Phase 1 non-loopback 8123/tcp drop rule (must match all non-loopback sources!)
+# Strict positive-allowlist grammar for the universal Stage A Phase 1 drop rule:
+# ONLY allows `iifname != "lo"`, matching TCP/TH dport covering 8123, optional
+# non-filtering counter/log actions, and `drop`. Explicitly rejects ANY narrowing
+# predicate (ip/ip6 daddr/saddr, meta nfproto, tcp sport, ct state, limit rate, etc.).
+_UNIVERSAL_P1_DROP_RE = re.compile(
+    r'^\s*iifname\s*!=\s*"lo"\s+'
+    r"(?:(?:meta\s+l4proto\s+tcp\s+)?tcp|th)\s+dport\s+(?:==\s*)?"
+    r"(?P<port_spec>\{[^}]*\}|\d+\s*-\s*\d+|\d+)"
+    r'(?:\s+(?:counter(?:\s+packets\s+\d+\s+bytes\s+\d+)?|log(?:\s+prefix\s+""|\s+level\s+\S+|\s+flags\s+\S+|\s+group\s+\d+|\s+snaplen\s+\d+|\s+queue-threshold\s+\d+)*))*'
+    r"\s+drop\s*$"
+)
+
+
+def is_universal_p1_8123_drop(iface_clean: str) -> bool:
+    m = _UNIVERSAL_P1_DROP_RE.fullmatch(iface_clean)
+    if not m:
+        return False
+    return _port_spec_contains(m.group("port_spec"), 8123, "==")
+
+
 p1_drop_indices = [
-    idx
-    for idx, (nq, ic) in enumerate(rule_stmts)
-    if re.search(r'^\s*iifname\s*!=\s*"lo"\s+', ic)
-    and not re.search(r"\bip6?\s+saddr\b", nq)
-    and not re.search(r"\bct\s+state\b", nq)
-    and rule_matches_port(nq, "tcp", 8123)
-    and rule_is_drop_or_reject(nq)
-    and re.search(r"\bdrop\s*$", nq)
+    idx for idx, (_nq, ic) in enumerate(rule_stmts) if is_universal_p1_8123_drop(ic)
 ]
 
 if phase == "phase1":
     errs = []
     if not p1_drop_indices:
-        errs.append('missing non-loopback `iifname != "lo" tcp dport 8123 ... drop` rule')
-    first_p1_drop = p1_drop_indices[0] if p1_drop_indices else len(rule_stmts)
+        errs.append(
+            'missing universal non-loopback `iifname != "lo" tcp dport 8123 ... drop` rule '
+            "(must not carry narrowing predicates such as ip/ip6 daddr, meta nfproto, ct state, or limit rate)"
+        )
 
     for idx, (nq, ic) in enumerate(rule_stmts):
-        if not is_strict_loopback_only(ic):
-            if rule_is_accept(nq) and rule_matches_port(nq, "tcp", 8123):
+        if rule_is_jump_or_goto(nq):
+            errs.append(
+                f"rule #{idx + 1} performs jump/goto/vmap (forbidden anywhere in phase1 input chain)"
+            )
+        elif not is_strict_loopback_only(ic) and rule_is_accept(nq):
+            if rule_matches_port(nq, "tcp", 8123):
                 errs.append(f"rule #{idx + 1} accepts TCP port 8123 (forbidden in phase1)")
-            elif rule_is_jump_or_goto(nq) and rule_matches_port(nq, "tcp", 8123):
-                errs.append(f"rule #{idx + 1} jumps/gotos on TCP port 8123 (forbidden in phase1)")
-            elif idx < first_p1_drop:
-                if rule_is_accept(nq) and not is_safe_non_8123_rule(nq, ic):
-                    errs.append(
-                        f"rule #{idx + 1} performs blanket/broad accept before phase1 8123/tcp drop rule"
-                    )
-                elif rule_is_jump_or_goto(nq) and not is_safe_non_8123_rule(nq, ic):
-                    errs.append(
-                        f"rule #{idx + 1} performs unconstrained jump/goto before phase1 8123/tcp drop rule"
-                    )
+            elif not is_safe_non_8123_rule(nq, ic):
+                errs.append(
+                    f"rule #{idx + 1} performs blanket/broad accept (forbidden anywhere in phase1 input chain)"
+                )
         if rule_is_accept(nq) and (
             rule_matches_port(nq, "udp", 5353) or rule_matches_port(nq, "udp", 1900)
         ):
@@ -1276,11 +1290,24 @@ elif phase == "phase2":
 
     lan_8123_idx: int | None = None
     ts_8123_idx: int | None = None
-    udp_5353_ok = False
-    udp_1900_ok = False
-    ipv6_mdns_ok = False
+    udp_5353_idx: int | None = None
+    udp_1900_idx: int | None = None
+    ipv6_mdns_idx: int | None = None
 
     for idx, (nq, ic) in enumerate(rule_stmts):
+        if rule_is_jump_or_goto(nq):
+            errs.append(
+                f"rule #{idx + 1} performs jump/goto/vmap (forbidden anywhere in phase2 input chain)"
+            )
+            continue
+
+        if (
+            rule_is_drop_or_reject(nq)
+            and rule_matches_port(nq, "tcp", 8123)
+            and not is_ct_invalid_only(nq)
+        ):
+            errs.append(f"rule #{idx + 1} drops/rejects TCP port 8123 (forbidden in phase2)")
+
         saddr_v4 = extract_ipv4_saddr(nq)
         # Reject any /0 (0.0.0.0/0), blanket, broad port-range, or unconfigured-subnet 8123/tcp accept rule!
         if not is_strict_loopback_only(ic) and rule_is_accept(nq) and not is_safe_non_8123_rule(nq, ic):
@@ -1314,27 +1341,35 @@ elif phase == "phase2":
 
         if configured_lan_net is not None and rule_is_accept(nq) and re.search(lan_if_re, ic):
             if saddr_v4 == configured_lan_net:
-                if rule_matches_port(nq, "udp", 5353):
-                    udp_5353_ok = True
-                if rule_matches_port(nq, "udp", 1900):
-                    udp_1900_ok = True
-            if re.search(r"\bip6\s+saddr\s+fe80::/10\b", nq) and rule_matches_port(nq, "udp", 5353):
-                ipv6_mdns_ok = True
+                if rule_matches_port(nq, "udp", 5353) and udp_5353_idx is None:
+                    udp_5353_idx = idx
+                if rule_matches_port(nq, "udp", 1900) and udp_1900_idx is None:
+                    udp_1900_idx = idx
+            if (
+                re.search(r"\bip6\s+saddr\s+fe80::/10\b", nq)
+                and rule_matches_port(nq, "udp", 5353)
+                and ipv6_mdns_idx is None
+            ):
+                ipv6_mdns_idx = idx
 
     if lan_8123_idx is None:
         errs.append(f"missing LAN ({lan_iface}, {configured_lan_net}) 8123/tcp accept rule")
     if ts_8123_idx is None:
         errs.append(f"missing Tailscale ({ts_iface}, 100.64.0.0/10) 8123/tcp accept rule")
-    if not (udp_5353_ok and udp_1900_ok):
+    if udp_5353_idx is None or udp_1900_idx is None:
         errs.append(
             f"missing LAN ({lan_iface}, {configured_lan_net}) IPv4 UDP 5353/1900 discovery accept rule(s)"
         )
-    if not ipv6_mdns_ok:
+    if ipv6_mdns_idx is None:
         errs.append(f"missing LAN ({lan_iface}) IPv6 fe80::/10 UDP 5353 mDNS accept rule")
 
-    # Verify NO drop/reject rule matching TCP 8123 (or blanket drop) precedes the LAN/Tailscale 8123/tcp accept rules!
+    # Verify NO broad/unscoped drop/reject rule precedes ANY required Phase 2 accept rule!
     max_accept_idx = max(
-        [i for i in (lan_8123_idx, ts_8123_idx) if i is not None],
+        [
+            i
+            for i in (lan_8123_idx, ts_8123_idx, udp_5353_idx, udp_1900_idx, ipv6_mdns_idx)
+            if i is not None
+        ],
         default=-1,
     )
     if max_accept_idx >= 0:
@@ -1342,11 +1377,9 @@ elif phase == "phase2":
             nq, ic = rule_stmts[idx]
             if is_ct_invalid_only(nq):
                 continue
-            if rule_is_drop_or_reject(nq) and (
-                rule_matches_port(nq, "tcp", 8123) or not is_safe_non_8123_rule(nq, ic)
-            ):
+            if rule_is_drop_or_reject(nq) and not is_safe_non_8123_rule(nq, ic):
                 errs.append(
-                    f"rule #{idx + 1} drops/rejects TCP port 8123 (or broadly drops) before phase2 HA accept rule(s)"
+                    f"rule #{idx + 1} broadly drops/rejects traffic before phase2 HA accept rule(s)"
                 )
 
     if errs:
@@ -1359,11 +1392,15 @@ elif phase == "none":
     if p1_drop_indices:
         errs.append("live chain input still contains phase1 8123/tcp drop rule (expected phase none)")
     for idx, (nq, ic) in enumerate(rule_stmts):
-        if not is_strict_loopback_only(ic):
+        if rule_is_jump_or_goto(nq):
+            errs.append(
+                f"rule #{idx + 1} performs jump/goto/vmap (forbidden anywhere in phase none input chain)"
+            )
+        elif not is_strict_loopback_only(ic):
             if rule_is_accept(nq) and not is_safe_non_8123_rule(nq, ic):
                 errs.append(f"rule #{idx + 1} permits 8123/tcp or blanket accept (forbidden in phase none)")
-            elif rule_is_jump_or_goto(nq) and not is_safe_non_8123_rule(nq, ic):
-                errs.append(f"rule #{idx + 1} performs unconstrained jump/goto (forbidden in phase none)")
+            elif rule_is_drop_or_reject(nq) and rule_matches_port(nq, "tcp", 8123) and not is_ct_invalid_only(nq):
+                errs.append(f"rule #{idx + 1} contains explicit 8123/tcp drop/reject (expected phase none)")
         if rule_is_accept(nq) and (
             rule_matches_port(nq, "udp", 5353) or rule_matches_port(nq, "udp", 1900)
         ):
@@ -1387,9 +1424,15 @@ PY
       ;;
     FAIL\|*)
       fail "${live_check_res#FAIL|}"
+      if [ "$REQUIRE_ONBOARDING_READY" -eq 1 ]; then
+        fail "ONBOARDING_NOT_READY: live kernel table inet secure_home_host failed Phase 1 onboarding isolation verification"
+      fi
       ;;
     *)
       fail "LIVE_INSPECTION_UNAVAILABLE: unexpected live nftables verifier output (${live_check_res:-empty})"
+      if [ "$REQUIRE_ONBOARDING_READY" -eq 1 ]; then
+        fail "ONBOARDING_NOT_READY: live kernel table inet secure_home_host verification failed unexpectedly"
+      fi
       ;;
   esac
 else
