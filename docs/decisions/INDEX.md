@@ -49,7 +49,7 @@ not the historical acceptance records below.
 | ADR-0025 | Proposed | — | U10 |
 | ADR-0026 | Proposed | — | U8 |
 | ADR-0027 | Proposed | — | U2 |
-| ADR-0028 | Proposed | — | — |
+| ADR-0028 | Accepted | 2026-12-31 | — |
 <!-- governance:end decision-lifecycle -->
 
 ## Conventions
@@ -143,6 +143,7 @@ implementation-neutral. These decide how it is built.
 | [ADR-0022](ADR-0022-decouple-typescript-policy-enforcement-from-lint-engine.md) | Decouple TypeScript policy enforcement from the lint engine | the TypeScript compiler/lint/format/architecture tooling program across the pnpm workspace and CI |
 | [ADR-0023](ADR-0023-separate-governance-decision-dates-from-git-commit-timestamps.md) | Separate governance decision dates from Git commit timestamps | ADR-0021 §7a's ADR acceptance/rejection temporal evidence and directly dependent validation/history/projection/query rules only; no implementation authority |
 | [ADR-0024](ADR-0024-permit-one-atomic-pre-registry-governance-acceptance-bridge.md) | Permit one atomic pre-registry governance acceptance bridge | ADR-0021 §12 and directly dependent pre-registry acceptance boundary for this exact pair only; permanently expired on durable landing, no future manual acceptance |
+| [ADR-0028](ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md) | Manage Home Assistant Container lifecycle on `home-agent-pi` under a two-stage governance boundary | `deploy/home-assistant/`, [`docs/operations/home-assistant-container-lifecycle.md`](../operations/home-assistant-container-lifecycle.md), Stage A Home Assistant Container hosting on `home-agent-pi` |
 
 ADR-0022 refines ADR-0012's lint-implementation assignments without changing
 TypeScript dependency governance, inward dependency rules, taxonomy or CI model.
@@ -167,10 +168,8 @@ proposes the Home Assistant credential strategy for
 [U10](../architecture/unresolved-decisions.md#u10),
 [ADR-0026](ADR-0026-choose-household-openfga-topology.md) proposes the local-first
 Pi OpenFGA topology for [U8](../architecture/unresolved-decisions.md#u8),
-[ADR-0027](ADR-0027-select-agent-run-workload-identity.md) proposes run-scoped
-agent workload identity for [U2](../architecture/unresolved-decisions.md#u2),
-and [ADR-0028](ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md)
-proposes the Home Assistant Container lifecycle boundary on `home-agent-pi`.
+and [ADR-0027](ADR-0027-select-agent-run-workload-identity.md) proposes run-scoped
+agent workload identity for [U2](../architecture/unresolved-decisions.md#u2).
 Consult the generated lifecycle above and the
 [question projection](../architecture/unresolved-decisions.md) for live answers.
 
@@ -689,7 +688,7 @@ GATE-U4 was not satisfied, and PR #113 remains frozen and untouched.
 | the one-shot pre-registry acceptance bridge | **ADR-0021 §§7–7a/12** and Accepted [ADR-0024](ADR-0024-permit-one-atomic-pre-registry-governance-acceptance-bridge.md); selected and consumed by its atomic pair, no future manual acceptance |
 | a provider instruction file or provider-native skill | **ADR-0014**, ADR-0011 |
 | deployment assets | ADR-0002, ADR-0011 |
-| Home Assistant Container hosting, lifecycle, or `deploy/home-assistant/` boundary | ADR-0002, ADR-0004, ADR-0009 + **ADR-0028** (`Proposed` — decides nothing yet; Stage B control-plane integration also governed by Proposed ADR-0025 and Proposed ADR-0026) |
+| Home Assistant Container hosting, lifecycle, or `deploy/home-assistant/` boundary | ADR-0002, ADR-0004, ADR-0009 + **ADR-0028** (Stage A Home Assistant Container hosting on `home-agent-pi`; Stage B control-plane integration remains governed by Proposed ADR-0025 and Proposed ADR-0026) |
 | a TypeScript package, app, or API contract | **ADR-0012** + [`../architecture/api-contract-model.md`](../architecture/api-contract-model.md) |
 | the TypeScript compiler, lint policy/engine, formatting authority, compiler-API compatibility seam, or tooling vulnerability response | **ADR-0012** + **ADR-0022** (`Accepted` — architecture decided; both implementation scopes remain separately unauthorized) |
 | an OpenAPI, MCP, or metadata surface | **ADR-0012**, ADR-0004 |

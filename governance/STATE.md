@@ -33,7 +33,7 @@ Generated from `governance/state.json`. Do not edit by hand.
 | ADR-0025 | Proposed | — | U10 |
 | ADR-0026 | Proposed | — | U8 |
 | ADR-0027 | Proposed | — | U2 |
-| ADR-0028 | Proposed | — | — |
+| ADR-0028 | Accepted | 2026-12-31 | — |
 
 ## Questions
 

@@ -81,10 +81,10 @@ competing top-level `infra/` directory exists):
 | Entry point | Mode / safety | Responsibility |
 |---|---|---|
 | [`deploy/pi/validate-config.sh`](../../deploy/pi/validate-config.sh) | Strictly read-only, offline | Verifies `host-baseline.manifest.json` SHA-256 parity against every template, Docker daemon JSON, Compose schema/digest/resource invariants, `nftables`/unit templates, `bash -n` on all scripts, and zero real secrets/IPs/MACs/tailnets |
-| [`deploy/pi/prepare-host.sh`](../../deploy/pi/prepare-host.sh) | Requires `--check` (dry-run) or explicit `--apply`; supports `--root <dir>` staging | Idempotently creates `secure-home` dirs, renders/installs required managed configs, keeps SSH hardening **disabled/deferred by default** (opt-in `--harden-ssh --confirm-ssh-pubkey-verified` preserving existing SSH/`sudo`/`tmux`), snapshots prior persistent `nftables`/`sshd` configs into `/var/lib/secure-home/rollback/` with `restore-remote-access.sh`, arms 120s rollback BEFORE mutating remote-access files, rolls back automatically on `ERR`/`INT`/`TERM`, verifies post-disable service state, and writes `/opt/secure-home/provenance.json` |
-| [`deploy/pi/verify-host-readiness.sh`](../../deploy/pi/verify-host-readiness.sh) | Strictly read-only; supports `--root <dir>`, `--fixture-env`, & `--require-ssh-hardening` | Verifies Debian 13 ARM64, kernel `memory` cgroup controller, effective `journald` `Storage=persistent` + caps, Docker/`daemon.json`, `nftables` `docker_user_guard`, optional/deferred SSH posture, tiered host service policy (Bluetooth & Avahi retained), `unattended-upgrades`, 1Password (`op`)/`bws` ambient-token hygiene, `noswap` `tmpfs`, `provenance.json`, and network determinism |
-| [`deploy/pi/check-drift.sh`](../../deploy/pi/check-drift.sh) | Strictly read-only; supports `--root <dir>`, `--require-ssh-hardening`, & `--json` | Compares live or staged files, permissions, directories, and `provenance.json` against `host-baseline.manifest.json`; treats deferred `ssh_hardening` as `SKIPPED_OPTIONAL` by default, fails closed on `DRIFTED`/`MISSING`/`UNREADABLE` or incomplete-apply markers |
-| [`deploy/pi/backup-verify.sh`](../../deploy/pi/backup-verify.sh) | Explicit `--mode create\|verify`; refuses `--restore-dir /` | Creates WAL-safe single-file SQLite snapshots + non-secret config archives (excluding `/run/secure-home/secrets`), verifies `PRAGMA integrity_check`, encrypts via **public-key-only `age`** (`--recipient-file`, refusing private keys on Pi) or symmetric `gpg`/`openssl`, emits `.enc.sha256` + manifest, and verifies off-host decrypt + exact manifest parity + staging restore |
+| [`deploy/pi/prepare-host.sh`](../../deploy/pi/prepare-host.sh) | Requires `--check` (dry-run) or explicit `--apply`; supports `--root <dir>` staging | Supports standalone FAT32-safe boot prep (`--memory-cgroup-only` / `--phase boot`, no `--lan-subnet`, zero user/firewall/Stage B changes), Stage A vs. full scoping (`--stage stage-a\|full`, skipping Stage B `secure-home` user / `openfga` / `audit-buffer` / `/run/secure-home/secrets` under `stage-a`), interface preflight (`--lan-iface`, `--tailscale-iface`), and managed HA firewall profiles (`--ha-firewall-phase none\|phase1\|phase2`, preserved on repeat `--apply`); **fails closed (exit `2`, zero host mutation)** on damaged/corrupt/unreadable/invalid `provenance.json`, lingering `provenance.incomplete.json`, conflicting file phase records, or `lan_iface == tailscale_iface` (preventing accidental Stage B leakage; explicit recovery requires `--confirm-provenance-recovery` with BOTH explicit `--stage` and `--ha-firewall-phase`, incompatible with `--memory-cgroup-only`); installs `10-secure-home-table-scoped.conf`, keeps SSH hardening **disabled/deferred by default**, snapshots prior persistent configs and live `table inet secure_home_host` (`prior-secure-home-table.nft`/`.existed`/`.absent`/`.inspect_error`) into `/var/lib/secure-home/rollback/`, arms a 120s table-scoped `restore-remote-access.sh` rollback timer BEFORE mutating remote-access files (validating with `nft -c -f`, atomically restoring ONLY `table inet secure_home_host` while preserving Docker/Tailscale tables, never running `systemctl stop nftables.service` or global `flush ruleset`, verifying post-restore live kernel state, recording truthful `rollback-status.json` `restored`/`outcome`/`nftables_verified`/`errors`/`exit_code`, and exiting nonzero on any rollback failure), disarms the timer on abort/failure, verifies post-disable service state, and writes `/opt/secure-home/provenance.json` |
+| [`deploy/pi/verify-host-readiness.sh`](../../deploy/pi/verify-host-readiness.sh) | Strictly read-only; supports `--root <dir>`, `--stage stage-a\|full`, `--expected-ha-firewall-phase none\|phase1\|phase2`, `--require-onboarding-ready` (`--onboarding-ready`), `--fixture-env`, & `--require-ssh-hardening` | Verifies Debian 13 ARM64, kernel `memory` cgroup controller, effective `journald` `Storage=persistent` + caps, Docker/`daemon.json`, `nftables` + `10-secure-home-table-scoped.conf` drop-in + on-disk AND **effective live kernel `table inet secure_home_host`** phase parity (rejecting `jump`/`goto`/`vmap` or broad accepts, failing closed with `MISSING_LIVE_TABLE`, `LIVE_INSPECTION_UNAVAILABLE`, `LIVE_FIREWALL_PHASE_MISMATCH`, or `ONBOARDING_NOT_READY` under `--require-onboarding-ready`; checks local kernel rules only — never replaces a separate human external reachability check), optional/deferred SSH posture, tiered host service policy (Bluetooth & Avahi retained), `unattended-upgrades`, 1Password (`op`)/`bws` ambient-token hygiene, stage-aware directories/`noswap` `tmpfs`, strict `provenance.json` integrity, and network determinism |
+| [`deploy/pi/check-drift.sh`](../../deploy/pi/check-drift.sh) | Strictly read-only (on-disk configuration drift only — zero live `nft` inspection); supports `--root <dir>`, `--stage stage-a\|full`, `--require-ssh-hardening`, & `--json` | Compares live or staged files, permissions, directories, recorded `ha_firewall_phase`, and `provenance.json` against `host-baseline.manifest.json`; treats deferred `ssh_hardening` as `SKIPPED_OPTIONAL` and Stage B-only items under `stage-a` as `SKIPPED_STAGE_B`, failing closed on `DRIFTED`/`MISSING`/`UNREADABLE`, damaged/invalid provenance, conflicting per-file phase records, `lan_iface == tailscale_iface`, or `provenance.incomplete.json` (live kernel firewall inspection stays in `verify-host-readiness.sh`) |
+| [`deploy/pi/backup-verify.sh`](../../deploy/pi/backup-verify.sh) | Explicit `--mode create\|verify`; fails closed without independent trust anchor; refuses `--restore-dir /` | Creates WAL-safe single-file SQLite snapshots + non-secret config archives (excluding `/run/secure-home/secrets`), verifies `PRAGMA integrity_check`, encrypts via **public-key-only `age`** (`--recipient-file`, refusing private keys on Pi) or symmetric `gpg`/`openssl`, emits `.manifest.json` + optional detached OpenSSH `ssh-keygen -Y sign` signature (`--sign-key`, namespace `secure-home-backup`), freezes private `0600` copies before auth, and **fails closed** on `verify` unless given an independent off-storage trust anchor (`--expected-sha256`, `--expected-manifest`, or `--allowed-signers` + `--signer-identity`; `--allow-adjacent-checksum-only` is a loud-warning bit-rot escape hatch) |
 
 ### Managed host file inventory (`host-baseline.manifest.json`)
 
@@ -95,12 +95,13 @@ Every managed file has one canonical source in `deploy/pi/` pinned by SHA-256 in
 |---|---|---|---|---|---|
 | `docker-daemon` | `deploy/pi/docker-daemon.json` | `/etc/docker/daemon.json` | `root:root` | `0644` | `exact` |
 | `journald-secure-home` | `deploy/pi/journald-secure-home.conf` | `/etc/systemd/journald.conf.d/99-secure-home.conf` | `root:root` | `0644` | `exact` |
-| `nftables-home-pi` | `deploy/pi/nftables-home-pi.conf` | `/etc/nftables.conf` | `root:root` | `0640` | `parameterized` (`LAN_SUBNET`) |
+| `nftables-table-scoped-dropin` | `deploy/pi/nftables-10-secure-home-table-scoped.conf` | `/etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf` | `root:root` | `0644` | `exact` (table-scoped `ExecStop` override) |
+| `nftables-home-pi` | `deploy/pi/nftables-home-pi.conf` | `/etc/nftables.conf` | `root:root` | `0640` | `parameterized` (`LAN_SUBNET`, `LAN_IFACE`, `TAILSCALE_IFACE`, `ha_firewall_phase`) |
 | `sshd-hardening` | `deploy/pi/sshd-00-secure-home-hardening.conf` | `/etc/ssh/sshd_config.d/00-secure-home-hardening.conf` | `root:root` | `0644` | `exact` (**optional/deferred by default**, `--harden-ssh`) |
 | `apt-auto-upgrades` | `deploy/pi/apt-20auto-upgrades` | `/etc/apt/apt.conf.d/20auto-upgrades` | `root:root` | `0644` | `exact` |
 | `apt-unattended-security` | `deploy/pi/apt-51secure-home-unattended` | `/etc/apt/apt.conf.d/51secure-home-unattended` | `root:root` | `0644` | `exact` |
-| `tmpfiles-secure-home` | `deploy/pi/tmpfiles-secure-home.conf` | `/etc/tmpfiles.d/secure-home.conf` | `root:root` | `0644` | `exact` |
-| `systemd-secrets-mount` | `deploy/pi/run-secure-home-secrets.mount` | `/etc/systemd/system/run-secure\x2dhome-secrets.mount` | `root:root` | `0644` | `parameterized` (`SECURE_HOME_UID`, `SECURE_HOME_GID`) |
+| `tmpfiles-secure-home` | `deploy/pi/tmpfiles-secure-home.conf` | `/etc/tmpfiles.d/secure-home.conf` | `root:root` | `0644` | `exact` (`stage-b` only — skipped by `--stage stage-a`) |
+| `systemd-secrets-mount` | `deploy/pi/run-secure-home-secrets.mount` | `/etc/systemd/system/run-secure\x2dhome-secrets.mount` | `root:root` | `0644` | `parameterized` (`SECURE_HOME_UID`, `SECURE_HOME_GID`; `stage-b` only — skipped by `--stage stage-a`) |
 
 ---
 
@@ -117,10 +118,12 @@ Docker emits `WARNING: No memory limit support` and every Compose memory ceiling
 (`256M`, `512M`) is **silently unenforced**, allowing a misbehaving container
 to OOM the household host.
 
-- **Remediation:** Add `cgroup_enable=memory cgroup_memory=1` to the single line
-  in `/boot/firmware/cmdline.txt` (manually or via
-  `sudo bash deploy/pi/prepare-host.sh --apply --enable-memory-cgroup ...`) and
-  reboot.
+- **Remediation:** Run standalone FAT32-safe boot prep (which requires no
+  `--lan-subnet` and modifies ONLY `/boot/firmware/cmdline.txt` +
+  `/boot/firmware/cmdline.txt.bak`, touching zero users, firewall files, or
+  Stage B resources):
+  `sudo bash deploy/pi/prepare-host.sh --apply --memory-cgroup-only` (alias
+  `--phase boot`), then reboot.
 - **Verification:**
 
   ```sh
@@ -164,8 +167,14 @@ zero operational dependencies):
 ## 4. Third-party APT provenance and minimal production package set
 
 A fresh production runtime Pi should install **only** verified official packages
-and **exclude** developer tooling (`nvm`, `pnpm`, `uv`, `vscode-server`, coding
-agent CLIs) to minimize attack surface and disk churn.
+and **exclude** developer tooling (`nvm`, `pnpm`, `uv`, `vscode-server`,
+coding-agent CLIs) to enforce infrastructure separation and minimize attack
+surface and disk churn: persistent general-purpose coding agents and
+`home-agent-pi-operations` sessions belong on dedicated engineering
+infrastructure (e.g., long-lived `tmux` / Claude Remote Control sessions on an
+engineering host), never installed on the production Pi, while existing human
+operator administration on the Pi via SSH, `tmux`, and `sudo` remains fully
+supported.
 
 ### 4.1 Minimal Debian 13 (`trixie`) production packages
 
@@ -220,10 +229,19 @@ sudo apt-get update
 sudo apt-get install -y --no-install-recommends tailscale
 ```
 
-> **Exclude developer tooling on clean runtime builds:** Do not install `nvm`,
-> Node/pnpm, `uv`, `vscode-server`, or coding-agent CLIs on a clean production
-> rebuild. Run repository CI/build validation on a developer workstation or
-> GitHub Actions, and deploy only digest-pinned `linux/arm64` OCI images once
+> **Infrastructure separation — exclude developer tooling and coding-agent CLIs on clean production builds:**
+> Do not install `nvm`, Node/pnpm, `uv`, `vscode-server`, or coding-agent CLIs
+> on a clean production Pi rebuild. Persistent general-purpose coding agents
+> and `home-agent-pi-operations` sessions belong on dedicated engineering
+> infrastructure (such as long-lived `tmux` / Claude Remote Control sessions on
+> an engineering host) — never on the production Pi — without implying ambient
+> administrative SSH access, interactive owner credentials, Docker socket
+> access, unrestricted logs, household secrets, or GitHub write credentials.
+> Any future Pi diagnostics run strictly through explicitly authorized,
+> restricted, read-only observation interfaces; existing human operator
+> administration via SSH, `tmux`, and `sudo` on the Pi remains supported. Run
+> repository CI/build validation on engineering infrastructure or GitHub
+> Actions, and deploy only digest-pinned `linux/arm64` OCI images once
 > authorized.
 
 ---
@@ -316,32 +334,59 @@ bash deploy/pi/validate-config.sh
 bash scripts/validate-scaffold.sh
 bash scripts/scan-secrets.sh
 
-# 5. Preview host preparation with --check (zero writes; SSH hardening stays deferred by default):
-sudo bash deploy/pi/prepare-host.sh --check \
-  --lan-subnet "<LAN_SUBNET_CIDR>" \
-  --enable-memory-cgroup
+# 5. Standalone FAT32-safe boot prep for kernel memory cgroups (no --lan-subnet,
+#    zero firewall/user/Stage B changes), then reboot once:
+sudo bash deploy/pi/prepare-host.sh --check --memory-cgroup-only
+sudo bash deploy/pi/prepare-host.sh --apply --memory-cgroup-only
+sudo systemctl reboot
 
-# 6. Apply host baseline idempotently (snapshots prior persistent /etc/nftables.conf and
-#    arms 120s restore-remote-access.sh rollback timer BEFORE mutating remote-access files;
-#    preserves existing SSH, sudo 010_pi-nopasswd, tmux, Bluetooth, and Avahi by default):
+# 6. After reboot, verify kernel memory cgroups are active, then preview host prep
+#    (use `--stage stage-a` for Stage A standalone HA — skips Stage B secure-home user,
+#    openfga/audit-buffer dirs, tmpfiles, and /run/secure-home/secrets mount; use
+#    `--stage full` ONLY when Stage B control-plane deployment is authorized):
+grep -qw memory /sys/fs/cgroup/cgroup.controllers && echo "OK: memory cgroup active"
+sudo bash deploy/pi/prepare-host.sh --check \
+  --stage stage-a \
+  --lan-subnet "<LAN_SUBNET_CIDR>" \
+  --ha-firewall-phase phase1
+
+# 7. Apply host baseline idempotently (installs 10-secure-home-table-scoped.conf,
+#    snapshots prior persistent /etc/nftables.conf, provenance.json, and live
+#    `table inet secure_home_host` (`prior-secure-home-table.nft`), and arms a
+#    120s table-scoped restore-remote-access.sh rollback timer BEFORE mutating
+#    remote-access files; preserves existing SSH, sudo 010_pi-nopasswd, tmux,
+#    Bluetooth, and Avahi by default; fails closed with exit 2 and zero mutation
+#    if provenance.json is damaged or provenance.incomplete.json exists — recover
+#    only with explicit --confirm-provenance-recovery + --stage + --ha-firewall-phase):
 #    Optional flags (only after confirming zero dependencies):
 #      --disable-modem-manager  --disable-printing  --disable-desktop  --disable-autologin
 #    Optional deferred SSH hardening (ONLY after empirically verifying workstation pubkey login
 #    via `ssh -o PubkeyAuthentication=yes -o PasswordAuthentication=no <host> true`):
 #      --harden-ssh --confirm-ssh-pubkey-verified --operator-user "<OPERATOR_USER>"
+#    Managed HA firewall transition (Stage A):
+#      --ha-firewall-phase phase1  (before unclaimed HA onboarding)
+#      --ha-firewall-phase phase2  (ONLY after owner account + MFA + Backup #1)
+#    (Repeat `--apply` runs without `--ha-firewall-phase` preserve the recorded phase.)
 sudo bash deploy/pi/prepare-host.sh --apply \
+  --stage stage-a \
   --lan-subnet "<LAN_SUBNET_CIDR>" \
-  --enable-memory-cgroup
+  --ha-firewall-phase phase1
 
-# 7. Verify a SECOND SSH session connects cleanly, then cancel the rollback timer:
+# 8. Verify a SECOND SSH session connects cleanly, then disarm the rollback timer:
 sudo systemctl stop secure-home-remote-rollback.timer 2>/dev/null || true
 
-# 8. Reboot once so /boot/firmware/cmdline.txt activates kernel memory cgroups:
-sudo systemctl reboot
-
-# 9. After reboot, verify readiness AND zero configuration drift (both must exit 0):
-sudo bash deploy/pi/verify-host-readiness.sh
-sudo bash deploy/pi/check-drift.sh
+# 9. Verify live kernel firewall readiness AND on-disk configuration drift (both must exit 0;
+#    replace `--expected-ha-firewall-phase phase1 --require-onboarding-ready` with
+#    `--expected-ha-firewall-phase phase2` after Phase 2 transition, or `--stage full` ONLY
+#    when authorized for Stage B; `check-drift.sh` checks on-disk config drift only):
+sudo bash deploy/pi/verify-host-readiness.sh \
+  --stage stage-a \
+  --expected-ha-firewall-phase phase1 \
+  --require-onboarding-ready
+sudo bash deploy/pi/check-drift.sh --stage stage-a
+# Note: `verify-host-readiness.sh` checks local kernel rules only — operators must
+# still run a separate external reachability check from a workstation/LAN device
+# before claiming external isolation or accessibility.
 ```
 
 > **Stop here unless live deployment is authorized.** Step 10 below applies ONLY
@@ -350,30 +395,40 @@ sudo bash deploy/pi/check-drift.sh
 
 ### Step 10 (Gated — post-authorization public-key backup & off-host verification)
 
-1. **Create encrypted backups on the Pi with PUBLIC-KEY-ONLY `age` (private
-   recovery key NEVER lives on the Pi — store `AGE-SECRET-KEY-...` strictly in
-   owner's 1Password vault):**
+1. **Create encrypted backups on the Pi with PUBLIC-KEY-ONLY `age` and verify
+   off-host using independent trust anchors (private `age` recovery key NEVER
+   lives on the Pi — store `AGE-SECRET-KEY-...` and trusted backup digests /
+   `allowed_signers` strictly off-storage in owner's 1Password vault):**
 
    ```sh
    # Create a verified public-key-only encrypted backup on the Pi (`--recipient-file` holds
-   # ONLY `age1...` public key(s); script fails closed if a private key is supplied):
+   # ONLY `age1...` public key(s); script fails closed if a private key is supplied;
+   # optional `--sign-key` uses a dedicated Pi Ed25519 backup-signing key distinct from age):
    sudo bash deploy/pi/backup-verify.sh --mode create \
      --root / \
      --out-dir /var/lib/secure-home/backups \
      --cipher age \
-     --recipient-file /opt/secure-home/config/backup-recipients.age.pub
+     --recipient-file /opt/secure-home/config/backup-recipients.age.pub \
+     --sign-key /etc/secure-home/backup-signing/id_ed25519
 
-   # Off-host / workstation restore verification (using private age identity retrieved
-   # temporarily from owner's 1Password vault — NEVER persisted on the Pi):
+   # Record the printed archive SHA-256 and manifest off-storage in 1Password!
+   # Off-host / workstation restore verification FAILS CLOSED unless an independent trust
+   # anchor is supplied (`--expected-sha256` and/or `--expected-manifest` stop both forgery
+   # and rollback/swap; `--allowed-signers` + `--signer-identity` proves origin authenticity):
    bash deploy/pi/backup-verify.sh --mode verify \
      --archive ./secure-home-backup.tar.gz.enc \
      --key-file "<WORKSTATION_TMPFS_AGE_IDENTITY_FILE>" \
      --restore-dir /tmp/secure-home-restore-staging \
-     --cipher age
+     --cipher age \
+     --expected-sha256 "<TRUSTED_ARCHIVE_SHA256_FROM_1PASSWORD>" \
+     --allowed-signers "<OFF_STORAGE_ALLOWED_SIGNERS_FILE>" \
+     --signer-identity "home-agent-pi-backup"
    ```
 
-   *(Symmetric `--cipher gpg` or `--cipher openssl` with `--key-file` remain
-   supported for offline fixtures and non-`age` workflows.)*
+   *(Adjacent `.sha256` sidecars on backup storage are bit-rot helpers only and
+   are refused by default unless `--allow-adjacent-checksum-only` is explicitly
+   passed. Symmetric `--cipher gpg` or `--cipher openssl` with `--key-file`
+   remain supported for offline fixtures and non-`age` workflows.)*
 
 2. **Complete the offline-revocation RPO operator sign-off gate**
    ([`pi-deployment-baseline.md` §7.3](pi-deployment-baseline.md#73-explicit-rpo-and-rto-expectations)):
@@ -419,12 +474,19 @@ What these offline tests **do** verify:
 - Exact SHA-256 parity between `host-baseline.manifest.json` and every template.
 - `prepare-host.sh --check --root <tmp>` makes zero writes; `--apply --root <tmp>`
   is byte-for-byte idempotent on repeat runs, enforces exact modes, rejects
-  missing operator SSH `authorized_keys`, and writes valid `provenance.json`.
+  missing operator SSH `authorized_keys`, writes valid `provenance.json`, fails
+  closed (`exit 2`, zero mutation) on damaged/incomplete provenance until
+  explicit `--confirm-provenance-recovery --stage <stage-a|full> --ha-firewall-phase <none|phase1|phase2>`
+  is supplied, and generates truthful table-scoped `restore-remote-access.sh` /
+  `rollback-status.json` rollback artifacts (preserving Docker/Tailscale tables).
 - `check-drift.sh --root <tmp>` exits `0` when compliant and exits `1` when any
-  exact file, parameterized file, mode, or file existence drifts.
+  exact file, parameterized file, mode, file existence, or provenance record
+  drifts (strictly on-disk configuration drift; zero live `nft` inspection).
 - `verify-host-readiness.sh --root <tmp> --fixture-env <env>` fails closed when
   kernel `memory` cgroup is absent, when `40-rpi-volatile-storage.conf` forces
-  `Storage=volatile` without `99-secure-home.conf`, or when `rpcbind` is active,
+  `Storage=volatile` without `99-secure-home.conf`, when `rpcbind` is active,
+  or when live kernel `table inet secure_home_host` is missing, unreadable, or
+  mismatches `--expected-ha-firewall-phase` / `--require-onboarding-ready`,
   while keeping owner-gated units (`bluetooth`, `avahi-daemon`, `lightdm`,
   `cups`) non-fatal.
 - `backup-verify.sh` creates an encrypted archive from a disposable WAL-mode
@@ -443,9 +505,52 @@ What these offline tests **do NOT** verify:
 
 To revert host files installed by `prepare-host.sh` on a non-production Pi,
 follow [`pi-deployment-baseline.md` §10](pi-deployment-baseline.md#10-undo--rollback)
-and additionally remove `/etc/apt/apt.conf.d/20auto-upgrades`,
-`/etc/apt/apt.conf.d/51secure-home-unattended`, `/opt/secure-home/provenance.json`,
-and restore `/boot/firmware/cmdline.txt.bak` if `--enable-memory-cgroup` was used.
+with one critical **table-scoped `nftables` safety rule**:
+
+- **Retain `/etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf`
+  while `nftables.service` stays active.** NEVER execute
+  `sudo systemctl stop nftables.service` or
+  `sudo systemctl disable --now nftables.service` unless
+  `systemctl show -p ExecStop nftables.service` confirms the table-scoped
+  `ExecStop=-/usr/sbin/nft delete table inet secure_home_host` override is
+  loaded — Debian's stock `ExecStop=/usr/sbin/nft flush ruleset` wipes live
+  Docker (`ip filter/nat`) and Tailscale (`inet tailscale`) firewall tables.
+- **Inspect truthful rollback telemetry (`rollback-status.json`) after any
+  automatic or manual rollback:** After `secure-home-remote-rollback` fires or
+  `"$(cat /var/lib/secure-home/rollback/LATEST)/restore-remote-access.sh"` runs,
+  inspect `"$(cat /var/lib/secure-home/rollback/LATEST)/rollback-status.json"`
+  for `restored` (`true`/`false`), `outcome` (`"restored"`\|`"partial"`\|`"failed"`),
+  `nftables_verified` (`true`/`false`), `errors`, and `exit_code`. Because
+  `restore-remote-access.sh` exits nonzero (`1`) whenever live kernel
+  `table inet secure_home_host` restoration cannot be confirmed, treat any
+  `"partial"` or `"failed"` outcome as requiring manual inspection: review
+  `errors`, check `sudo nft list table inet secure_home_host` and
+  `sudo nft list tables` (confirming Docker/Tailscale tables remain intact),
+  fix `/etc/nftables.conf`, and reload cleanly.
+- **Recovering from damaged or incomplete provenance (`--confirm-provenance-recovery`):**
+  If a rollback or interrupted run leaves `/opt/secure-home/provenance.incomplete.json`
+  or `/opt/secure-home/provenance.json` becomes damaged/corrupt/invalid (or
+  records identical `lan_iface` and `tailscale_iface`), `prepare-host.sh`
+  refuses (`exit 2`, zero host mutation) so Stage A hosts can never silently
+  leak into `full` Stage B provisioning. After inspecting `rollback-status.json`
+  and current host state, re-establish explicit intent with BOTH `--stage` AND
+  `--ha-firewall-phase` (incompatible with `--memory-cgroup-only`):
+
+  ```sh
+  sudo bash deploy/pi/prepare-host.sh --apply \
+    --stage stage-a \
+    --lan-subnet "<LAN_SUBNET_CIDR>" \
+    --ha-firewall-phase phase1 \
+    --confirm-provenance-recovery
+  ```
+- To drop only our host table safely without touching Docker or Tailscale, run
+  `sudo nft delete table inet secure_home_host 2>/dev/null || true` (and
+  `sudo systemctl disable nftables.service` without `--now` if disabling
+  persistence), remove `/etc/apt/apt.conf.d/20auto-upgrades`,
+  `/etc/apt/apt.conf.d/51secure-home-unattended`, and
+  `/opt/secure-home/provenance.json`, and restore
+  `/boot/firmware/cmdline.txt.bak` if `--memory-cgroup-only` or
+  `--enable-memory-cgroup` was used.
 
 ---
 

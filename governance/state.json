@@ -635,11 +635,26 @@
       "id": "ADR-0028",
       "path": "docs/decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md",
       "title": "Manage Home Assistant Container lifecycle on `home-agent-pi` under a two-stage governance boundary",
-      "lifecycle": "Proposed",
+      "lifecycle": "Accepted",
       "proposedOn": "2026-12-28",
       "resolves": [],
       "supersedes": [],
-      "acceptance": null
+      "acceptance": {
+        "actor": "@mikegtech",
+        "authority": {
+          "type": "github-pull-request",
+          "repository": "pulse-ops-ai/secure-home-agent-platform",
+          "number": 192
+        },
+        "contentDigest": "67649cad3a1a5e38fb0b3e3a8b26d30b0807aaed8c694537183c21e2b35c6a22",
+        "decisionDate": "2026-12-31",
+        "outcome": "accepted",
+        "reviewedIdentity": {
+          "class": "local-git-commit",
+          "value": "a326584302b26208a9d5760b8f78f05c1017e97b"
+        },
+        "transitionDigest": "7c99b7636e3396ad6d2d3425579ce8242d365c402401c1d6289f59a67746e98b"
+      }
     }
   ],
   "questions": [
