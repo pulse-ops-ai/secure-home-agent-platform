@@ -754,7 +754,12 @@ PY
 
 check_cipher_bin
 
-actual_sha="$(sha256sum "$ARCHIVE_PATH" | awk '{print $1}')"
+# Freeze an immutable private copy of the encrypted archive inside WORK_DIR before hashing
+# and decrypting so concurrent mutations on shared/remote backup storage cannot cause TOCTOU.
+FROZEN_ARCHIVE="${WORK_DIR}/archive.enc"
+cp -- "$ARCHIVE_PATH" "$FROZEN_ARCHIVE"
+chmod 0600 "$FROZEN_ARCHIVE"
+actual_sha="$(sha256sum "$FROZEN_ARCHIVE" | awk '{print $1}')"
 archive_basename="$(basename "$ARCHIVE_PATH")"
 
 derive_adjacent_manifest_path() {
@@ -765,6 +770,15 @@ derive_adjacent_manifest_path() {
   esac
 }
 
+freeze_outer_manifest() {
+  local src="$1"
+  local dst="${WORK_DIR}/outer.manifest.json"
+  cp -- "$src" "$dst"
+  chmod 0600 "$dst"
+  printf '%s' "$dst"
+}
+
+OUTER_MANIFEST_SOURCE=""
 OUTER_MANIFEST_FOR_PARITY=""
 
 if [ "$ALLOW_ADJACENT_CHECKSUM_ONLY" -eq 1 ]; then
@@ -782,35 +796,42 @@ if [ "$ALLOW_ADJACENT_CHECKSUM_ONLY" -eq 1 ]; then
   printf '  [OK]      Encrypted archive adjacent SHA-256 matched (%s..; bit-rot only)\n' "${actual_sha:0:12}"
   adj_manifest="$(derive_adjacent_manifest_path "$ARCHIVE_PATH")"
   if [ -f "$adj_manifest" ] && [ -r "$adj_manifest" ]; then
-    OUTER_MANIFEST_FOR_PARITY="$adj_manifest"
+    OUTER_MANIFEST_SOURCE="$adj_manifest"
+    OUTER_MANIFEST_FOR_PARITY="$(freeze_outer_manifest "$adj_manifest")"
   fi
 else
-  # Resolve authoritative outer manifest if --expected-manifest or --allowed-signers was supplied.
+  # Resolve authoritative outer manifest if --expected-manifest or --allowed-signers was supplied,
+  # and freeze an immutable copy into WORK_DIR BEFORE authentication and all subsequent checks.
   if [ -n "$EXPECTED_MANIFEST" ]; then
-    OUTER_MANIFEST_FOR_PARITY="$EXPECTED_MANIFEST"
+    OUTER_MANIFEST_SOURCE="$EXPECTED_MANIFEST"
+    OUTER_MANIFEST_FOR_PARITY="$(freeze_outer_manifest "$EXPECTED_MANIFEST")"
   elif [ -n "$ALLOWED_SIGNERS" ]; then
     adj_manifest="$(derive_adjacent_manifest_path "$ARCHIVE_PATH")"
     if [ ! -f "$adj_manifest" ] || [ ! -r "$adj_manifest" ]; then
       printf '  [ERROR]   Missing outer manifest required for signature verification: %s\n' "$adj_manifest" >&2
       exit 1
     fi
-    OUTER_MANIFEST_FOR_PARITY="$adj_manifest"
+    OUTER_MANIFEST_SOURCE="$adj_manifest"
+    OUTER_MANIFEST_FOR_PARITY="$(freeze_outer_manifest "$adj_manifest")"
   fi
 
-  # 1. Verify OpenSSH detached signature over canonical outer manifest (when --allowed-signers supplied).
+  # 1. Verify OpenSSH detached signature over the frozen canonical outer manifest.
   if [ -n "$ALLOWED_SIGNERS" ]; then
-    SIG_TO_VERIFY="${SIGNATURE_PATH:-${OUTER_MANIFEST_FOR_PARITY}.sig}"
-    if [ ! -f "$SIG_TO_VERIFY" ] || [ ! -r "$SIG_TO_VERIFY" ] || [ ! -s "$SIG_TO_VERIFY" ]; then
-      printf '  [ERROR]   Missing or unreadable detached signature file: %s\n' "$SIG_TO_VERIFY" >&2
+    SIG_SOURCE="${SIGNATURE_PATH:-${OUTER_MANIFEST_SOURCE}.sig}"
+    if [ ! -f "$SIG_SOURCE" ] || [ ! -r "$SIG_SOURCE" ] || [ ! -s "$SIG_SOURCE" ]; then
+      printf '  [ERROR]   Missing or unreadable detached signature file: %s\n' "$SIG_SOURCE" >&2
       exit 1
     fi
+    SIG_TO_VERIFY="${WORK_DIR}/outer.manifest.sig"
+    cp -- "$SIG_SOURCE" "$SIG_TO_VERIFY"
+    chmod 0600 "$SIG_TO_VERIFY"
     if ! ssh-keygen -Y verify \
       -f "$ALLOWED_SIGNERS" \
       -I "$SIGNER_IDENTITY" \
       -n "$SIGN_NAMESPACE" \
       -s "$SIG_TO_VERIFY" < "$OUTER_MANIFEST_FOR_PARITY" >/dev/null 2>&1; then
       printf '  [ERROR]   OpenSSH signature verification FAILED for %s (identity=%s, namespace=%s, sig=%s)\n' \
-        "$OUTER_MANIFEST_FOR_PARITY" "$SIGNER_IDENTITY" "$SIGN_NAMESPACE" "$SIG_TO_VERIFY" >&2
+        "$OUTER_MANIFEST_SOURCE" "$SIGNER_IDENTITY" "$SIGN_NAMESPACE" "$SIG_SOURCE" >&2
       exit 1
     fi
     printf '  [OK]      OpenSSH manifest signature verified (identity=%s, namespace=%s)\n' "$SIGNER_IDENTITY" "$SIGN_NAMESPACE"
@@ -907,7 +928,7 @@ PY
 fi
 
 DEC_TAR="${WORK_DIR}/decrypted.tar.gz"
-if ! decrypt_file "$ARCHIVE_PATH" "$DEC_TAR" "$KEY_FILE"; then
+if ! decrypt_file "$FROZEN_ARCHIVE" "$DEC_TAR" "$KEY_FILE"; then
   printf '  [ERROR]   Decryption failed for %s (wrong key/passphrase or tampered ciphertext)\n' "$ARCHIVE_PATH" >&2
   exit 1
 fi

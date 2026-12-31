@@ -947,13 +947,21 @@ a non-production Pi (keep local console access available when changing firewall
 or SSH rules):
 
 ```sh
-# Remove ONLY the isolated secure_home_host table and disable nftables.service
-# WITHOUT --now (NEVER run `systemctl stop` or `systemctl disable --now nftables.service`,
-# because Debian's default ExecStop runs `nft flush ruleset` and wipes Docker & Tailscale rules)
+# Remove ONLY the isolated secure_home_host table and disable nftables.service.
+# Retain 10-secure-home-table-scoped.conf while nftables.service is active so a
+# subsequent stop/restart/shutdown NEVER executes Debian's default ExecStop
+# (`nft flush ruleset`) and wipes Docker or Tailscale rules.
+# (Only remove the drop-in after confirming the table-scoped override is loaded,
+# stopping nftables.service cleanly with that override active, and verifying
+# `systemctl is-active nftables.service` reports `inactive`.)
 sudo nft delete table inet secure_home_host 2>/dev/null || true
 sudo systemctl disable nftables.service
-sudo rm -f /etc/nftables.conf /etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf
-sudo systemctl daemon-reload
+sudo rm -f /etc/nftables.conf
+# Optional: only if transitioning nftables.service to inactive first with the drop-in loaded:
+# sudo systemctl show -p ExecStop nftables.service | grep -q 'delete table inet secure_home_host' \
+#   && sudo systemctl stop nftables.service \
+#   && sudo rm -f /etc/systemd/system/nftables.service.d/10-secure-home-table-scoped.conf \
+#   && sudo systemctl daemon-reload
 
 # Remove SSH hardening drop-in (only if rolling back a test host)
 sudo rm -f /etc/ssh/sshd_config.d/00-secure-home-hardening.conf
