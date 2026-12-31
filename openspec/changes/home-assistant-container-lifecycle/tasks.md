@@ -40,7 +40,7 @@ contract — never this file, and never the assurance artifact.
 **`AUTHORIZED_WITH_EXPLICIT_DEFERRED_ITEMS`**
 
 - **PR-1 & V1 Voice Revision (Proposed ADR-0028, Lifecycle Runbook, Pi Recovery Runbook Reconciliation, OpenSpec planning package):** **`AUTHORIZED`**
-- **PR-2 (Narrow `deploy/AGENTS.md` + `deploy/README.md` + `deploy/compose/README.md` amendment and inert `deploy/home-assistant/` authoring including `profiles: [voice-local]` & `HA-O2` static guard):** **`NOT_AUTHORIZED`** — blocked on formal owner acceptance of `ADR-0028` through the live `ADR-0021`/`ADR-0023` governance registry and a separate Stage A authoring task contract.
+- **PR-2 (Narrow `deploy/AGENTS.md` + `deploy/README.md` + `deploy/compose/README.md` amendment, `docs/operations/` alignment, inert `deploy/home-assistant/` authoring including `profiles: [voice-local]`, & `HA-O2` static regression guard):** **`AUTHORIZED`** (Stage A repo authoring assignment on `main` `410b2a4c9bbc7c3f8d4b6791fc07691fae89ec50` after `ADR-0028` acceptance — inert authoring only; zero live host execution).
 - **Stage A Live Execution on `home-agent-pi` (Standalone `--memory-cgroup-only` boot prep + reboot, `--stage stage-a` Phase 1/2 `nftables`, `docker compose --profile voice-local up -d`, owner onboarding, Backup #1, Voice PE `"Okay Nabu, what time is it?"` validation, Backup #2, and restore drill `HA-O4`):** **`NOT_AUTHORIZED`** — requires explicit human operator execution authorization (coding agents may never run live deployments).
 - **Stage B Secure Home Control-Plane Read-Only Integration (`svc_platform_ha_read`, `/run/secure-home/secrets/ha_read_token`, `ReadOnlyHomeAssistantClient` wiring, and governed household voice requests such as `"Okay Nabu, is my garage closed?"`):** **`NOT_AUTHORIZED`** — blocked on Proposed ADR-0025 (`U10` / `#15`), Proposed ADR-0026 (`U8` / `#13`), Proposed ADR-0027 (`U2` / `#7` for governed agent runs), and explicit Stage B deployment authorization.
 
@@ -193,16 +193,17 @@ PR-1 / V1 revision may merge only when:
       `docs/architecture/unresolved-decisions.md`.
 - [x] All local validation gates pass with zero failures and zero secret
       findings.
-- [ ] Controller review and owner acceptance preparation complete.
+- [x] Controller review and owner acceptance preparation complete.
 
 ---
 
-# PR-2 — Stage A Repo Authoring Assignment: Narrow `deploy/` Governance Amendment & Inert `deploy/home-assistant/` Descriptor (`NOT_AUTHORIZED`)
+# PR-2 — Stage A Repo Authoring Assignment: Narrow `deploy/` Governance Amendment & Inert `deploy/home-assistant/` Descriptor (`AUTHORIZED` — Inert Authoring Only)
 
-> **BLOCKED / `NOT_AUTHORIZED`:** Do NOT start any task below until `ADR-0028`
-> is formally accepted by the repository owner via the live `ADR-0021`/`ADR-0023`
-> governance registry (`governance/state.json` + `render-governance-state.mjs`)
-> and a separate Stage A authoring task contract authorizes PR-2.
+> **INERT AUTHORING ONLY:** Authorized for repository authoring after `ADR-0028`
+> acceptance on `main` `410b2a4c9bbc7c3f8d4b6791fc07691fae89ec50`. Coding agents
+> may **never** run `docker compose up`, pull/start containers, or touch
+> `home-agent-pi`; live host execution (Tasks `3.1`–`3.2`) and Stage B
+> integration (Task `4.1`) remain strictly `NOT_AUTHORIZED`.
 >
 > **Reused Pi readiness baseline (mandatory context for PR-2 authoring):**
 > Build directly on [`docs/operations/pi-deployment-baseline.md`](../../../docs/operations/pi-deployment-baseline.md),
@@ -222,7 +223,7 @@ PR-1 / V1 revision may merge only when:
 > with post-encryption manifest + off-storage **1Password** 5-tuple custody +
 > optional `ssh-keygen -Y sign`/`verify` + mandatory **Backup #2** post-Voice-PE.
 
-- [ ] **2.1 Apply narrow governance amendment to `deploy/AGENTS.md`, `deploy/README.md`, and `deploy/compose/README.md` (`HA-O1`)**
+- [x] **2.1 Apply narrow governance amendment to `deploy/AGENTS.md`, `deploy/README.md`, and `deploy/compose/README.md` (`HA-O1`)**
   <!-- agent-task: 2.1 paths=deploy/AGENTS.md,deploy/README.md,deploy/compose/README.md checks=validate-scaffold,scan-secrets,governance-state risk=high prerequisites=ADR-0028-accepted -->
 
   **Implements**
@@ -235,7 +236,7 @@ PR-1 / V1 revision may merge only when:
     `/var/lib/home-assistant/wyoming/`, keeping all `stable-pointer` `ADV-G24`
     constraints intact.
 
-- [ ] **2.2 Author inert, reproducible `deploy/home-assistant/` descriptor (`docker-compose.yml`, `.env.example`, `README.md`) covering core HA + optional `profiles: [voice-local]` (`HA-O1`, `HA-O2`)**
+- [x] **2.2 Author inert, reproducible `deploy/home-assistant/` descriptor (`docker-compose.yml`, `.env.example`, `README.md`) covering core HA + optional `profiles: [voice-local]` (`HA-O1`, `HA-O2`)**
   <!-- agent-task: 2.2 paths=deploy/home-assistant/** checks=docker-compose-config,validate-scaffold,scan-secrets,governance-state risk=high prerequisites=2.1 -->
 
   **Implements**
@@ -251,7 +252,7 @@ PR-1 / V1 revision may merge only when:
     2. `.env.example`: Non-secret placeholder digest/model variables (`HA_IMAGE_DIGEST`, `WYOMING_WHISPER_IMAGE_DIGEST`, `WYOMING_PIPER_IMAGE_DIGEST`, `WYOMING_WHISPER_MODEL=tiny-int8`, `WYOMING_PIPER_VOICE=en_US-lessac-medium`).
     3. `README.md`: Reproducible deployment, backup (`age -e -R` excluding `/var/lib/home-assistant/wyoming/`), recovery (reusing `pi-deployment-baseline.md` & `pi-recovery-and-reproducibility.md`), Phase 1/Phase 2 onboarding (`eth0` Local network URL pin, UniFi same-VLAN vs. IoT-VLAN), Voice PE **`"Okay Nabu, what time is it?"`** validation, resource rationale preserving `>= 2 GiB` Pi 5 OS headroom, failure modes, and offline `docker compose config` verification.
 
-- [ ] **2.3 Add deterministic static Compose & security-boundary verification (`HA-O2`)**
+- [x] **2.3 Add deterministic static Compose & security-boundary verification (`HA-O2`)**
   <!-- agent-task: 2.3 paths=scripts/**,tests/** checks=pytest,validate-scaffold,scan-secrets,governance-state risk=high prerequisites=2.2 -->
 
   **Implements**

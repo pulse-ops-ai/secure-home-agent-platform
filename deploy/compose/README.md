@@ -5,19 +5,22 @@ Current governance state is not authored here. Use [the canonical registry](../.
 `node scripts/query-governance-state.mjs --json` from the repository root.
 Registry data grants no implementation or runtime authority.
 
-Docker Compose definitions for the Pi control plane.
+Docker Compose definitions for the Stage B Pi control-plane stack. Standalone
+Stage A Home Assistant Container deployment descriptors live separately in
+[`../home-assistant/`](../home-assistant/) (governed by
+[ADR-0028](../../docs/decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md);
+consult canonical governance for lifecycle).
 
 > **Status: no Compose file exists.** Nothing is defined and nothing is running.
 
 ## What will belong here
 
-- Compose files for the control-plane services in
-  [`../../services/`](../../services/).
-- A Compose definition for Home Assistant Container, once
-  [ADR-0002](../../docs/decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md)
-  and the credential question
-  [U10](../../docs/architecture/unresolved-decisions.md#u10) permit the scope;
-  consult canonical governance for lifecycle and resolution.
+- Compose files for the Stage B control-plane services in
+  [`../../services/`](../../services/) and dedicated Household OpenFGA, once
+  [ADR-0002](../../docs/decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md),
+  [U8](../../docs/architecture/unresolved-decisions.md#u8), and the credential
+  question [U10](../../docs/architecture/unresolved-decisions.md#u10) permit the
+  scope; consult canonical governance for lifecycle and resolution.
 - Network topology documentation: which service reaches which, and why.
 - Resource limits per service.
 - Obviously-fake example environment files.
@@ -28,6 +31,9 @@ Docker Compose definitions for the Pi control plane.
 - **Anything for the shared platform edge.** That is `platform-edge`.
 - **Kubernetes manifests.**
 - **Service code** — [`../../services/`](../../services/).
+- **Standalone Stage A Home Assistant Container descriptors** —
+  [`../home-assistant/`](../home-assistant/) (kept separate so this directory
+  stays focused on the Stage B Pi control-plane stack).
 - **Image definitions** — [`../images/`](../images/).
 
 ## Boundary rules

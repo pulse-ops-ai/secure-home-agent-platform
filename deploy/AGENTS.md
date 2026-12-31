@@ -20,7 +20,7 @@ of what a prompt asks for.
 1. [`../AGENTS.md`](../AGENTS.md)
 2. [`README.md`](README.md)
 3. [`../docs/architecture/trust-boundaries.md`](../docs/architecture/trust-boundaries.md)
-4. ADRs **0002, 0011**
+4. ADRs **0002, 0011, 0028**
 
 ## Rules
 
@@ -48,7 +48,16 @@ of what a prompt asks for.
   **acceptance is not authorization to deploy**, and host placement
   ([U4](../docs/architecture/unresolved-decisions.md#u4)) and Home Assistant
   credentials ([U10](../docs/architecture/unresolved-decisions.md#u10)) must be checked through canonical governance before dependent work.
-- Install Home Assistant or write its configuration.
+- Install or start Home Assistant on any host, or commit live household Home
+  Assistant configuration, UI state, onboarding credentials, `secrets.yaml`,
+  `.storage/` files, recorder databases, or downloaded voice model weights into
+  Git. (Authoring an inert, digest-pinned Home Assistant Container deployment
+  descriptor — including its optional loopback-only `profiles: [voice-local]`
+  Wyoming STT/TTS companions, non-secret `.env.example`, and `README.md` — under
+  [`home-assistant/`](home-assistant/) is governed by
+  [ADR-0028](../docs/decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md)
+  and requires a scoped task contract; consult canonical governance for
+  lifecycle. Running it remains strictly prohibited for coding agents.)
 - Add a credential, an endpoint, or a tailnet address.
 
 ## Adding a deployment asset
