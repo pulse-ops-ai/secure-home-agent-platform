@@ -480,11 +480,26 @@
       "id": "ADR-0020",
       "path": "docs/decisions/ADR-0020-place-runner-control-by-workload-class.md",
       "title": "Place runner-control by workload class — household control on the Pi, coding execution off it",
-      "lifecycle": "Proposed",
+      "lifecycle": "Accepted",
       "proposedOn": "2026-08-24",
       "resolves": ["U4"],
       "supersedes": [],
-      "acceptance": null
+      "acceptance": {
+        "actor": "@mikegtech",
+        "authority": {
+          "type": "github-pull-request",
+          "repository": "pulse-ops-ai/secure-home-agent-platform",
+          "number": 101
+        },
+        "contentDigest": "183171d6fd8ffc568cbbeae179deb1694aaaec9da51e6add92d1effeea39e6ba",
+        "decisionDate": "2026-12-30",
+        "outcome": "accepted",
+        "reviewedIdentity": {
+          "class": "local-git-commit",
+          "value": "ceeb7649475d5c4e172d0a26691671fc4483aae8"
+        },
+        "transitionDigest": "1b12701186ecaf56d6c1a78dd0bb3db76936917a29cbaeb940bea36560c5fcd2"
+      }
     },
     {
       "id": "ADR-0021",

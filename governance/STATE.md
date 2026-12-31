@@ -25,7 +25,7 @@ Generated from `governance/state.json`. Do not edit by hand.
 | ADR-0017 | Accepted | 2026-08-17 | — |
 | ADR-0018 | Accepted | 2026-08-17 | — |
 | ADR-0019 | Accepted | 2026-08-21 | — |
-| ADR-0020 | Proposed | — | U4 |
+| ADR-0020 | Accepted | 2026-12-30 | U4 |
 | ADR-0021 | Accepted | 2026-08-28 | — |
 | ADR-0022 | Accepted | 2026-09-01 | — |
 | ADR-0023 | Accepted | 2026-09-19 | — |
@@ -44,7 +44,7 @@ Generated from `governance/state.json`. Do not edit by hand.
 | U11 | Persistence toolkit selection | high | Open | — |
 | U2 | Workload-identity mechanism for runner credentials | high | Open | — |
 | U3 | Which service issues the L6 internal identity envelope | high | Open | — |
-| U4 | `runner-control` placement — Pi vs. VPS | medium | Open | — |
+| U4 | `runner-control` placement — Pi vs. VPS | medium | Resolved | ADR-0020 |
 | U5 | Automation persistence and scheduler | medium | Open | — |
 | U6 | The framework-adapter SPI | medium | Resolved | ADR-0013 |
 | U7 | OKF validator and toolchain | medium | Resolved | ADR-0015 |
@@ -55,7 +55,7 @@ Generated from `governance/state.json`. Do not edit by hand.
 
 | Node | Kind | Delivery | Readiness | Unsatisfied |
 | --- | --- | --- | --- | --- |
-| runner/GATE-U4 | gate | — | Unsatisfied | — |
+| runner/GATE-U4 | gate | — | Satisfied | — |
 | runner/GATE-U6 | gate | — | Satisfied | — |
 | runner/L10 | implementation-landing | Planned | NotReady | runner/L8, runner/L9 |
 | runner/L2 | implementation-landing | Complete | Ready | — |
@@ -65,7 +65,7 @@ Generated from `governance/state.json`. Do not edit by hand.
 | runner/L6 | spike-landing | Complete | Ready | — |
 | runner/L7 | implementation-landing | Complete | Ready | — |
 | runner/L8 | implementation-landing | Planned | Ready | — |
-| runner/L9 | implementation-landing | Planned | NotReady | runner/GATE-U4, runner/L8 |
+| runner/L9 | implementation-landing | Planned | NotReady | runner/L8 |
 
 ## Historical program context
 

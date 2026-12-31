@@ -49,7 +49,7 @@ here so that nobody silently answers them by writing code.
 | U11 | Persistence toolkit selection | high | Open | — |
 | U2 | Workload-identity mechanism for runner credentials | high | Open | — |
 | U3 | Which service issues the L6 internal identity envelope | high | Open | — |
-| U4 | `runner-control` placement — Pi vs. VPS | medium | Open | — |
+| U4 | `runner-control` placement — Pi vs. VPS | medium | Resolved | ADR-0020 |
 | U5 | Automation persistence and scheduler | medium | Open | — |
 | U6 | The framework-adapter SPI | medium | Resolved | ADR-0013 |
 | U7 | OKF validator and toolchain | medium | Resolved | ADR-0015 |
@@ -63,7 +63,7 @@ here so that nobody silently answers them by writing code.
 - **U11** — open; Persistence toolkit selection
 - **U2** — open; Workload-identity mechanism for runner credentials
 - **U3** — open; Which service issues the L6 internal identity envelope
-- **U4** — open; `runner-control` placement — Pi vs. VPS
+- **U4** — resolved on 2026-12-30; `runner-control` placement — Pi vs. VPS
 - **U5** — open; Automation persistence and scheduler
 - **U6** — resolved on 2026-08-12; The framework-adapter SPI
 - **U7** — resolved on 2026-08-15; OKF validator and toolchain

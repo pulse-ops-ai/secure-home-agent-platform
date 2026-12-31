@@ -41,7 +41,7 @@ not the historical acceptance records below.
 | ADR-0017 | Accepted | 2026-08-17 | — |
 | ADR-0018 | Accepted | 2026-08-17 | — |
 | ADR-0019 | Accepted | 2026-08-21 | — |
-| ADR-0020 | Proposed | — | U4 |
+| ADR-0020 | Accepted | 2026-12-30 | U4 |
 | ADR-0021 | Accepted | 2026-08-28 | — |
 | ADR-0022 | Accepted | 2026-09-01 | — |
 | ADR-0023 | Accepted | 2026-09-19 | — |
@@ -138,6 +138,7 @@ implementation-neutral. These decide how it is built.
 | [ADR-0017](ADR-0017-classify-asynchronous-effects-at-runner-boundaries.md) | Classify asynchronous effects and enforce their semantics at runner boundaries | [`services/runner-control/`](../../services/runner-control/), any port implementation |
 | [ADR-0018](ADR-0018-separate-attempt-durable-fact-and-finalization-identity.md) | Separate orchestration-attempt, durable-fact, and finalization-transaction identity | [`services/runner-control/`](../../services/runner-control/), any finalization participant |
 | [ADR-0019](ADR-0019-version-and-release-knowledge-sets-as-immutable-compositions.md) | Version and release knowledge sets as immutable compositions | [`knowledge/`](../../knowledge/) set families and releases |
+| [ADR-0020](ADR-0020-place-runner-control-by-workload-class.md) | Place runner-control by workload class — household control on the Pi, coding execution off it | [`services/runner-control/`](../../services/runner-control/), [`deploy/`](../../deploy/), coding execution substrate placement |
 | [ADR-0021](ADR-0021-establish-machine-readable-governance-state.md) | Establish a machine-readable authority for mutable cross-cutting governance state | future root-level `governance/` domain and its validation, history, projection, and query tooling |
 | [ADR-0022](ADR-0022-decouple-typescript-policy-enforcement-from-lint-engine.md) | Decouple TypeScript policy enforcement from the lint engine | the TypeScript compiler/lint/format/architecture tooling program across the pnpm workspace and CI |
 | [ADR-0023](ADR-0023-separate-governance-decision-dates-from-git-commit-timestamps.md) | Separate governance decision dates from Git commit timestamps | ADR-0021 §7a's ADR acceptance/rejection temporal evidence and directly dependent validation/history/projection/query rules only; no implementation authority |
@@ -161,9 +162,7 @@ unresolved decision, does not authorize implementation, and does not constrain a
 change that lands before it is accepted. Acceptance is a separate human-reviewed
 action in its own change.
 
-[ADR-0020](ADR-0020-place-runner-control-by-workload-class.md) describes the
-workload-class placement proposal within the topology space of ADR-0002 and
-ADR-0007. [ADR-0025](ADR-0025-select-home-assistant-credential-strategy.md)
+[ADR-0025](ADR-0025-select-home-assistant-credential-strategy.md)
 proposes the Home Assistant credential strategy for
 [U10](../architecture/unresolved-decisions.md#u10),
 [ADR-0026](ADR-0026-choose-household-openfga-topology.md) proposes the local-first
@@ -696,7 +695,7 @@ GATE-U4 was not satisfied, and PR #113 remains frozen and untouched.
 | an OpenAPI, MCP, or metadata surface | **ADR-0012**, ADR-0004 |
 | anything touching persistence | **ADR-0012** + [U11](../architecture/unresolved-decisions.md#u11) |
 | runner orchestration crossing an asynchronous port | **ADR-0017** + ADR-0013 |
-| where a runner workload physically executes, or a deployment topology | ADR-0002, ADR-0007, ADR-0009 + **ADR-0020** (`Proposed` — decides nothing yet) |
+| where a runner workload physically executes, or a deployment topology | ADR-0002, ADR-0007, ADR-0009 + **ADR-0020** (household control on the Pi, coding execution off it) |
 | finalization, run identity, or replay of a durable fact | **ADR-0018** + **ADR-0017** |
 
 ## Deliberately not decided

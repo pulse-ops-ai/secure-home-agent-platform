@@ -1,9 +1,10 @@
 # ADR-0020: Place runner-control by workload class — household control on the Pi, coding execution off it
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-08-24
-- **Deciders:** @mikegtech (repository owner) — acceptance is a separate human act
-- **Decides:** [U4](../architecture/unresolved-decisions.md#u4) — `runner-control` placement (issue #9). **U4 is not resolved while this ADR is `Proposed`.**
+- **Accepted:** 2026-12-30
+- **Deciders:** @mikegtech (repository owner)
+- **Decides:** [U4](../architecture/unresolved-decisions.md#u4) — `runner-control` placement (issue #9).
 - **Gates:** `runner/L9` (#57), whose prerequisites in [`governance/STATE.md`](../../governance/STATE.md) are `runner/GATE-U4` (satisfied only by canonical acceptance of this ADR) and `runner/L8` (#56). Acceptance of this ADR alone authorizes no launcher, network default-deny, resource-ceiling, or isolation implementation.
 - **Depends on:** [ADR-0002](ADR-0002-adopt-hybrid-home-deployment-profile.md) for the two ingress paths and the availability contract; [ADR-0004](ADR-0004-treat-agents-as-clients.md) for the sandbox's trust status; [ADR-0007](ADR-0007-route-local-remote-and-cloud-execution-explicitly.md) for routing classes; [ADR-0009](ADR-0009-define-degraded-mode-and-offline-authorization.md) for degraded posture; [ADR-0011](ADR-0011-keep-coding-agent-images-provider-specific.md) for image lineage; [ADR-0013](ADR-0013-define-the-runner-adapter-spi.md) for the adapter SPI and the L6 evidence it records; [ADR-0017](ADR-0017-classify-asynchronous-effects-at-runner-boundaries.md) for the asynchronous port contract this decision migrates across
 - **Changes no accepted ADR.** It selects a deployment topology inside the space ADR-0002 and ADR-0007 already define.
