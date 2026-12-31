@@ -11,7 +11,8 @@ How agents execute. Governed by
 [ADR-0011](../decisions/ADR-0011-keep-coding-agent-images-provider-specific.md),
 [ADR-0013](../decisions/ADR-0013-define-the-runner-adapter-spi.md),
 [ADR-0017](../decisions/ADR-0017-classify-asynchronous-effects-at-runner-boundaries.md),
-and [ADR-0018](../decisions/ADR-0018-separate-attempt-durable-fact-and-finalization-identity.md).
+[ADR-0018](../decisions/ADR-0018-separate-attempt-durable-fact-and-finalization-identity.md),
+and [ADR-0020](../decisions/ADR-0020-place-runner-control-by-workload-class.md).
 
 The distributed semantics of a run — how orchestration crosses an asynchronous
 boundary, and what identities a durable effect carries — are described in
@@ -183,7 +184,7 @@ the authored Zod contract in [`packages/contracts`](../../packages/contracts/)
 | Network | source control and a model provider, per profile | household API; model access per routing class |
 | Household device access | **none, ever** | only via the action-mediation service, after authorization and safety policy |
 | Typical routing class | R3 (cloud) | R0/R1, occasionally R2 |
-| Runs on | the Pi or a workstation | the Pi |
+| Runs on | a host or empirically qualified local/cloud coding substrate that is neither the Pi nor the authoritative-database host ([ADR-0020](../decisions/ADR-0020-place-runner-control-by-workload-class.md)) | the Pi (permanently) |
 | Profiles | [`profiles/coding/`](../../profiles/coding/) | [`profiles/household/`](../../profiles/household/) |
 
 A coding runner has **no path to household devices**. This is enforced by the
@@ -290,8 +291,6 @@ exactly one visibility transition; "seal the bundle last" is not the model. See
 
 ## Open
 
-- Whether `runner-control` runs on the Pi, on the VPS, or both
-  ([U4](unresolved-decisions.md#u4)).
 - The workload-identity mechanism for run credentials
   ([U2](unresolved-decisions.md#u2)).
 - Durable persistence for the run's facts ([U11](unresolved-decisions.md#u11)),
@@ -301,6 +300,14 @@ The SPI, asynchronous port effects, and run/finalization identity are distinct
 contracts: [ADR-0013](../decisions/ADR-0013-define-the-runner-adapter-spi.md),
 [ADR-0017](../decisions/ADR-0017-classify-asynchronous-effects-at-runner-boundaries.md),
 and [ADR-0018](../decisions/ADR-0018-separate-attempt-durable-fact-and-finalization-identity.md).
-Use canonical governance for their lifecycle and question-resolution answers.
+Workload-class placement belongs to
+[ADR-0020](../decisions/ADR-0020-place-runner-control-by-workload-class.md):
+household orchestration and household execution stay permanently on the Pi,
+while coding execution runs off the Pi and off the authoritative-database host
+with substrate-owned enforcement (either a co-located coding `runner-control`
+deployment or an empirically qualified external coding harness and local/cloud
+sandbox substrate). That placement topology authorizes no deployment or runtime
+activation — the "Runs on" row above describes the governed target placement,
+and canonical governance tracks live decision, question, and delivery status.
 
 All tracked in [`unresolved-decisions.md`](unresolved-decisions.md).
