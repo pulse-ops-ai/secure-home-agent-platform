@@ -113,8 +113,12 @@ EXPECTED_ENV_KEYS = (
     "WYOMING_WHISPER_LANGUAGE",
     "WYOMING_WHISPER_COMPUTE_TYPE",
     "WYOMING_WHISPER_BEAM_SIZE",
+    "WYOMING_WHISPER_OFFLINE",
     "WYOMING_PIPER_VOICE",
 )
+
+EXPECTED_WHISPER_ENV_KEYS = frozenset({"HF_HUB_OFFLINE", "WYO_WHISPER_LOCAL_FILES_ONLY"})
+VALID_WHISPER_OFFLINE_VALUES = frozenset({"0", "1"})
 
 # Exact mirrors of the three CLAIMS detectors in scripts/governance/model/consumers.mjs
 # so deploy/home-assistant/** can never silently drift into an uninventoried Tier-1
@@ -466,10 +470,31 @@ def _check_wyoming_service(name: str, svc: dict[str, Any], errors: list[str]) ->
         errors.append(f"{name}: '--web-server' must remain disabled")
 
     env = svc.get("environment") or {}
-    if env:
-        errors.append(
-            f"{name}: environment must be empty on Wyoming services, got {sorted(env.keys())}"
-        )
+    if name == "wyoming-piper":
+        if env:
+            errors.append(
+                f"{name}: environment must be empty on wyoming-piper, got {sorted(env.keys())}"
+            )
+    else:
+        if set(env.keys()) != EXPECTED_WHISPER_ENV_KEYS:
+            errors.append(
+                f"{name}: environment must be strictly {sorted(EXPECTED_WHISPER_ENV_KEYS)}, "
+                f"got {sorted(env.keys())}"
+            )
+        else:
+            hf_offline = env.get("HF_HUB_OFFLINE")
+            local_only = env.get("WYO_WHISPER_LOCAL_FILES_ONLY")
+            for env_key, env_val in (
+                ("HF_HUB_OFFLINE", hf_offline),
+                ("WYO_WHISPER_LOCAL_FILES_ONLY", local_only),
+            ):
+                if env_val not in VALID_WHISPER_OFFLINE_VALUES:
+                    errors.append(f"{name}: {env_key} must be strictly '0' or '1', got {env_val!r}")
+            if hf_offline != local_only:
+                errors.append(
+                    f"{name}: HF_HUB_OFFLINE ({hf_offline!r}) and "
+                    f"WYO_WHISPER_LOCAL_FILES_ONLY ({local_only!r}) must match"
+                )
 
     hc_test = " ".join(str(part) for part in (svc.get("healthcheck") or {}).get("test") or [])
     expected_mod = (
@@ -485,7 +510,11 @@ def _check_wyoming_service(name: str, svc: dict[str, Any], errors: list[str]) ->
         )
 
 
-def validate_home_assistant_compose(compose_path: Path) -> list[str]:
+def validate_home_assistant_compose(
+    compose_path: Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> list[str]:
     """Validate a Stage A Home Assistant Compose file offline via Docker Compose CLI."""
     errors: list[str] = []
 
@@ -500,7 +529,7 @@ def validate_home_assistant_compose(compose_path: Path) -> list[str]:
             f"(expected {len(EXPECTED_ALL_SERVICES)}, found {explicit_priv_false})"
         )
 
-    core_proc = _run_compose_config(compose_path)
+    core_proc = _run_compose_config(compose_path, extra_env=extra_env)
     if core_proc.returncode != 0:
         errors.append(
             f"core-only docker compose config failed (exit {core_proc.returncode}): "
@@ -516,7 +545,7 @@ def validate_home_assistant_compose(compose_path: Path) -> list[str]:
             f"got {sorted(core_services)}"
         )
 
-    voice_proc = _run_compose_config(compose_path, profiles=("voice-local",))
+    voice_proc = _run_compose_config(compose_path, profiles=("voice-local",), extra_env=extra_env)
     if voice_proc.returncode != 0:
         errors.append(
             f"voice-local docker compose config failed (exit {voice_proc.returncode}): "
@@ -587,6 +616,66 @@ def test_profile_rendering_with_env_example_includes_all_three_services(profile:
 def test_shipped_compose_passes_all_ha_o2_invariants() -> None:
     errors = validate_home_assistant_compose(COMPOSE_FILE)
     assert errors == [], "HA-O2 static validation failed:\n  " + "\n  ".join(errors)
+
+    offline_errors = validate_home_assistant_compose(
+        COMPOSE_FILE,
+        extra_env={"WYOMING_WHISPER_OFFLINE": "1"},
+    )
+    assert offline_errors == [], (
+        "HA-O2 static validation failed with WYOMING_WHISPER_OFFLINE=1:\n  "
+        + "\n  ".join(offline_errors)
+    )
+
+
+def test_whisper_offline_env_renders_default_zero_and_explicit_one_while_piper_stays_empty() -> (
+    None
+):
+    """Track 3: default WYOMING_WHISPER_OFFLINE=0 and explicit =1 both render cleanly."""
+    # 1. Empty ambient env defaults wyoming-whisper offline flags to "0"/"0"
+    default_proc = _run_compose_config(COMPOSE_FILE, profiles=("voice-local",))
+    assert default_proc.returncode == 0, default_proc.stderr
+    default_cfg = json.loads(default_proc.stdout)
+    assert default_cfg["services"]["wyoming-whisper"]["environment"] == {
+        "HF_HUB_OFFLINE": "0",
+        "WYO_WHISPER_LOCAL_FILES_ONLY": "0",
+    }
+    assert not default_cfg["services"]["wyoming-piper"].get("environment")
+
+    # 2. Explicit .env.example renders identical "0"/"0"
+    env_example_proc = _run_compose_config(
+        COMPOSE_FILE,
+        profiles=("voice-local",),
+        env_file=ENV_EXAMPLE_FILE,
+    )
+    assert env_example_proc.returncode == 0, env_example_proc.stderr
+    env_example_cfg = json.loads(env_example_proc.stdout)
+    assert env_example_cfg["services"]["wyoming-whisper"]["environment"] == {
+        "HF_HUB_OFFLINE": "0",
+        "WYO_WHISPER_LOCAL_FILES_ONLY": "0",
+    }
+    assert not env_example_cfg["services"]["wyoming-piper"].get("environment")
+
+    # 3. Explicit WYOMING_WHISPER_OFFLINE=1 sets BOTH vars to "1" while piper stays empty
+    offline_proc = _run_compose_config(
+        COMPOSE_FILE,
+        profiles=("voice-local",),
+        extra_env={"WYOMING_WHISPER_OFFLINE": "1"},
+    )
+    assert offline_proc.returncode == 0, offline_proc.stderr
+    offline_cfg = json.loads(offline_proc.stdout)
+    assert offline_cfg["services"]["wyoming-whisper"]["environment"] == {
+        "HF_HUB_OFFLINE": "1",
+        "WYO_WHISPER_LOCAL_FILES_ONLY": "1",
+    }
+    assert not offline_cfg["services"]["wyoming-piper"].get("environment")
+
+    # 4. Invalid WYOMING_WHISPER_OFFLINE values fail strict validation
+    for bad_val in ("true", "maybe"):
+        bad_errors = validate_home_assistant_compose(
+            COMPOSE_FILE,
+            extra_env={"WYOMING_WHISPER_OFFLINE": bad_val},
+        )
+        assert any("must be strictly '0' or '1'" in e for e in bad_errors), bad_errors
 
 
 def test_env_example_digests_and_keys_match_compose_defaults_verbatim() -> None:
@@ -716,10 +805,19 @@ def test_rejects_non_loopback_wyoming_port_and_piper_web_ui_port(tmp_path: Path)
     assert any("5000/tcp" in e for e in errors_webui), errors_webui
 
 
-def test_rejects_wyoming_network_mode_missing_download_dir_and_any_env(
+def test_rejects_wyoming_network_mode_missing_download_dir_and_disallowed_env(
     tmp_path: Path,
 ) -> None:
     whisper_net = "    networks:\n      - voice_local\n    ports:\n      - '127.0.0.1:10300:10300'"
+    piper_net = (
+        "    networks:\n      - voice_local\n    ports:\n"
+        "      # Publish ONLY the Wyoming protocol port on loopback."
+    )
+    whisper_env_block = (
+        "    environment:\n"
+        "      HF_HUB_OFFLINE: '${WYOMING_WHISPER_OFFLINE:-0}'\n"
+        "      WYO_WHISPER_LOCAL_FILES_ONLY: '${WYOMING_WHISPER_OFFLINE:-0}'"
+    )
 
     for idx, mode in enumerate(("host", "service:home-assistant")):
         net_dir = tmp_path / f"net_mode_{idx}"
@@ -741,17 +839,95 @@ def test_rejects_wyoming_network_mode_missing_download_dir_and_any_env(
     errors_dl = validate_home_assistant_compose(mutated_dl)
     assert any("--download-dir /data" in e for e in errors_dl), errors_dl
 
-    for idx, env_line in enumerate(("AUTHORIZATION: dummy-header", "HASS_AUTH: placeholder")):
-        env_dir = tmp_path / f"wyoming_env_{idx}"
+    # Reject any unauthorized env vars on wyoming-whisper (tokens/auth headers/extra keys)
+    for idx, env_line in enumerate(
+        (
+            "HF_TOKEN: dummy-placeholder",
+            "WYO_WHISPER_HASS_TOKEN: dummy-placeholder",
+            "WYO_WHISPER_HASS_TOKEN_FILE: /tmp/dummy",
+            "AUTHORIZATION: dummy-header",
+        )
+    ):
+        env_dir = tmp_path / f"whisper_bad_env_{idx}"
         env_dir.mkdir()
 
-        def _inject_env(text: str, line: str = env_line) -> str:
-            return text.replace(whisper_net, f"    environment:\n      {line}\n{whisper_net}")
+        def _inject_whisper_env(text: str, line: str = env_line) -> str:
+            return text.replace(whisper_env_block, f"{whisper_env_block}\n      {line}", 1)
 
-        mutated_env = _write_mutated_compose(env_dir, _inject_env)
+        mutated_env = _write_mutated_compose(env_dir, _inject_whisper_env)
         errors_env = validate_home_assistant_compose(mutated_env)
-        assert any("environment must be empty on Wyoming services" in e for e in errors_env), (
+        assert any("wyoming-whisper: environment must be strictly" in e for e in errors_env), (
             errors_env
+        )
+
+    # Reject mismatched HF_HUB_OFFLINE vs WYO_WHISPER_LOCAL_FILES_ONLY
+    mismatch_dir = tmp_path / "whisper_mismatch"
+    mismatch_dir.mkdir()
+    mutated_mismatch = _write_mutated_compose(
+        mismatch_dir,
+        lambda s: s.replace(
+            whisper_env_block,
+            "    environment:\n      HF_HUB_OFFLINE: '1'\n      WYO_WHISPER_LOCAL_FILES_ONLY: '0'",
+            1,
+        ),
+    )
+    errors_mismatch = validate_home_assistant_compose(mutated_mismatch)
+    assert any("must match" in e for e in errors_mismatch), errors_mismatch
+
+    # Reject invalid literal values ('maybe', 'true') on wyoming-whisper
+    for idx, bad_val in enumerate(("maybe", "true")):
+        bad_dir = tmp_path / f"whisper_bad_val_{idx}"
+        bad_dir.mkdir()
+
+        def _set_bad_val(text: str, val: str = bad_val) -> str:
+            return text.replace(
+                whisper_env_block,
+                f"    environment:\n      HF_HUB_OFFLINE: '{val}'\n"
+                f"      WYO_WHISPER_LOCAL_FILES_ONLY: '{val}'",
+                1,
+            )
+
+        mutated_bad = _write_mutated_compose(bad_dir, _set_bad_val)
+        errors_bad = validate_home_assistant_compose(mutated_bad)
+        assert any("must be strictly '0' or '1'" in e for e in errors_bad), errors_bad
+
+    # Reject missing either required offline variable on wyoming-whisper
+    for idx, kept_line in enumerate(
+        (
+            "HF_HUB_OFFLINE: '${WYOMING_WHISPER_OFFLINE:-0}'",
+            "WYO_WHISPER_LOCAL_FILES_ONLY: '${WYOMING_WHISPER_OFFLINE:-0}'",
+        )
+    ):
+        miss_dir = tmp_path / f"whisper_missing_var_{idx}"
+        miss_dir.mkdir()
+
+        def _drop_one_var(text: str, line: str = kept_line) -> str:
+            return text.replace(whisper_env_block, f"    environment:\n      {line}", 1)
+
+        mutated_miss = _write_mutated_compose(miss_dir, _drop_one_var)
+        errors_miss = validate_home_assistant_compose(mutated_miss)
+        assert any("wyoming-whisper: environment must be strictly" in e for e in errors_miss), (
+            errors_miss
+        )
+
+    # Reject ANY environment variable on wyoming-piper (even offline flags or auth vars)
+    for idx, env_line in enumerate(
+        (
+            "HF_HUB_OFFLINE: '1'",
+            "AUTHORIZATION: dummy-header",
+            "WYO_PIPER_HASS_TOKEN: dummy-placeholder",
+        )
+    ):
+        piper_dir = tmp_path / f"piper_env_{idx}"
+        piper_dir.mkdir()
+
+        def _inject_piper_env(text: str, line: str = env_line) -> str:
+            return text.replace(piper_net, f"    environment:\n      {line}\n{piper_net}", 1)
+
+        mutated_piper = _write_mutated_compose(piper_dir, _inject_piper_env)
+        errors_piper = validate_home_assistant_compose(mutated_piper)
+        assert any("environment must be empty on wyoming-piper" in e for e in errors_piper), (
+            errors_piper
         )
 
 
@@ -1058,8 +1234,84 @@ def test_deploy_home_assistant_has_zero_adv_g46_claims_and_zero_household_identi
         )
 
 
+def test_whisper_offline_cache_layout_verification_command(tmp_path: Path) -> None:
+    """Disposable-fixture verification of the documented Whisper offline cache check."""
+    cache_check_script = (
+        "set -euo pipefail\n"
+        'WHISPER_DIR="$1"\n'
+        'for rel in "models--rhasspy--faster-whisper-tiny-int8" \\\n'
+        '  "hub/models--openai--whisper-tiny"; do\n'
+        '  target="${WHISPER_DIR}/${rel}"\n'
+        '  if [ ! -d "$target" ] || [ -z "$(ls -A "$target")" ]; then\n'
+        '    echo "MISSING_WHISPER_CACHE: ${target}" >&2\n'
+        "    exit 1\n"
+        "  fi\n"
+        "done\n"
+        'echo "OK: Whisper model and tokenizer caches present"\n'
+    )
+
+    def _run_check(cache_dir: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-c", cache_check_script, "--", str(cache_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Empty directory fails closed
+    empty_dir = tmp_path / "whisper-empty"
+    empty_dir.mkdir()
+    res_empty = _run_check(empty_dir)
+    assert res_empty.returncode == 1
+    assert "models--rhasspy--faster-whisper-tiny-int8" in res_empty.stderr
+
+    # 2. Model present without tokenizer fails closed
+    model_only = tmp_path / "whisper-model-only"
+    model_snap = model_only / "models--rhasspy--faster-whisper-tiny-int8" / "snapshots" / "rev1"
+    model_snap.mkdir(parents=True)
+    (model_snap / "model.bin").write_bytes(b"fixture")
+    res_model_only = _run_check(model_only)
+    assert res_model_only.returncode == 1
+    assert "hub/models--openai--whisper-tiny" in res_model_only.stderr
+
+    # 3. Tokenizer present without model fails closed
+    tok_only = tmp_path / "whisper-tok-only"
+    (tok_only / "hub" / "models--openai--whisper-tiny" / "snapshots" / "rev1").mkdir(parents=True)
+    (
+        tok_only / "hub" / "models--openai--whisper-tiny" / "snapshots" / "rev1" / "tokenizer.json"
+    ).write_text("{}", encoding="utf-8")
+    res_tok_only = _run_check(tok_only)
+    assert res_tok_only.returncode == 1
+    assert "models--rhasspy--faster-whisper-tiny-int8" in res_tok_only.stderr
+
+    # 4. Empty tokenizer directory fails closed
+    empty_tok = tmp_path / "whisper-empty-tok"
+    (empty_tok / "models--rhasspy--faster-whisper-tiny-int8").mkdir(parents=True)
+    (empty_tok / "models--rhasspy--faster-whisper-tiny-int8" / "refs").mkdir()
+    (empty_tok / "hub" / "models--openai--whisper-tiny").mkdir(parents=True)
+    res_empty_tok = _run_check(empty_tok)
+    assert res_empty_tok.returncode == 1
+    assert "hub/models--openai--whisper-tiny" in res_empty_tok.stderr
+
+    # 5. Both model AND tokenizer populated passes cleanly
+    both_ok = tmp_path / "whisper-both-ok"
+    (both_ok / "models--rhasspy--faster-whisper-tiny-int8" / "snapshots" / "rev1").mkdir(
+        parents=True
+    )
+    (
+        both_ok / "models--rhasspy--faster-whisper-tiny-int8" / "snapshots" / "rev1" / "model.bin"
+    ).write_bytes(b"fixture")
+    (both_ok / "hub" / "models--openai--whisper-tiny" / "snapshots" / "rev1").mkdir(parents=True)
+    (
+        both_ok / "hub" / "models--openai--whisper-tiny" / "snapshots" / "rev1" / "tokenizer.json"
+    ).write_text("{}", encoding="utf-8")
+    res_both = _run_check(both_ok)
+    assert res_both.returncode == 0, res_both.stderr
+    assert "OK: Whisper model and tokenizer caches present" in res_both.stdout
+
+
 def test_lifecycle_runbook_reference_compose_has_no_breaking_required_var_interpolation() -> None:
-    """Ensures the PR #192 Codex P2 finding stays fixed in the lifecycle runbook."""
+    """Ensures the PR #192 Codex P2 finding and Track 3 offline env vars stay synced in runbook."""
     text = LIFECYCLE_RUNBOOK.read_text(encoding="utf-8")
     assert "${HA_IMAGE_DIGEST:?" not in text
     assert "${WYOMING_WHISPER_IMAGE_DIGEST:?" not in text
@@ -1067,3 +1319,5 @@ def test_lifecycle_runbook_reference_compose_has_no_breaking_required_var_interp
     assert "wyoming_faster_whisper.health_check" in text
     assert "wyoming_piper.health_check" in text
     assert "'--download-dir'" in text
+    assert "HF_HUB_OFFLINE: '${WYOMING_WHISPER_OFFLINE:-0}'" in text
+    assert "WYO_WHISPER_LOCAL_FILES_ONLY: '${WYOMING_WHISPER_OFFLINE:-0}'" in text
