@@ -325,38 +325,100 @@ developer workstation:
 When preserving repositories, `git bundle` archives, or backup artifacts from a
 host over SSH prior to clean-media rebuilds, follow four fail-closed rules:
 
-1. **Always pass `ssh -n` inside `while IFS= read -r` loops** so `ssh` never
-   consumes remaining lines from loop stdin.
-2. **Validate discovered `.git` entries** with
-   `git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1` before
-   archiving so non-repository `.git` gitfiles (such as `uv` cache entries) are
-   skipped cleanly.
-3. **Run `git bundle verify` from a valid Git repository context**
-   (`git -C "$valid_repo" bundle verify "$bundle_path"`).
+1. **Always pass `ssh -n -o BatchMode=yes` inside `while IFS= read -r` loops**
+   so `ssh` never consumes loop stdin or hangs prompting interactively.
+2. **Validate discovered `.git` entries fail-closed (never discard stderr):**
+   Capture stdout, stderr, and exit code separately from
+   `git -C ${q_repo} rev-parse --is-inside-work-tree`. Accept strictly stdout
+   `"true"` on `rc=0` (cleanly skipping `"false"` bare repos), skip `rc=128`
+   **only** when line-anchored stderr confirms a non-repository path or
+   non-repository gitfile (`^fatal: (not a git repository|invalid gitfile format|gitfile does not point to a valid repository)`)
+   without permission, ownership, or I/O errors (`permission denied`,
+   `cannot open`, `unable to read`, `dubious ownership`, `input/output error`,
+   `operation not permitted`, `stale file handle`) **AND** a remote
+   `test -d ${q_repo}/.git` probe confirms no `.git` directory exists (so
+   unreadable/corrupt `.git` directories such as `chmod 000 .git` or
+   `chmod 000 .git/HEAD` that Git reports as `fatal: not a git repository`
+   abort nonzero rather than silently skipping!), and **abort nonzero
+   immediately** on SSH transport / auth failures (`rc=255`), permission /
+   ownership / I/O errors, missing `git` (`rc=127`), or unexpected stdout/Git
+   errors.
+3. **Run `git bundle verify` from a valid Git repository context** using an
+   **absolute** `$CAPTURED_BUNDLE_PATH`
+   (`git -C "$LOCAL_VALID_GIT_REPO" bundle verify -- "$CAPTURED_BUNDLE_PATH"`,
+   because `git -C` changes working directory before resolving relative paths).
 4. **Never append `|| true`** or swallow nonzero exit codes on any backup,
    checksum, signature, or `git bundle verify` verification command (reserve
    `|| true` strictly for genuinely optional discovery/teardown such as
    stopping an already-stopped timer or probing optional `mmcli`).
 
-```sh
+```bash
 # Example fail-closed preservation verification pattern (operator workstation):
 set -euo pipefail
 
-# 1. Discover genuine Git repositories on the remote host (skips non-repo .git files;
-#    OpenSSH joins remote args and evaluates them in the remote login shell, so
-#    explicitly single-quote each path before building the remote command string):
-while IFS= read -r repo; do
+REMOTE_HOST="${REMOTE_HOST:-<OPERATOR_USER>@<PI_STATIC_LAN_IP>}"
+CANDIDATE_LIST="${CANDIDATE_LIST:-./candidate-repo-paths.txt}"
+LOCAL_VALID_GIT_REPO="${LOCAL_VALID_GIT_REPO:-<LOCAL_VALID_GIT_REPO>}"
+# Must be an absolute path (git -C changes working directory before resolving paths):
+CAPTURED_BUNDLE_PATH="${CAPTURED_BUNDLE_PATH:-<ABSOLUTE_CAPTURED_BUNDLE_PATH>}"
+
+err_file="$(mktemp)"
+trap 'rm -f -- "$err_file"' EXIT
+
+# 1. Discover genuine Git repositories on the remote host (skips confirmed non-repo
+#    .git files; fails closed on unreadable/corrupt .git dirs, SSH transport/auth,
+#    permission, ownership, I/O, or unknown Git errors; OpenSSH joins remote args and
+#    evaluates them in the remote login shell, so explicitly single-quote each path):
+while IFS= read -r repo || [ -n "$repo" ]; do
   [ -n "$repo" ] || continue
   q_repo="'$(printf '%s' "$repo" | sed "s/'/'\\\\''/g")'"
-  if ssh -n "<OPERATOR_USER>@<PI_STATIC_LAN_IP>" \
-    "git -C ${q_repo} rev-parse --is-inside-work-tree >/dev/null 2>&1"; then
-    printf 'verified repo: %s\n' "$repo"
+  : > "$err_file"
+  rc=0
+  out="$(ssh -n -o BatchMode=yes "$REMOTE_HOST" \
+    "git -C ${q_repo} rev-parse --is-inside-work-tree" 2>"$err_file")" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    case "$out" in
+      true)
+        printf 'verified repo: %s\n' "$repo"
+        ;;
+      false)
+        printf 'skipped non-worktree repo: %s\n' "$repo" >&2
+        ;;
+      *)
+        printf 'ERROR: unexpected git rev-parse stdout for %s: %s\n' "$repo" "$out" >&2
+        exit 1
+        ;;
+    esac
+  elif [ "$rc" -eq 128 ]; then
+    err_text="$(cat "$err_file")"
+    if grep -qiE '^fatal: (not a git repository|invalid gitfile format|gitfile does not point to a valid repository)' "$err_file" \
+      && ! grep -qiE 'permission denied|cannot open|unable to read|dubious ownership|input/output error|operation not permitted|stale file handle' "$err_file"; then
+      : > "$err_file"
+      probe_rc=0
+      ssh -n -o BatchMode=yes "$REMOTE_HOST" "test -d ${q_repo}/.git" 2>"$err_file" || probe_rc=$?
+      if [ "$probe_rc" -eq 0 ]; then
+        printf 'ERROR: UNREADABLE_OR_CORRUPT_GIT_DIR for %s (git rc=128 while .git directory exists): %s\n' "$repo" "$err_text" >&2
+        exit 1
+      elif [ "$probe_rc" -ne 1 ]; then
+        probe_err="$(cat "$err_file")"
+        printf 'ERROR: SSH_PROBE_FAILED (rc=%s) for %s: %s\n' "$probe_rc" "$repo" "$probe_err" >&2
+        exit "$probe_rc"
+      fi
+      printf 'skipped non-repo path: %s\n' "$repo" >&2
+    else
+      printf 'ERROR: git check failed (rc=%s) for %s: %s\n' "$rc" "$repo" "$err_text" >&2
+      exit "$rc"
+    fi
+  else
+    err_text="$(cat "$err_file")"
+    printf 'ERROR: remote git check aborted (rc=%s) for %s: %s\n' "$rc" "$repo" "$err_text" >&2
+    exit "$rc"
   fi
-done < ./candidate-repo-paths.txt
+done < "$CANDIDATE_LIST"
 
 # 2. Verify a captured git bundle strictly from inside a valid Git repository context
-#    (NEVER suppress failure with `|| true`):
-git -C "<LOCAL_VALID_GIT_REPO>" bundle verify "<CAPTURED_BUNDLE_PATH>"
+#    ($CAPTURED_BUNDLE_PATH MUST be an absolute path; NEVER suppress failure with `|| true`):
+git -C "$LOCAL_VALID_GIT_REPO" bundle verify -- "$CAPTURED_BUNDLE_PATH"
 ```
 
 ### Step-by-step bare-metal rebuild procedure

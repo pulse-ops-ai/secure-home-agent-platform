@@ -693,11 +693,11 @@ Stage A onboarding uses a strict **Two-Phase Network Policy**:
      modules** and enable **TOTP Authenticator App**. Save the **TOTP secret
      (seed / OTP URI)** in **1Password** (plus an optional secondary
      authenticator device). Home Assistant's built-in `auth_module.totp` does
-     **not** issue TOTP recovery codes; if locked out, recover as `root` on
-     `home-agent-pi` by stopping `home-assistant` and moving
-     `/var/lib/home-assistant/config/.storage/auth_module.totp` aside to reset
-     TOTP, or reset the owner password with
-     `docker exec home-assistant python3 -m homeassistant --script auth -c /config change_password <username> <new_password>`.
+     **not** issue TOTP recovery codes; if locked out, follow the full
+     root-on-Pi lockout recovery procedure in §16 (**Account lockout recovery**
+     — `hass --script auth` `change_password` → `validate` → `restart`, and
+     shared `.storage/auth_module.totp` `0700`/`0600` retention + mandatory
+     MFA re-enrollment).
 5. **Apply post-onboarding Home Assistant security hygiene:**
    - **Configure HTTP server IP banning strictly in the UI (`2026.12.4`):**
      Do **not** add an `http:` block to
@@ -1085,7 +1085,7 @@ pairing the household's existing **Home Assistant Voice Preview Edition**
    or Tailscale listeners exist on ports `10300` or `10200`:
 
    ```sh
-   ss -tlpn | grep -E ':(10200|10300)\b'
+   sudo ss -tlpn | grep -E ':(10200|10300)\b'
    # Expect strictly 127.0.0.1:10200 and 127.0.0.1:10300 (NEVER 0.0.0.0 or [::])
    ```
 
@@ -1111,40 +1111,156 @@ pairing the household's existing **Home Assistant Voice Preview Edition**
      `--update-voices` is passed (never passed), so `wyoming-piper` keeps
      `environment` strictly empty.
    - **Transition steps (after initial model + tokenizer download succeeds):**
-     1. Confirm **both** cached directories exist and are non-empty on Pi NVMe
-        (fail-closed):
+     1. Confirm **both** model and tokenizer caches are complete and resolved on
+        Pi NVMe (fail-closed; because `/var/lib/home-assistant/wyoming/whisper`
+        is `0750 root:root`, run as `root`, e.g., `sudo bash <<'EOF' ... EOF` —
+        checks directory readability, single-line strict-allowlist `refs/main`,
+        resolved `snapshots/<rev>/`, resolved non-empty `config.json`,
+        `model.bin`, `vocabulary.txt` or `vocabulary.json`, and
+        `tokenizer.json`, rejecting dangling symlinks, 0-byte files, and
+        `blobs/*.incomplete` downloads including symlinked `blobs/`):
 
-        ```sh
+        ```bash
         set -euo pipefail
-        WHISPER_DIR="/var/lib/home-assistant/wyoming/whisper"
-        for rel in "models--rhasspy--faster-whisper-tiny-int8" "hub/models--openai--whisper-tiny"; do
-          target="${WHISPER_DIR}/${rel}"
-          if [ ! -d "$target" ] || [ -z "$(ls -A "$target")" ]; then
-            echo "MISSING_WHISPER_CACHE: ${target}" >&2
-            exit 1
+        WHISPER_DIR="${WHISPER_DIR:-/var/lib/home-assistant/wyoming/whisper}"
+        if [ ! -d "$WHISPER_DIR" ] || [ ! -r "$WHISPER_DIR" ] || [ ! -x "$WHISPER_DIR" ]; then
+          echo "UNREADABLE_WHISPER_DIR: ${WHISPER_DIR} (run as root / sudo bash)" >&2
+          exit 1
+        fi
+
+        resolve_hf_snapshot() {
+          repo_dir="$1"
+          ref_file="${repo_dir}/refs/main"
+          if [ ! -f "$ref_file" ] || [ ! -s "$ref_file" ]; then
+            echo "MISSING_OR_EMPTY_REF: ${ref_file}" >&2
+            return 1
           fi
-        done
-        echo "OK: Whisper model and tokenizer caches present"
+          if [ "$(awk 'END { print NR }' "$ref_file")" -ne 1 ]; then
+            echo "MULTILINE_REF: ${ref_file}" >&2
+            return 1
+          fi
+          IFS= read -r rev < "$ref_file" || true
+          rev="${rev%$'\r'}"
+          case "$rev" in
+            ""|"."|".."|-*|*..*|*[!A-Za-z0-9._-]*)
+              echo "INVALID_REF_REVISION: ${ref_file}" >&2
+              return 1
+              ;;
+          esac
+          if [ -d "${repo_dir}/blobs" ]; then
+            incomplete="$(find "${repo_dir}/blobs/" -name '*.incomplete')"
+            if [ -n "$incomplete" ]; then
+              echo "INCOMPLETE_DOWNLOAD_BLOB: ${incomplete}" >&2
+              return 1
+            fi
+          fi
+          snap_dir="${repo_dir}/snapshots/${rev}"
+          if [ ! -d "$snap_dir" ]; then
+            echo "MISSING_SNAPSHOT_DIR: ${snap_dir}" >&2
+            return 1
+          fi
+          printf '%s\n' "$snap_dir"
+        }
+
+        require_nonempty_file() {
+          file_path="$1"
+          if [ ! -f "$file_path" ] || [ ! -s "$file_path" ]; then
+            echo "MISSING_OR_EMPTY_FILE: ${file_path}" >&2
+            return 1
+          fi
+        }
+
+        model_snap="$(resolve_hf_snapshot "${WHISPER_DIR}/models--rhasspy--faster-whisper-tiny-int8")"
+        require_nonempty_file "${model_snap}/config.json"
+        require_nonempty_file "${model_snap}/model.bin"
+        if ! (require_nonempty_file "${model_snap}/vocabulary.txt" 2>/dev/null \
+          || require_nonempty_file "${model_snap}/vocabulary.json" 2>/dev/null); then
+          echo "MISSING_OR_EMPTY_VOCABULARY: ${model_snap}/vocabulary.{txt,json}" >&2
+          exit 1
+        fi
+
+        tok_snap="$(resolve_hf_snapshot "${WHISPER_DIR}/hub/models--openai--whisper-tiny")"
+        require_nonempty_file "${tok_snap}/tokenizer.json"
+
+        echo "OK: Whisper model and tokenizer caches verified (${model_snap}, ${tok_snap})"
         ```
 
      2. Set `WYOMING_WHISPER_OFFLINE=1` in `/opt/secure-home/home-assistant/.env`
         (default `0` preserves first-time acquisition), recreate
         `wyoming-whisper`
-        (`docker compose -f /opt/secure-home/home-assistant/docker-compose.yml --profile voice-local up -d wyoming-whisper`),
-        and verify `docker inspect --format '{{.State.Health.Status}}' wyoming-whisper`
+        (`sudo docker compose -f /opt/secure-home/home-assistant/docker-compose.yml --profile voice-local up -d --no-deps wyoming-whisper`),
+        and verify `sudo docker inspect --format '{{.State.Health.Status}}' wyoming-whisper`
         reports `healthy`.
      3. **Controlled model refresh:** Temporarily set
         `WYOMING_WHISPER_OFFLINE=0`, update the model or pinned `linux/arm64`
-        digest, recreate and confirm the new model + tokenizer caches under
-        `/var/lib/home-assistant/wyoming/whisper`, then restore
-        `WYOMING_WHISPER_OFFLINE=1` and recreate.
+        digest, recreate `wyoming-whisper`, re-run the fail-closed cache check
+        above, then restore `WYOMING_WHISPER_OFFLINE=1` and recreate.
+   - **Upgrading an existing Stage A deployment (`67fa8748` → PR `#198` descriptor):**
+     1. Back up existing `/opt/secure-home/home-assistant/.env` and
+        `/opt/secure-home/home-assistant/docker-compose.yml` (`0600` in
+        root-only `0700` `/var/lib/home-assistant/backups/`; **never** overwrite
+        `.env` wholesale with `.env.example`):
+
+        ```bash
+        set -euo pipefail
+        umask 077
+        TS="$(date -u +%Y%m%dT%H%M%SZ)"
+        sudo install -m 0600 /opt/secure-home/home-assistant/.env \
+          "/var/lib/home-assistant/backups/ha-env.${TS}.bak"
+        sudo install -m 0600 /opt/secure-home/home-assistant/docker-compose.yml \
+          "/var/lib/home-assistant/backups/ha-compose.${TS}.bak"
+        ```
+
+     2. Replace `/opt/secure-home/home-assistant/docker-compose.yml` (`0644`)
+        with the checked-out `deploy/home-assistant/docker-compose.yml` and
+        confirm exact `sha256sum` parity:
+
+        ```bash
+        set -euo pipefail
+        sudo install -o root -g root -m 0644 \
+          deploy/home-assistant/docker-compose.yml \
+          /opt/secure-home/home-assistant/docker-compose.yml
+        sha256sum deploy/home-assistant/docker-compose.yml /opt/secure-home/home-assistant/docker-compose.yml
+        ```
+
+     3. Run the fail-closed Whisper cache readiness check above.
+     4. Set `WYOMING_WHISPER_OFFLINE=1` in `/opt/secure-home/home-assistant/.env`
+        and verify effective Compose rendering via
+        `sudo docker compose -f /opt/secure-home/home-assistant/docker-compose.yml --profile voice-local config`
+        (confirming `HF_HUB_OFFLINE: "1"` and `WYO_WHISPER_LOCAL_FILES_ONLY: "1"`
+        on `wyoming-whisper`, with `home-assistant` and `wyoming-piper`
+        unchanged).
+     5. Recreate `wyoming-whisper` ONLY and verify runtime env, health, logs,
+        and loopback-only listeners:
+
+        ```sh
+        sudo docker compose -f /opt/secure-home/home-assistant/docker-compose.yml \
+          --profile voice-local up -d --no-deps wyoming-whisper
+        sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' wyoming-whisper
+        # Expect: HF_HUB_OFFLINE=1, WYO_WHISPER_LOCAL_FILES_ONLY=1, HF_HOME=/data
+        sudo docker inspect --format 'Status={{.State.Status}} Health={{.State.Health.Status}} Restarts={{.RestartCount}}' wyoming-whisper
+        # Expect: Status=running Health=healthy Restarts=0
+        sudo docker logs --tail 100 wyoming-whisper
+        # Expect: Ready (zero Hugging Face / offline errors)
+        sudo ss -tlpn | grep -E ':(10200|10300)\b'
+        # Expect strictly 127.0.0.1:10200 and 127.0.0.1:10300
+        ```
+
+     6. **Explicit rollback:** Set `WYOMING_WHISPER_OFFLINE=0` (or restore the
+        backed-up `0600` `.env` and `docker-compose.yml` from
+        `/var/lib/home-assistant/backups/`), recreate `wyoming-whisper` via
+        `sudo docker compose -f /opt/secure-home/home-assistant/docker-compose.yml --profile voice-local up -d --no-deps wyoming-whisper`,
+        re-verify Whisper cache readiness and `healthy` status, and re-enable
+        `WYOMING_WHISPER_OFFLINE=1` only after verification passes.
    - **Verification boundary (honest status separation):**
      - **Static Compose validation & pinned-image source inspection:** Verified
        offline (`tests/test_home_assistant_deploy.py`, inspecting pinned
        `rhasspy/wyoming-whisper@sha256:cc2de7bc...`).
-     - **Disposable-fixture cache-layout check:** Verified offline in
-       `tests/test_home_assistant_deploy.py` (proving missing/empty model or
-       tokenizer directories fail nonzero).
+     - **Disposable-fixture cache-layout check:** Verified offline by executing
+       the exact fenced cache-check snippet above in
+       `tests/test_home_assistant_deploy.py` (covering symlinked HF caches,
+       incomplete blobs, 0-byte files, missing/empty/invalid `refs/main`,
+       missing weights/config/vocabulary/tokenizer, and dangling symlinks).
      - **Live WAN-outage cold-restart runtime verification:** **Explicitly
        UNVERIFIED** until operator-tested on `home-agent-pi` with WAN
        disconnected.
@@ -1548,12 +1664,23 @@ open SQLite WAL descriptors.** Choose one of two consistent methods:
      `sha256:<64-hex>` digest recorded in `ha-config-<TS>.manifest.json`'s
      `repo_digest` / `configured_image` (never a newer floating tag — avoids
      unexpected schema migration during disaster recovery!).
-   - Run `docker compose -f /opt/secure-home/home-assistant/docker-compose.yml up -d`
-     (adding `--profile voice-local` when restoring V1 local voice processing;
-     operator-executed only). When `--profile voice-local` starts on clean
-     storage, `wyoming-whisper` and `wyoming-piper` automatically re-download
-     model weights into `/var/lib/home-assistant/wyoming/` on first startup
-     (excluded from config backups by design).
+   - **Clean-media / replacement-hardware `--profile voice-local` offline bootstrap:**
+     Because `/var/lib/home-assistant/wyoming/` is excluded from encrypted
+     `age -e -R` config backups, clean-media recovery starts with an empty
+     Whisper/Piper cache. Initially keep **`WYOMING_WHISPER_OFFLINE=0`** in
+     `/opt/secure-home/home-assistant/.env` and launch
+     `sudo docker compose -f /opt/secure-home/home-assistant/docker-compose.yml --profile voice-local up -d`
+     (omit `--profile voice-local` for core Home Assistant only) so
+     `wyoming-whisper` acquires model weights + tokenizer and `wyoming-piper`
+     acquires its `<voice>.onnx` + `<voice>.onnx.json` files. After both
+     containers report `healthy`, run the full fail-closed Whisper cache
+     readiness check (§9.3) and confirm Piper's cached `<voice>.onnx` +
+     `<voice>.onnx.json` exist and are non-empty under
+     `/var/lib/home-assistant/wyoming/piper`; **only then** switch
+     `/opt/secure-home/home-assistant/.env` to `WYOMING_WHISPER_OFFLINE=1`,
+     recreate `wyoming-whisper`
+     (`sudo docker compose -f /opt/secure-home/home-assistant/docker-compose.yml --profile voice-local up -d --no-deps wyoming-whisper`),
+     and confirm `healthy` status to restore strict offline startup.
 5. **Re-attach any USB radio hardware (if used):**
    - Plug coordinator(s) in (confirming `ModemManager.service` is `masked`),
      check `/dev/serial/by-id/`, update the Compose `devices:` path if
@@ -1715,7 +1842,7 @@ Stage A.
 | **0. Governance gate** | Confirm `ADR-0028` accepted via the live `ADR-0021`/`ADR-0023` governance registry, narrow `deploy/` amendment + `deploy/home-assistant/` merged (PR-2), and explicit operator execution authorization granted. | Reviewed `linux/arm64` `@sha256:` digests pinned in `deploy/home-assistant/` (`home-assistant` + optional `wyoming-whisper` & `wyoming-piper`). |
 | **1. Standalone boot prep (memory cgroup)** | Install Stage A host prerequisites (`sudo apt-get install -y --no-install-recommends age zstd unattended-upgrades sqlite3 jq`) so `verify-host-readiness.sh` passes on the first run, run `sudo bash deploy/pi/prepare-host.sh --apply --memory-cgroup-only` (FAT32-safe, requires no `--lan-subnet`, touches zero users/firewall/Stage B files), and reboot cleanly. | `grep -qw memory /sys/fs/cgroup/cgroup.controllers`; `docker info --format '{{.MemoryLimit}}'` = `true`; `timedatectl` synced (`America/Chicago`). |
 | **2. Stage A host prep & Phase 1 `nftables` lock-down** | Run `sudo bash deploy/pi/prepare-host.sh --apply --stage stage-a --lan-subnet "<LAN_SUBNET_CIDR>" --ha-firewall-phase phase1` (installs `10-secure-home-table-scoped.conf`, `/etc/docker/daemon.json`, `99-secure-home.conf`, `unattended-upgrades`, and Phase 1 non-loopback `8123/tcp` drop; snapshots prior live `table inet secure_home_host`; **retains** `bluez` & `avahi-daemon`; preserves existing SSH `authorized_keys`/`sshd`/`sudo`/`tmux`; skips all Stage B `secure-home` user / `openfga` / `/run/secure-home/secrets` provisioning; arms 120s table-scoped `secure-home-remote-rollback` timer); verify second SSH session, cancel rollback timer, and create `/var/lib/home-assistant/{config,backups,wyoming/whisper,wyoming/piper}` + `/opt/secure-home/home-assistant`. | `sudo bash deploy/pi/verify-host-readiness.sh --stage stage-a --expected-ha-firewall-phase phase1 --require-onboarding-ready` (live kernel Phase 1 isolation) and `sudo bash deploy/pi/check-drift.sh --stage stage-a` (on-disk drift only) both exit `0`; separate external workstation probe confirms `:8123` is unreachable over LAN/Tailscale; zero Stage B `secure-home` user or `/run/secure-home/secrets` mount exists. |
-| **3. Stage & launch HA Container (+ optional `voice-local`)** | Stage reviewed `deploy/home-assistant/` into `/opt/secure-home/home-assistant/`, pull pinned `linux/arm64` digests, and run `docker compose -f /opt/secure-home/home-assistant/docker-compose.yml --profile voice-local up -d` (omit `--profile voice-local` if deploying core HA only). | `docker inspect` shows `Health=healthy`, `Restarts=0`, `Privileged=false`, `NetworkMode=host`, `Memory=2147483648` for HA; `wyoming-whisper` & `wyoming-piper` report `healthy` (empirically confirming pinned image entrypoint, container UID, and Python socket healthcheck compatibility against `0750` `/data` per PR-2 / `HA-O3`) with `ss -tlpn` showing ONLY `127.0.0.1:10300` and `127.0.0.1:10200` (zero LAN ports); remote LAN/Tailscale probe to `:8123` is dropped. |
+| **3. Stage & launch HA Container (+ optional `voice-local`)** | Stage reviewed `deploy/home-assistant/` into `/opt/secure-home/home-assistant/`, pull pinned `linux/arm64` digests, and run `docker compose -f /opt/secure-home/home-assistant/docker-compose.yml --profile voice-local up -d` (omit `--profile voice-local` if deploying core HA only). | `docker inspect` shows `Health=healthy`, `Restarts=0`, `Privileged=false`, `NetworkMode=host`, `Memory=2147483648` for HA; `wyoming-whisper` & `wyoming-piper` report `healthy` (empirically confirming pinned image entrypoint, container UID, and Python socket healthcheck compatibility against `0750` `/data` per PR-2 / `HA-O3`) with `sudo ss -tlpn` showing ONLY `127.0.0.1:10300` and `127.0.0.1:10200` (zero LAN ports); remote LAN/Tailscale probe to `:8123` is dropped. |
 | **4. Phase 1 Owner Onboarding** | Execute the Owner Onboarding Checklist (§14.3) **exclusively** via `ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi` → `http://127.0.0.1:8123`, storing credentials + TOTP secret (seed / OTP URI) in **1Password**. | Owner account + TOTP MFA active; UI-managed HTTP IP-ban threshold (`5`) confirmed in `.storage/http` (`pending: null`, zero `http:` YAML block); `recorder` purge & `logger: warning` set in `configuration.yaml`; SSH tunnel closed. |
 | **5. Backup #1 (post-onboarding encrypted snapshot)** | Run Cold Method A (§10.2) as `root` with `age -e -R /opt/secure-home/config/backup-age-recipients.txt` (capturing `/var/lib/home-assistant/config` ONLY, excluding `/var/lib/home-assistant/wyoming/`, writing post-encryption manifest & optional `ssh-keygen -Y sign`), copy off-host, record the trusted 5-tuple (`timestamp_utc`, `archive_filename`, `archive_sha256`, `manifest_sha256`, `repo_digest`) off-storage in **1Password**, and freeze-and-verify + test decrypt on workstation (§11 Step 3). | `PRAGMA integrity_check;` = `ok`; workstation freeze-and-verify against **1Password** digests (+ optional `ssh-keygen -Y verify`) passes; test decrypt succeeds; zero plaintext archive left on Pi; archive excludes Wyoming model weights. |
 | **6. Phase 2 steady-state `nftables`, Voice PE validation, & mandatory Backup #2** | Transition host firewall cleanly via `sudo bash deploy/pi/prepare-host.sh --apply --stage stage-a --lan-subnet "<LAN_SUBNET_CIDR>" --ha-firewall-phase phase2`, confirm second SSH session, cancel rollback timer, and verify `sudo bash deploy/pi/verify-host-readiness.sh --stage stage-a --expected-ha-firewall-phase phase2` + `sudo bash deploy/pi/check-drift.sh --stage stage-a` (if Voice PE sits on a separate UDM Pro Max IoT VLAN, apply minimum UDM Pro Max rules + narrow Phase-2-only static-IP `8123/tcp` exception per §7.2/§9.3). Pin **Settings → System → Network → Local network URL** to `http://<PI_STATIC_LAN_IP>:8123` (preferring `eth0`), adopt Voice PE via ESPHome (store Noise encryption key in **1Password**), configure Wyoming Whisper (`127.0.0.1:10300`), built-in Conversation, and Wyoming Piper (`127.0.0.1:10200`) on the local Assist pipeline, execute the physical Stage A demonstration **`"Okay Nabu, what time is it?"`** (§9.3), and immediately capture **Backup #2** (§10.2) preserving the configured Voice PE & Assist pipeline with its trusted 5-tuple recorded off-storage in **1Password**. | `verify-host-readiness.sh --stage stage-a --expected-ha-firewall-phase phase2` and `check-drift.sh --stage stage-a` exit `0`; separate operator workstation check confirms `:8123` reaches HA over LAN/Tailscale with MFA while WAN and Tailscale Funnel remain blocked; Voice PE answers **`"Okay Nabu, what time is it?"`** 100% locally with zero cloud speech; Backup #2 verified off-host against **1Password**; zero Stage B services/secrets touched. |
@@ -1733,7 +1860,7 @@ Stage A.
 - [ ] Temporary SSH tunnel closed (`Ctrl+C`).
 - [ ] **Backup #1** (`age -e -R` of `/var/lib/home-assistant/config` excluding `/var/lib/home-assistant/wyoming/`, post-encryption manifest + optional `ssh-keygen -Y sign`) captured as `root`, transferred off-host, trusted 5-tuple recorded off-storage in **1Password**, and freeze-and-verified + spot-decrypted on workstation (private key never on Pi).
 - [ ] Only after all items above pass: Phase 2 transition applied via `prepare-host.sh --apply --stage stage-a --ha-firewall-phase phase2` and verified via `verify-host-readiness.sh --stage stage-a --expected-ha-firewall-phase phase2`, `check-drift.sh --stage stage-a`, and a separate external workstation reachability check.
-- [ ] *(When `--profile voice-local` enabled for Voice PE):* `ss -tlpn` confirms `127.0.0.1:10300` and `127.0.0.1:10200` loopback-only; **Local network URL** pinned to `http://<PI_STATIC_LAN_IP>:8123` (wired `eth0`); UDM Pro Max same-VLAN (or explicit IoT-VLAN `6053/tcp` + `8123/tcp` + narrow Phase-2 host exception) verified; Voice PE adopted with ESPHome Noise encryption key saved in **1Password**; physical Stage A voice test **`"Okay Nabu, what time is it?"`** passes 100% locally with zero cloud speech.
+- [ ] *(When `--profile voice-local` enabled for Voice PE):* `sudo ss -tlpn` confirms `127.0.0.1:10300` and `127.0.0.1:10200` loopback-only; **Local network URL** pinned to `http://<PI_STATIC_LAN_IP>:8123` (wired `eth0`); UDM Pro Max same-VLAN (or explicit IoT-VLAN `6053/tcp` + `8123/tcp` + narrow Phase-2 host exception) verified; Voice PE adopted with ESPHome Noise encryption key saved in **1Password**; physical Stage A voice test **`"Okay Nabu, what time is it?"`** passes 100% locally with zero cloud speech.
 - [ ] **Backup #2** captured immediately after Voice PE validation passes, preserving the live Voice PE ESPHome integration and local Whisper/Piper Assist pipeline, with its trusted 5-tuple (`timestamp_utc`, `archive_filename`, `archive_sha256`, `manifest_sha256`, `repo_digest`) recorded off-storage in **1Password**.
 
 ### 14.4 Path 1B rollback plan (by failure domain)
@@ -1817,11 +1944,74 @@ sudo bash deploy/pi/check-drift.sh --stage stage-a
 | USB Zigbee/Z-Wave stick disconnects or fails to open | `ModemManager.service` is active or device mapped via volatile `/dev/ttyUSB0` | Confirm no cellular modem dependency, mask `ModemManager.service` (§9.2 / PR #181 `--disable-modem-manager`), switch to `/dev/serial/by-id/...`, and use a short shielded USB 2.0 extension cable. |
 | `home-assistant_v2.db` reports corruption after upgrade/rollback or crash | `SIGKILL` occurred mid-WAL-flush or image digest was downgraded without snapshot restore | Never downgrade without snapshot restore (§12.2–§12.3); confirm `stop_grace_period: 60s`, restore the verified pre-upgrade backup, and enforce `[ "$INTEGRITY" = "ok" ]`. |
 | Voice PE triggers wake word and transcribes, but speaks no audio reply | Home Assistant advertised an unreachable `100.64.x.y` Tailscale TTS URL, or Voice PE on a separate UniFi IoT VLAN cannot reach `8123/tcp` | Pin **Settings → System → Network → Local network URL** explicitly to `http://<PI_STATIC_LAN_IP>:8123` (preferring `eth0`, §9.3); if on a separate UniFi IoT VLAN, allow Voice PE → Pi `8123/tcp` in both UniFi and host `nftables` (§7.2). |
-| `ss -tlpn` shows port `10300` or `10200` bound to `0.0.0.0` or `[::]` | Compose `ports:` omitted `127.0.0.1:` loopback prefix | Stop `--profile voice-local` immediately; enforce `'127.0.0.1:10300:10300'` and `'127.0.0.1:10200:10200'` and re-verify `ss -tlpn`. |
+| `sudo ss -tlpn` shows port `10300` or `10200` bound to `0.0.0.0` or `[::]` | Compose `ports:` omitted `127.0.0.1:` loopback prefix | Stop `--profile voice-local` immediately; enforce `'127.0.0.1:10300:10300'` and `'127.0.0.1:10200:10200'` and re-verify `sudo ss -tlpn`. |
 | First `--profile voice-local` startup times out or Whisper latency feels slow on Pi 5 | One-time model weight download still in progress, or `base-int8` exceeds preferred latency | Check `docker logs wyoming-whisper wyoming-piper` and `/var/lib/home-assistant/wyoming/`; switch `WYOMING_WHISPER_MODEL=tiny-int8` (or evaluate optional future loopback swap to `rhasspy/wyoming-speech-to-phrase` per ADR-0028 §4.10). |
-| `wyoming-whisper` fails startup after setting `WYOMING_WHISPER_OFFLINE=1` | Missing `models--rhasspy--faster-whisper-tiny-int8` or `hub/models--openai--whisper-tiny` under `/var/lib/home-assistant/wyoming/whisper` (`LocalEntryNotFoundError` / `OfflineModeIsEnabled`) | Run the §9.3 fail-closed cache check; temporarily set `WYOMING_WHISPER_OFFLINE=0`, recreate `wyoming-whisper` to populate both model and tokenizer caches, re-verify both directories, then restore `WYOMING_WHISPER_OFFLINE=1`. |
+| `wyoming-whisper` fails startup after setting `WYOMING_WHISPER_OFFLINE=1` | Incomplete/dangling/missing cache under `/var/lib/home-assistant/wyoming/whisper` (`LocalEntryNotFoundError` / `OfflineModeIsEnabled`) | Run the §9.3 fail-closed Whisper cache check (`refs/main`, resolved `snapshots/<rev>/`, non-empty `config.json`/`model.bin`/`vocabulary.{txt,json}`/`tokenizer.json`, zero `.incomplete` blobs); temporarily set `WYOMING_WHISPER_OFFLINE=0`, recreate `wyoming-whisper` (`up -d --no-deps wyoming-whisper`), re-verify cache + health, then restore `WYOMING_WHISPER_OFFLINE=1`. |
 | UI shows HTTP repair issue `yaml_still_present_after_migration`, IP banning reverted after 5 minutes, or `127.0.0.1` is banned (`403`) | Stale `http:` block left in `configuration.yaml`, UI confirmation trial was not confirmed within 5 minutes, or failed logins over SSH tunnel triggered loopback ban | Remove any `http:` block from `configuration.yaml` and configure under **Settings → System → Network → HTTP server** (confirming within 5 minutes and verifying `.storage/http` per §6 Step 5); if `127.0.0.1` is banned, remove it from `/var/lib/home-assistant/config/ip_bans.yaml` as `root` and restart `home-assistant`. |
-| Owner TOTP authenticator lost or owner password forgotten | HA's built-in `auth_module.totp` does not issue recovery codes | Re-import the TOTP secret (seed / OTP URI) from **1Password**; for root-on-Pi lockout recovery, stop `home-assistant` and move `/var/lib/home-assistant/config/.storage/auth_module.totp` aside to reset TOTP, or reset the owner password with `docker exec home-assistant python3 -m homeassistant --script auth -c /config change_password <username> <new_password>`. |
+| Owner TOTP authenticator lost or owner password forgotten | HA's built-in `auth_module.totp` does not issue recovery codes | Re-import the TOTP secret (seed / OTP URI) from **1Password**; if unavailable, execute **Account lockout recovery** below (never discard `.storage/auth_module.totp` into `/tmp` and always validate + restart after `change_password`). |
+
+### Account lockout recovery (password reset & shared `.storage/auth_module.totp`)
+
+Home Assistant's built-in `auth_module.totp` does **not** issue TOTP recovery
+codes. When recovering access as `root` on `home-agent-pi`:
+
+1. **Password reset (`hass --script auth` — `2026.12.4`):**
+   Protect shell history before typing credentials (e.g., `export HISTCONTROL=ignorespace`
+   with a leading space, or prompt from tty via `read -rs`):
+
+   ```bash
+   # Run interactively as root on home-agent-pi (read password from tty to avoid shell history):
+   set -euo pipefail
+   printf 'Username: ' && read -r HA_USER
+   printf 'New password: ' && read -rs HA_NEW_PASS && printf '\n'
+
+   # 1. Update password (expect: "Password changed"; `--` protects leading-dash values):
+   sudo docker exec home-assistant python3 -m homeassistant --script auth -c /config change_password -- "$HA_USER" "$HA_NEW_PASS"
+
+   # 2. Verify updated credentials (expect: "Auth valid"):
+   sudo docker exec home-assistant python3 -m homeassistant --script auth -c /config validate -- "$HA_USER" "$HA_NEW_PASS"
+   unset HA_NEW_PASS
+
+   # 3. Restart Home Assistant, wait for healthy, verify interactive login (password + TOTP),
+   #    and update 1Password immediately:
+   sudo docker compose -f /opt/secure-home/home-assistant/docker-compose.yml restart home-assistant
+   ```
+
+2. **TOTP lockout recovery (shared `.storage/auth_module.totp` consequences, `0700`/`0600` retention, & mandatory re-enrollment):**
+   - **Shared multi-user store warning:**
+     `/var/lib/home-assistant/config/.storage/auth_module.totp` stores TOTP
+     secrets for **ALL Home Assistant users**. Moving or removing the entire
+     file disables TOTP MFA for **every user** on the instance. If multiple
+     users exist, keep the file in place (while `home-assistant` is stopped)
+     and remove **only** the locked-out user's entry with `jq` rather than
+     disabling MFA for all accounts.
+   - **Stop first & retain securely (`0700` dir, `0600` `root:root` — NEVER `/tmp`):**
+     Because `.storage/auth_module.totp` contains plaintext TOTP secrets,
+     always stop `home-assistant` first and move the original file into
+     root-only `0700` `/var/lib/home-assistant/backups/` with strict `0600`
+     (`root:root`) permissions:
+
+     ```bash
+     set -euo pipefail
+     umask 077
+     TS="$(date -u +%Y%m%dT%H%M%SZ)"
+     sudo docker compose -f /opt/secure-home/home-assistant/docker-compose.yml stop home-assistant
+     # Single-owner instance ONLY (for multi-user instances, edit in place with jq after backing up
+     # so other users' TOTP MFA remains active):
+     sudo install -o root -g root -m 0600 \
+       /var/lib/home-assistant/config/.storage/auth_module.totp \
+       "/var/lib/home-assistant/backups/auth_module.totp.${TS}.bak"
+     sudo rm -f /var/lib/home-assistant/config/.storage/auth_module.totp
+     sudo docker compose -f /opt/secure-home/home-assistant/docker-compose.yml start home-assistant
+     ```
+
+   - **Mandatory MFA re-enrollment & cleanup:** Immediately after regaining
+     access, re-enroll TOTP MFA under **Profile → Security** for the owner (and
+     every other affected user if the shared store was removed), save the new
+     TOTP secret in **1Password**, confirm interactive login requires TOTP,
+     shred/remove `/var/lib/home-assistant/backups/auth_module.totp.<TS>.bak`
+     (`sudo shred -u ...` or `sudo rm -f ...`), and capture a fresh verified
+     encrypted backup (§10.2).
 
 ---
 

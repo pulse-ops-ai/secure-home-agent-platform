@@ -1234,80 +1234,234 @@ def test_deploy_home_assistant_has_zero_adv_g46_claims_and_zero_household_identi
         )
 
 
+def _extract_whisper_cache_check_snippet(md_path: Path) -> str:
+    """Extract and dedent the documented Whisper offline cache-readiness bash snippet."""
+    text = md_path.read_text(encoding="utf-8")
+    fence_re = re.compile(r"^([ \t]*)```bash\s*\n(.*?)^\1```[ \t]*$", re.MULTILINE | re.DOTALL)
+    matches: list[str] = []
+    for match in fence_re.finditer(text):
+        indent = match.group(1)
+        body = (
+            "\n".join(
+                ln[len(indent) :] if ln.startswith(indent) else ln
+                for ln in match.group(2).splitlines()
+            )
+            + "\n"
+        )
+        if "resolve_hf_snapshot()" in body and "models--rhasspy--faster-whisper-tiny-int8" in body:
+            matches.append(body)
+    assert len(matches) == 1, f"expected 1 Whisper cache-check bash snippet in {md_path}"
+    return matches[0]
+
+
+def _seed_valid_hf_whisper_cache(
+    cache_root: Path,
+    *,
+    vocab_name: str = "vocabulary.txt",
+    model_rev: str = "1111111111111111111111111111111111111111",
+    tok_rev: str = "2222222222222222222222222222222222222222",
+) -> tuple[Path, Path]:
+    """Create a realistic Hugging Face symlinked cache tree (refs/snapshots/blobs)."""
+    model_repo = cache_root / "models--rhasspy--faster-whisper-tiny-int8"
+    tok_repo = cache_root / "hub" / "models--openai--whisper-tiny"
+
+    for repo, rev, file_payloads in (
+        (
+            model_repo,
+            model_rev,
+            {
+                "config.json": b'{"model":"tiny-int8"}\n',
+                "model.bin": b"FAKE_WEIGHTS_BYTES",
+                vocab_name: b'["hello"]\n' if vocab_name.endswith(".json") else b"hello\n",
+            },
+        ),
+        (
+            tok_repo,
+            tok_rev,
+            {
+                "tokenizer.json": b'{"version":"1.0"}\n',
+            },
+        ),
+    ):
+        (repo / "refs").mkdir(parents=True, exist_ok=True)
+        (repo / "refs" / "main").write_text(f"{rev}\n", encoding="utf-8")
+        blobs_dir = repo / "blobs"
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        snap_dir = repo / "snapshots" / rev
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        for idx, (fname, payload) in enumerate(file_payloads.items(), 1):
+            blob = blobs_dir / f"blob{idx:02d}"
+            blob.write_bytes(payload)
+            (snap_dir / fname).symlink_to(Path("..") / ".." / "blobs" / blob.name)
+
+    return model_repo, tok_repo
+
+
 def test_whisper_offline_cache_layout_verification_command(tmp_path: Path) -> None:
-    """Disposable-fixture verification of the documented Whisper offline cache check."""
-    cache_check_script = (
-        "set -euo pipefail\n"
-        'WHISPER_DIR="$1"\n'
-        'for rel in "models--rhasspy--faster-whisper-tiny-int8" \\\n'
-        '  "hub/models--openai--whisper-tiny"; do\n'
-        '  target="${WHISPER_DIR}/${rel}"\n'
-        '  if [ ! -d "$target" ] || [ -z "$(ls -A "$target")" ]; then\n'
-        '    echo "MISSING_WHISPER_CACHE: ${target}" >&2\n'
-        "    exit 1\n"
-        "  fi\n"
-        "done\n"
-        'echo "OK: Whisper model and tokenizer caches present"\n'
+    """Execute the ACTUAL documented Whisper cache-readiness snippet from README & runbook."""
+    readme_snippet = _extract_whisper_cache_check_snippet(HA_README_FILE)
+    runbook_snippet = _extract_whisper_cache_check_snippet(LIFECYCLE_RUNBOOK)
+    assert readme_snippet == runbook_snippet, (
+        "Whisper cache-readiness snippet drifted between deploy/home-assistant/README.md "
+        "and docs/operations/home-assistant-container-lifecycle.md"
     )
 
+    syntax = subprocess.run(
+        ["bash", "-n"],
+        input=readme_snippet,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, f"bash -n failed: {syntax.stderr}"
+
     def _run_check(cache_dir: Path) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["WHISPER_DIR"] = str(cache_dir)
         return subprocess.run(
-            ["bash", "-c", cache_check_script, "--", str(cache_dir)],
+            ["bash", "-c", readme_snippet],
+            env=env,
             capture_output=True,
             text=True,
             check=False,
         )
 
-    # 1. Empty directory fails closed
-    empty_dir = tmp_path / "whisper-empty"
-    empty_dir.mkdir()
-    res_empty = _run_check(empty_dir)
-    assert res_empty.returncode == 1
-    assert "models--rhasspy--faster-whisper-tiny-int8" in res_empty.stderr
+    # 1. Valid HF symlinked cache (vocabulary.txt and vocabulary.json variants) -> exit 0
+    for vocab_name in ("vocabulary.txt", "vocabulary.json"):
+        ok_root = tmp_path / f"valid-{vocab_name}"
+        _seed_valid_hf_whisper_cache(ok_root, vocab_name=vocab_name)
+        res_ok = _run_check(ok_root)
+        assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+        assert "OK: Whisper model and tokenizer caches verified" in res_ok.stdout
 
-    # 2. Model present without tokenizer fails closed
-    model_only = tmp_path / "whisper-model-only"
-    model_snap = model_only / "models--rhasspy--faster-whisper-tiny-int8" / "snapshots" / "rev1"
-    model_snap.mkdir(parents=True)
-    (model_snap / "model.bin").write_bytes(b"fixture")
-    res_model_only = _run_check(model_only)
-    assert res_model_only.returncode == 1
-    assert "hub/models--openai--whisper-tiny" in res_model_only.stderr
+    # 2. Empty cache root & unreadable WHISPER_DIR (000) -> fail closed
+    empty_root = tmp_path / "empty-root"
+    empty_root.mkdir()
+    assert _run_check(empty_root).returncode != 0
 
-    # 3. Tokenizer present without model fails closed
-    tok_only = tmp_path / "whisper-tok-only"
-    (tok_only / "hub" / "models--openai--whisper-tiny" / "snapshots" / "rev1").mkdir(parents=True)
-    (
-        tok_only / "hub" / "models--openai--whisper-tiny" / "snapshots" / "rev1" / "tokenizer.json"
-    ).write_text("{}", encoding="utf-8")
-    res_tok_only = _run_check(tok_only)
-    assert res_tok_only.returncode == 1
-    assert "models--rhasspy--faster-whisper-tiny-int8" in res_tok_only.stderr
+    if os.geteuid() != 0:
+        unreadable_root = tmp_path / "unreadable-whisper-dir"
+        _seed_valid_hf_whisper_cache(unreadable_root)
+        unreadable_root.chmod(0o000)
+        try:
+            res_unr = _run_check(unreadable_root)
+            assert res_unr.returncode != 0
+            assert "UNREADABLE_WHISPER_DIR" in res_unr.stderr
+        finally:
+            unreadable_root.chmod(0o755)
 
-    # 4. Empty tokenizer directory fails closed
-    empty_tok = tmp_path / "whisper-empty-tok"
-    (empty_tok / "models--rhasspy--faster-whisper-tiny-int8").mkdir(parents=True)
-    (empty_tok / "models--rhasspy--faster-whisper-tiny-int8" / "refs").mkdir()
-    (empty_tok / "hub" / "models--openai--whisper-tiny").mkdir(parents=True)
-    res_empty_tok = _run_check(empty_tok)
-    assert res_empty_tok.returncode == 1
-    assert "hub/models--openai--whisper-tiny" in res_empty_tok.stderr
+    # 3. Incomplete downloads: blobs/*.incomplete (model, tokenizer, AND symlinked blobs/) + 0-byte
+    for side in ("model", "tokenizer"):
+        inc_root = tmp_path / f"incomplete-{side}"
+        m_repo, t_repo = _seed_valid_hf_whisper_cache(inc_root)
+        target_repo = m_repo if side == "model" else t_repo
+        (target_repo / "blobs" / "deadbeef.incomplete").write_bytes(b"partial")
+        res_inc = _run_check(inc_root)
+        assert res_inc.returncode != 0, f"expected failure for {side} incomplete blob"
+        assert "INCOMPLETE_DOWNLOAD_BLOB" in res_inc.stderr
 
-    # 5. Both model AND tokenizer populated passes cleanly
-    both_ok = tmp_path / "whisper-both-ok"
-    (both_ok / "models--rhasspy--faster-whisper-tiny-int8" / "snapshots" / "rev1").mkdir(
-        parents=True
+    sym_blobs_root = tmp_path / "symlinked-blobs-incomplete"
+    sym_m_repo, _ = _seed_valid_hf_whisper_cache(sym_blobs_root)
+    external_blobs = tmp_path / "external-blobs-store"
+    shutil.move(str(sym_m_repo / "blobs"), str(external_blobs))
+    (sym_m_repo / "blobs").symlink_to(external_blobs)
+    (external_blobs / "partial.incomplete").write_bytes(b"partial")
+    res_sym_blobs = _run_check(sym_blobs_root)
+    assert res_sym_blobs.returncode != 0
+    assert "INCOMPLETE_DOWNLOAD_BLOB" in res_sym_blobs.stderr
+
+    for label, rel_target in (
+        (
+            "zero-byte-model-bin",
+            "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/model.bin",
+        ),
+        (
+            "zero-byte-tokenizer",
+            "hub/models--openai--whisper-tiny/snapshots/rev/tokenizer.json",
+        ),
+    ):
+        z_root = tmp_path / label
+        _seed_valid_hf_whisper_cache(z_root, model_rev="rev", tok_rev="rev")
+        resolved_blob = (z_root / rel_target).resolve()
+        resolved_blob.write_bytes(b"")
+        res_zero = _run_check(z_root)
+        assert res_zero.returncode != 0, f"expected failure for {label}"
+        assert "MISSING_OR_EMPTY_FILE" in res_zero.stderr
+
+    # 4. Empty refs/, missing refs/main, empty refs/main, multiline, embedded CR, glob chars,
+    #    path traversal, and refs/main pointing to nonexistent snapshots/<rev>
+    ref_cases: tuple[tuple[str, Callable[[Path], Any]], ...] = (
+        ("empty-refs-dir", lambda m: (m / "refs" / "main").unlink()),
+        ("empty-refs-main", lambda m: (m / "refs" / "main").write_text("", encoding="utf-8")),
+        (
+            "multiline-refs-main-no-trailing-nl",
+            lambda m: (m / "refs" / "main").write_text("rev1\nrev2", encoding="utf-8"),
+        ),
+        (
+            "embedded-cr-refs-main",
+            lambda m: (m / "refs" / "main").write_bytes(b"a\rb\n"),
+        ),
+        (
+            "glob-star-refs-main",
+            lambda m: (m / "refs" / "main").write_text("rev*\n", encoding="utf-8"),
+        ),
+        (
+            "glob-qmark-refs-main",
+            lambda m: (m / "refs" / "main").write_text("rev?\n", encoding="utf-8"),
+        ),
+        (
+            "glob-bracket-refs-main",
+            lambda m: (m / "refs" / "main").write_text("rev[a]\n", encoding="utf-8"),
+        ),
+        (
+            "path-traversal-refs-main",
+            lambda m: (m / "refs" / "main").write_text("../escape\n", encoding="utf-8"),
+        ),
+        (
+            "missing-snapshot-target",
+            lambda m: (m / "refs" / "main").write_text("nonexistentrev\n", encoding="utf-8"),
+        ),
     )
-    (
-        both_ok / "models--rhasspy--faster-whisper-tiny-int8" / "snapshots" / "rev1" / "model.bin"
-    ).write_bytes(b"fixture")
-    (both_ok / "hub" / "models--openai--whisper-tiny" / "snapshots" / "rev1").mkdir(parents=True)
-    (
-        both_ok / "hub" / "models--openai--whisper-tiny" / "snapshots" / "rev1" / "tokenizer.json"
-    ).write_text("{}", encoding="utf-8")
-    res_both = _run_check(both_ok)
-    assert res_both.returncode == 0, res_both.stderr
-    assert "OK: Whisper model and tokenizer caches present" in res_both.stdout
+    for case_name, mutator in ref_cases:
+        ref_root = tmp_path / case_name
+        m_repo, _ = _seed_valid_hf_whisper_cache(ref_root)
+        mutator(m_repo)
+        res_ref = _run_check(ref_root)
+        assert res_ref.returncode != 0, f"expected failure for {case_name}"
+
+    # 5. Missing weights, missing config.json, missing vocabulary.*, missing tokenizer.json
+    for missing_case, rel_unlink in (
+        ("missing-model-bin", "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/model.bin"),
+        ("missing-config", "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/config.json"),
+        (
+            "missing-vocab",
+            "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/vocabulary.txt",
+        ),
+        ("missing-tokenizer", "hub/models--openai--whisper-tiny/snapshots/rev/tokenizer.json"),
+    ):
+        miss_root = tmp_path / missing_case
+        _seed_valid_hf_whisper_cache(miss_root, model_rev="rev", tok_rev="rev")
+        (miss_root / rel_unlink).unlink()
+        res_miss = _run_check(miss_root)
+        assert res_miss.returncode != 0, f"expected failure for {missing_case}"
+
+    # 6. Dangling symlinks on model.bin, config.json, vocabulary.txt, and tokenizer.json
+    for dangle_case, rel_link in (
+        ("dangling-model-bin", "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/model.bin"),
+        ("dangling-config", "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/config.json"),
+        (
+            "dangling-vocab",
+            "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/vocabulary.txt",
+        ),
+        ("dangling-tokenizer", "hub/models--openai--whisper-tiny/snapshots/rev/tokenizer.json"),
+    ):
+        d_root = tmp_path / dangle_case
+        _seed_valid_hf_whisper_cache(d_root, model_rev="rev", tok_rev="rev")
+        blob_target = (d_root / rel_link).resolve()
+        blob_target.unlink()
+        assert (d_root / rel_link).is_symlink()
+        res_d = _run_check(d_root)
+        assert res_d.returncode != 0, f"expected failure for {dangle_case}"
 
 
 def test_lifecycle_runbook_reference_compose_has_no_breaking_required_var_interpolation() -> None:
