@@ -695,9 +695,9 @@ Stage A onboarding uses a strict **Two-Phase Network Policy**:
      authenticator device). Home Assistant's built-in `auth_module.totp` does
      **not** issue TOTP recovery codes; if locked out, follow the full
      root-on-Pi lockout recovery procedure in §16 (**Account lockout recovery**
-     — `hass --script auth` `change_password` → `validate` → `restart`, and
-     shared `.storage/auth_module.totp` `0700`/`0600` retention + mandatory
-     MFA re-enrollment).
+     — interactive in-container `homeassistant.scripts.auth.run` password reset
+     + validation + `restart`, and shared `.storage/auth_module.totp`
+     `0700`/`0600` retention + mandatory MFA re-enrollment).
 5. **Apply post-onboarding Home Assistant security hygiene:**
    - **Configure HTTP server IP banning strictly in the UI (`2026.12.4`):**
      Do **not** add an `http:` block to
@@ -1135,7 +1135,11 @@ pairing the household's existing **Home Assistant Voice Preview Edition**
             echo "MISSING_OR_EMPTY_REF: ${ref_file}" >&2
             return 1
           fi
-          if [ "$(awk 'END { print NR }' "$ref_file")" -ne 1 ]; then
+          if ! line_count="$(awk 'END { print NR }' "$ref_file")"; then
+            echo "REF_READ_FAILED: ${ref_file}" >&2
+            return 1
+          fi
+          if [ "$line_count" -ne 1 ]; then
             echo "MULTILINE_REF: ${ref_file}" >&2
             return 1
           fi
@@ -1148,7 +1152,10 @@ pairing the household's existing **Home Assistant Voice Preview Edition**
               ;;
           esac
           if [ -d "${repo_dir}/blobs" ]; then
-            incomplete="$(find "${repo_dir}/blobs/" -name '*.incomplete')"
+            if ! incomplete="$(find "${repo_dir}/blobs/" -name '*.incomplete')"; then
+              echo "BLOBS_SCAN_FAILED: ${repo_dir}/blobs" >&2
+              return 1
+            fi
             if [ -n "$incomplete" ]; then
               echo "INCOMPLETE_DOWNLOAD_BLOB: ${incomplete}" >&2
               return 1
@@ -1213,14 +1220,22 @@ pairing the household's existing **Home Assistant Voice Preview Edition**
 
      2. Replace `/opt/secure-home/home-assistant/docker-compose.yml` (`0644`)
         with the checked-out `deploy/home-assistant/docker-compose.yml` and
-        confirm exact `sha256sum` parity:
+        verify exact `sha256sum` parity (using `sudo sha256sum` to traverse
+        `0750 root:root` `/opt/secure-home/home-assistant` and failing closed
+        on mismatch):
 
         ```bash
         set -euo pipefail
-        sudo install -o root -g root -m 0644 \
-          deploy/home-assistant/docker-compose.yml \
-          /opt/secure-home/home-assistant/docker-compose.yml
-        sha256sum deploy/home-assistant/docker-compose.yml /opt/secure-home/home-assistant/docker-compose.yml
+        SRC_COMPOSE="${SRC_COMPOSE:-deploy/home-assistant/docker-compose.yml}"
+        DST_COMPOSE="${DST_COMPOSE:-/opt/secure-home/home-assistant/docker-compose.yml}"
+        sudo install -o root -g root -m 0644 "$SRC_COMPOSE" "$DST_COMPOSE"
+        src_sha="$(sha256sum "$SRC_COMPOSE" | awk '{print $1}')"
+        dst_sha="$(sudo sha256sum "$DST_COMPOSE" | awk '{print $1}')"
+        if [ -z "$src_sha" ] || [ "$src_sha" != "$dst_sha" ]; then
+          echo "COMPOSE_SHA256_MISMATCH: src=${src_sha} dst=${dst_sha}" >&2
+          exit 1
+        fi
+        printf 'OK: docker-compose.yml sha256 verified (%s)\n' "$dst_sha"
         ```
 
      3. Run the fail-closed Whisper cache readiness check above.
@@ -1948,34 +1963,71 @@ sudo bash deploy/pi/check-drift.sh --stage stage-a
 | First `--profile voice-local` startup times out or Whisper latency feels slow on Pi 5 | One-time model weight download still in progress, or `base-int8` exceeds preferred latency | Check `docker logs wyoming-whisper wyoming-piper` and `/var/lib/home-assistant/wyoming/`; switch `WYOMING_WHISPER_MODEL=tiny-int8` (or evaluate optional future loopback swap to `rhasspy/wyoming-speech-to-phrase` per ADR-0028 §4.10). |
 | `wyoming-whisper` fails startup after setting `WYOMING_WHISPER_OFFLINE=1` | Incomplete/dangling/missing cache under `/var/lib/home-assistant/wyoming/whisper` (`LocalEntryNotFoundError` / `OfflineModeIsEnabled`) | Run the §9.3 fail-closed Whisper cache check (`refs/main`, resolved `snapshots/<rev>/`, non-empty `config.json`/`model.bin`/`vocabulary.{txt,json}`/`tokenizer.json`, zero `.incomplete` blobs); temporarily set `WYOMING_WHISPER_OFFLINE=0`, recreate `wyoming-whisper` (`up -d --no-deps wyoming-whisper`), re-verify cache + health, then restore `WYOMING_WHISPER_OFFLINE=1`. |
 | UI shows HTTP repair issue `yaml_still_present_after_migration`, IP banning reverted after 5 minutes, or `127.0.0.1` is banned (`403`) | Stale `http:` block left in `configuration.yaml`, UI confirmation trial was not confirmed within 5 minutes, or failed logins over SSH tunnel triggered loopback ban | Remove any `http:` block from `configuration.yaml` and configure under **Settings → System → Network → HTTP server** (confirming within 5 minutes and verifying `.storage/http` per §6 Step 5); if `127.0.0.1` is banned, remove it from `/var/lib/home-assistant/config/ip_bans.yaml` as `root` and restart `home-assistant`. |
-| Owner TOTP authenticator lost or owner password forgotten | HA's built-in `auth_module.totp` does not issue recovery codes | Re-import the TOTP secret (seed / OTP URI) from **1Password**; if unavailable, execute **Account lockout recovery** below (never discard `.storage/auth_module.totp` into `/tmp` and always validate + restart after `change_password`). |
+| Owner TOTP authenticator lost or owner password forgotten | HA's built-in `auth_module.totp` does not issue recovery codes | Re-import the TOTP secret (seed / OTP URI) from **1Password**; if unavailable, execute **Account lockout recovery** below (prompt interactively inside the container via `homeassistant.scripts.auth.run` — never pass plaintext passwords in `sudo docker exec` argv or `--script auth ... --` — and never discard `.storage/auth_module.totp` into `/tmp`). |
 
 ### Account lockout recovery (password reset & shared `.storage/auth_module.totp`)
 
 Home Assistant's built-in `auth_module.totp` does **not** issue TOTP recovery
 codes. When recovering access as `root` on `home-agent-pi`:
 
-1. **Password reset (`hass --script auth` — `2026.12.4`):**
-   Protect shell history before typing credentials (e.g., `export HISTCONTROL=ignorespace`
-   with a leading space, or prompt from tty via `read -rs`):
+1. **Password reset (interactive in-container `homeassistant.scripts.auth.run` — `2026.12.4`):**
+   Do **not** pass plaintext passwords in host `sudo docker exec` CLI arguments
+   (which exposes credentials in `sudo` audit logs and Docker CLI argv), and do
+   **not** pass `--` to `python3 -m homeassistant --script auth` (HA
+   `2026.12.4`'s outer `nargs=argparse.REMAINDER` parser rejects `--` with exit
+   `2` and prints the password to stderr, while `auth.py` prints `"User not
+   found"` / `"Auth invalid"` while exiting `0`). Prompt interactively inside
+   the container with fixed non-secret inline code, invoke
+   `homeassistant.scripts.auth.run(...)` directly with `--`, confirm both
+   `"Password changed"` and `"Auth valid"` fail-closed, then restart
+   `home-assistant`:
 
    ```bash
-   # Run interactively as root on home-agent-pi (read password from tty to avoid shell history):
+   # Run interactively on home-agent-pi (credentials stay strictly inside the container TTY —
+   # never in host sudo audit logs, Docker CLI argv, /proc/<pid>/cmdline, or shell history):
    set -euo pipefail
-   printf 'Username: ' && read -r HA_USER
-   printf 'New password: ' && read -rs HA_NEW_PASS && printf '\n'
+   sudo docker exec -it home-assistant python3 -c '
+   import contextlib, getpass, io, sys
+   from homeassistant.scripts import auth
 
-   # 1. Update password (expect: "Password changed"; `--` protects leading-dash values):
-   sudo docker exec home-assistant python3 -m homeassistant --script auth -c /config change_password -- "$HA_USER" "$HA_NEW_PASS"
+   user = input("Username: ").strip()
+   pw = getpass.getpass("New password: ")
+   confirm = getpass.getpass("Confirm new password: ")
+   if not user or not pw:
+       sys.exit("Username and password must be non-empty")
+   if pw != confirm:
+       sys.exit("Password confirmation mismatch")
 
-   # 2. Verify updated credentials (expect: "Auth valid"):
-   sudo docker exec home-assistant python3 -m homeassistant --script auth -c /config validate -- "$HA_USER" "$HA_NEW_PASS"
-   unset HA_NEW_PASS
+   def redact(text: str) -> str:
+       return text.replace(pw, "[REDACTED]") if pw else text
 
-   # 3. Restart Home Assistant, wait for healthy, verify interactive login (password + TOTP),
-   #    and update 1Password immediately:
+   def invoke(args: list[str], expected: str, forbidden: str) -> None:
+       out_buf, err_buf = io.StringIO(), io.StringIO()
+       try:
+           with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+               auth.run(args)
+       except SystemExit as exc:
+           if exc.code not in (None, 0):
+               code_str = redact(str(exc.code))
+               detail = redact((err_buf.getvalue() or out_buf.getvalue() or str(exc.code)).strip())
+               sys.exit(f"auth {args[2]} failed (exit {code_str}): {detail}")
+       except Exception as exc:
+           detail = redact(str(exc))
+           sys.exit(f"auth {args[2]} raised {type(exc).__name__}: {detail}")
+       lines = [ln.strip() for ln in out_buf.getvalue().splitlines() if ln.strip()]
+       if forbidden in lines or expected not in lines:
+           detail = redact((out_buf.getvalue() + "\n" + err_buf.getvalue()).strip())
+           sys.exit(f"auth {args[2]} did not confirm {expected!r}: {detail}")
+
+   invoke(["-c", "/config", "change_password", "--", user, pw], "Password changed", "User not found")
+   invoke(["-c", "/config", "validate", "--", user, pw], "Auth valid", "Auth invalid")
+   print("OK: Password changed and validated")
+   '
    sudo docker compose -f /opt/secure-home/home-assistant/docker-compose.yml restart home-assistant
    ```
+
+   Wait for `home-assistant` to report `healthy`, verify interactive login
+   (password + TOTP), and update **1Password** immediately.
 
 2. **TOTP lockout recovery (shared `.storage/auth_module.totp` consequences, `0700`/`0600` retention, & mandatory re-enrollment):**
    - **Shared multi-user store warning:**

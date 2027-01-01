@@ -331,18 +331,20 @@ host over SSH prior to clean-media rebuilds, follow four fail-closed rules:
    Capture stdout, stderr, and exit code separately from
    `git -C ${q_repo} rev-parse --is-inside-work-tree`. Accept strictly stdout
    `"true"` on `rc=0` (cleanly skipping `"false"` bare repos), skip `rc=128`
-   **only** when line-anchored stderr confirms a non-repository path or
-   non-repository gitfile (`^fatal: (not a git repository|invalid gitfile format|gitfile does not point to a valid repository)`)
-   without permission, ownership, or I/O errors (`permission denied`,
-   `cannot open`, `unable to read`, `dubious ownership`, `input/output error`,
-   `operation not permitted`, `stale file handle`) **AND** a remote
-   `test -d ${q_repo}/.git` probe confirms no `.git` directory exists (so
-   unreadable/corrupt `.git` directories such as `chmod 000 .git` or
-   `chmod 000 .git/HEAD` that Git reports as `fatal: not a git repository`
-   abort nonzero rather than silently skipping!), and **abort nonzero
-   immediately** on SSH transport / auth failures (`rc=255`), permission /
-   ownership / I/O errors, missing `git` (`rc=127`), or unexpected stdout/Git
-   errors.
+   **only** when line-anchored stderr matches strictly
+   `^fatal: (not a git repository|invalid gitfile format)` without permission,
+   ownership, or I/O errors (`permission denied`, `cannot open`,
+   `unable to read`, `dubious ownership`, `input/output error`,
+   `operation not permitted`, `stale file handle`) **AND** a remote `.git`
+   classification probe confirms exact correspondence (`ABSENT` paired with
+   `not a git repository`, or readable non-symlink `NON_GITDIR_FILE` whose
+   first line does not start with `gitdir:` — such as an empty `uv` cache
+   `.git` marker — paired with `invalid gitfile format`). Any `.git` directory
+   (`DIR`), linked worktree `gitdir:` file (`GITDIR_FILE`, including broken or
+   unreadable worktree admin dirs / `HEAD`), symlink (`SYMLINK`), unreadable
+   file (`UNREADABLE_FILE`), probe/stderr mismatch, SSH transport / auth
+   failure (`rc=255`), permission / ownership / I/O error, missing `git`
+   (`rc=127`), or unexpected stdout/Git error **aborts nonzero immediately**.
 3. **Run `git bundle verify` from a valid Git repository context** using an
    **absolute** `$CAPTURED_BUNDLE_PATH`
    (`git -C "$LOCAL_VALID_GIT_REPO" bundle verify -- "$CAPTURED_BUNDLE_PATH"`,
@@ -365,10 +367,12 @@ CAPTURED_BUNDLE_PATH="${CAPTURED_BUNDLE_PATH:-<ABSOLUTE_CAPTURED_BUNDLE_PATH>}"
 err_file="$(mktemp)"
 trap 'rm -f -- "$err_file"' EXIT
 
-# 1. Discover genuine Git repositories on the remote host (skips confirmed non-repo
-#    .git files; fails closed on unreadable/corrupt .git dirs, SSH transport/auth,
-#    permission, ownership, I/O, or unknown Git errors; OpenSSH joins remote args and
-#    evaluates them in the remote login shell, so explicitly single-quote each path):
+# 1. Discover genuine Git repositories on the remote host (skips only confirmed plain
+#    non-repo dirs and readable non-gitdir .git markers like empty uv cache files; fails
+#    closed on unreadable/corrupt .git dirs, inaccessible/dangling linked worktree gitdir
+#    files, .git symlinks, SSH transport/auth, permission, ownership, I/O, or unknown Git
+#    errors; OpenSSH joins remote args and evaluates them in the remote login shell, so
+#    explicitly single-quote each path):
 while IFS= read -r repo || [ -n "$repo" ]; do
   [ -n "$repo" ] || continue
   q_repo="'$(printf '%s' "$repo" | sed "s/'/'\\\\''/g")'"
@@ -391,20 +395,37 @@ while IFS= read -r repo || [ -n "$repo" ]; do
     esac
   elif [ "$rc" -eq 128 ]; then
     err_text="$(cat "$err_file")"
-    if grep -qiE '^fatal: (not a git repository|invalid gitfile format|gitfile does not point to a valid repository)' "$err_file" \
+    git_err_kind=""
+    if grep -qiE '^fatal: not a git repository' "$err_file"; then
+      git_err_kind="not_a_repo"
+    elif grep -qiE '^fatal: invalid gitfile format' "$err_file"; then
+      git_err_kind="invalid_gitfile"
+    fi
+    if [ -n "$git_err_kind" ] \
       && ! grep -qiE 'permission denied|cannot open|unable to read|dubious ownership|input/output error|operation not permitted|stale file handle' "$err_file"; then
       : > "$err_file"
       probe_rc=0
-      ssh -n -o BatchMode=yes "$REMOTE_HOST" "test -d ${q_repo}/.git" 2>"$err_file" || probe_rc=$?
-      if [ "$probe_rc" -eq 0 ]; then
-        printf 'ERROR: UNREADABLE_OR_CORRUPT_GIT_DIR for %s (git rc=128 while .git directory exists): %s\n' "$repo" "$err_text" >&2
-        exit 1
-      elif [ "$probe_rc" -ne 1 ]; then
+      probe_cmd="p=${q_repo}/.git; if [ -L \"\$p\" ]; then printf 'SYMLINK\\n'; elif [ -d \"\$p\" ]; then printf 'DIR\\n'; elif [ -f \"\$p\" ]; then if [ ! -r \"\$p\" ]; then printf 'UNREADABLE_FILE\\n'; elif ! first_line=\$(head -n 1 \"\$p\"); then printf 'READ_ERROR\\n'; elif printf '%s\\n' \"\$first_line\" | grep -qiE '^[[:space:]]*gitdir:'; then printf 'GITDIR_FILE\\n'; else printf 'NON_GITDIR_FILE\\n'; fi; elif [ -e \"\$p\" ]; then printf 'OTHER\\n'; else printf 'ABSENT\\n'; fi"
+      probe_out="$(ssh -n -o BatchMode=yes "$REMOTE_HOST" "$probe_cmd" 2>"$err_file")" || probe_rc=$?
+      if [ "$probe_rc" -ne 0 ]; then
         probe_err="$(cat "$err_file")"
         printf 'ERROR: SSH_PROBE_FAILED (rc=%s) for %s: %s\n' "$probe_rc" "$repo" "$probe_err" >&2
         exit "$probe_rc"
       fi
-      printf 'skipped non-repo path: %s\n' "$repo" >&2
+      if [ "$probe_out" = "ABSENT" ] && [ "$git_err_kind" = "not_a_repo" ]; then
+        printf 'skipped non-repo path: %s\n' "$repo" >&2
+      elif [ "$probe_out" = "NON_GITDIR_FILE" ] && [ "$git_err_kind" = "invalid_gitfile" ]; then
+        printf 'skipped non-repo .git marker file: %s\n' "$repo" >&2
+      elif [ "$probe_out" = "DIR" ]; then
+        printf 'ERROR: UNREADABLE_OR_CORRUPT_GIT_DIR (probe=%s) for %s: %s\n' "$probe_out" "$repo" "$err_text" >&2
+        exit 1
+      elif [ "$probe_out" = "GITDIR_FILE" ]; then
+        printf 'ERROR: INACCESSIBLE_OR_AMBIGUOUS_LINKED_WORKTREE (probe=%s) for %s: %s\n' "$probe_out" "$repo" "$err_text" >&2
+        exit 1
+      else
+        printf 'ERROR: INACCESSIBLE_OR_AMBIGUOUS_GIT_ENTRY (probe=%s, git_err=%s) for %s: %s\n' "$probe_out" "$git_err_kind" "$repo" "$err_text" >&2
+        exit 1
+      fi
     else
       printf 'ERROR: git check failed (rc=%s) for %s: %s\n' "$rc" "$repo" "$err_text" >&2
       exit "$rc"

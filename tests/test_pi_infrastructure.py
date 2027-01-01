@@ -6276,25 +6276,43 @@ def test_pi_recovery_ssh_preservation_snippet_fail_closed(tmp_path: Path) -> Non
     )
 
     # Seed real remote filesystem targets for the faithful OpenSSH `sh -c "$joined"` stub:
-    # 1. Plain valid Git worktree
+    # 1. Plain valid Git worktree + valid real linked Git worktree (`git worktree add`)
     remote_worktree = tmp_path / "remote-worktree"
     remote_worktree.mkdir()
     subprocess.run(["git", "init", "-q", str(remote_worktree)], env=git_env, check=True)
+
+    remote_linked_wt = tmp_path / "remote-linked-worktree"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(valid_repo),
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-ok",
+            str(remote_linked_wt),
+        ],
+        env=git_env,
+        check=True,
+    )
 
     # 2. Bare Git repository (`rev-parse --is-inside-work-tree` returns rc=0, stdout="false")
     remote_bare = tmp_path / "remote-bare.git"
     subprocess.run(["git", "init", "--bare", "-q", str(remote_bare)], env=git_env, check=True)
 
-    # 3. Confirmed non-repo paths: plain dir ("not a git repository"), empty .git uv-cache marker
-    #    ("invalid gitfile format"), and dangling gitdir .git file ("gitfile does not point...")
+    # 3. Confirmed non-repo paths allowed to skip: plain dir ("not a git repository") and
+    #    confirmed 0-byte uv cache .git marker ("invalid gitfile format", NON_GITDIR_FILE).
+    #    A broken/dangling `gitdir:` file MUST NOT be skipped — tested as a negative case below!
     remote_plain_nonrepo = tmp_path / "plain-nonrepo"
     remote_plain_nonrepo.mkdir()
     remote_empty_gitfile = tmp_path / "uv-cache-empty-gitfile"
     remote_empty_gitfile.mkdir()
     (remote_empty_gitfile / ".git").write_text("", encoding="utf-8")
-    remote_dummy_gitfile = tmp_path / "uv-cache-dummy"
-    remote_dummy_gitfile.mkdir()
-    (remote_dummy_gitfile / ".git").write_text("gitdir: /nonexistent/invalid\n", encoding="utf-8")
+    remote_dangling_gitdir = tmp_path / "broken-linked-worktree-gitfile"
+    remote_dangling_gitdir.mkdir()
+    (remote_dangling_gitdir / ".git").write_text("gitdir: /nonexistent/invalid\n", encoding="utf-8")
 
     # 4. Hostile repo path with spaces, single quote, `$(...)`, and `;` (relative sentinel
     #    names without `/` so the directory name is a valid single POSIX path component!)
@@ -6374,14 +6392,15 @@ def test_pi_recovery_ssh_preservation_snippet_fail_closed(tmp_path: Path) -> Non
         assert leaked == [], f"leaked temp files in TMPDIR: {leaked}"
         return proc
 
-    # Cases 1-4 together: valid worktree, bare repo, confirmed non-repo variants, and hostile path
+    # Cases 1-4 together: valid plain worktree, valid real linked worktree, bare repo,
+    # confirmed non-repo dir + 0-byte uv cache marker, and hostile path
     res_ok = _run_snippet(
         [
             str(remote_worktree),
+            str(remote_linked_wt),
             str(remote_bare),
             str(remote_plain_nonrepo),
             str(remote_empty_gitfile),
-            str(remote_dummy_gitfile),
             str(remote_hostile),
         ]
     )
@@ -6389,6 +6408,7 @@ def test_pi_recovery_ssh_preservation_snippet_fail_closed(tmp_path: Path) -> Non
     verified_lines = [ln for ln in res_ok.stdout.splitlines() if ln.startswith("verified repo: ")]
     assert verified_lines == [
         f"verified repo: {remote_worktree}",
+        f"verified repo: {remote_linked_wt}",
         f"verified repo: {remote_hostile}",
     ]
     assert not inject_sentinel_1.exists(), "command injection via $() occurred!"
@@ -6515,11 +6535,102 @@ def test_pi_recovery_ssh_preservation_snippet_fail_closed(tmp_path: Path) -> Non
         finally:
             head_file.chmod(0o644)
 
-    # F2-S1 SSH transport failure (rc=255) specifically during the `test -d .../.git` probe
+        # Defect 2: real linked Git worktrees whose admin dir or admin HEAD is chmod 000
+        # MUST fail closed (never silently skipped as a non-repo gitfile!)
+        wt_unreadable_dir = tmp_path / "wt-unreadable-admin-dir"
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(valid_repo),
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-bad-dir",
+                str(wt_unreadable_dir),
+            ],
+            env=git_env,
+            check=True,
+        )
+        wt_admin_dir = Path(
+            (wt_unreadable_dir / ".git").read_text(encoding="utf-8").split(":", 1)[1].strip()
+        )
+        wt_admin_dir.chmod(0o000)
+        try:
+            res_wtd = _run_snippet([str(wt_unreadable_dir), str(remote_worktree)])
+            assert res_wtd.returncode != 0, res_wtd.stdout + res_wtd.stderr
+            assert f"verified repo: {remote_worktree}" not in res_wtd.stdout
+        finally:
+            wt_admin_dir.chmod(0o755)
+
+        wt_unreadable_head = tmp_path / "wt-unreadable-admin-head"
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(valid_repo),
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-bad-head",
+                str(wt_unreadable_head),
+            ],
+            env=git_env,
+            check=True,
+        )
+        wt_head_file = (
+            Path((wt_unreadable_head / ".git").read_text(encoding="utf-8").split(":", 1)[1].strip())
+            / "HEAD"
+        )
+        wt_head_file.chmod(0o000)
+        try:
+            res_wth = _run_snippet([str(wt_unreadable_head), str(remote_worktree)])
+            assert res_wth.returncode != 0, res_wth.stdout + res_wth.stderr
+            assert f"verified repo: {remote_worktree}" not in res_wth.stdout
+        finally:
+            wt_head_file.chmod(0o644)
+
+    # Defect 2: broken/dangling `gitdir:` file MUST fail closed (never skipped!)
+    res_dangling = _run_snippet([str(remote_dangling_gitdir), str(remote_worktree)])
+    assert res_dangling.returncode != 0, res_dangling.stdout + res_dangling.stderr
+    assert f"verified repo: {remote_worktree}" not in res_dangling.stdout
+
+    # Defect 2: symlink `.git` pointing to invalid/unreadable target MUST fail closed!
+    sym_git_repo = tmp_path / "symlink-git-entry"
+    sym_git_repo.mkdir()
+    (sym_git_repo / ".git").symlink_to("/nonexistent/symlink-git-target")
+    res_sym_git = _run_snippet([str(sym_git_repo), str(remote_worktree)])
+    assert res_sym_git.returncode != 0, res_sym_git.stdout + res_sym_git.stderr
+    assert "INACCESSIBLE_OR_AMBIGUOUS_GIT_ENTRY" in res_sym_git.stderr
+    assert f"verified repo: {remote_worktree}" not in res_sym_git.stdout
+
+    # Defect 2: probe/stderr mismatch (e.g. not-a-repo stderr paired with GITDIR_FILE or
+    # NON_GITDIR_FILE probe) MUST fail closed!
+    for label, probe_token, expected_err in (
+        ("not-repo-vs-gitdir-file", "GITDIR_FILE", "INACCESSIBLE_OR_AMBIGUOUS_LINKED_WORKTREE"),
+        ("not-repo-vs-non-gitdir-file", "NON_GITDIR_FILE", "INACCESSIBLE_OR_AMBIGUOUS_GIT_ENTRY"),
+    ):
+        res_mismatch = _run_snippet(
+            [str(remote_plain_nonrepo), str(remote_worktree)],
+            responses={
+                f"p='{remote_plain_nonrepo}'/.git;": {
+                    "rc": 0,
+                    "stdout": f"{probe_token}\n",
+                    "stderr": "",
+                }
+            },
+        )
+        assert res_mismatch.returncode != 0, f"{label}: {res_mismatch.stdout}{res_mismatch.stderr}"
+        assert expected_err in res_mismatch.stderr
+        assert f"verified repo: {remote_worktree}" not in res_mismatch.stdout
+
+    # SSH transport failure (rc=255) specifically during the remote `.git` classification probe
     res_probe_255 = _run_snippet(
         [str(remote_plain_nonrepo), str(remote_worktree)],
         responses={
-            f"test -d '{remote_plain_nonrepo}'/.git": {
+            f"p='{remote_plain_nonrepo}'/.git;": {
                 "rc": 255,
                 "stdout": "",
                 "stderr": "ssh: connection reset by peer\n",

@@ -22,11 +22,19 @@ Satisfies ADR-0028 obligation ``HA-O2`` (Task 2.3):
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import fcntl
+import io
 import json
 import os
+import pty
 import re
+import select
 import shutil
 import subprocess
+import sys
+import termios
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -1370,6 +1378,44 @@ def test_whisper_offline_cache_layout_verification_command(tmp_path: Path) -> No
     assert res_sym_blobs.returncode != 0
     assert "INCOMPLETE_DOWNLOAD_BLOB" in res_sym_blobs.stderr
 
+    # 3b. Defect 3: unlistable blobs/ (chmod 111 with +x so symlinks still resolve!) and
+    #     failing `find` stub MUST fail closed with BLOBS_SCAN_FAILED (no silent errexit drop!)
+    if os.geteuid() != 0:
+        unlistable_root = tmp_path / "unlistable-blobs"
+        ul_m_repo, _ = _seed_valid_hf_whisper_cache(unlistable_root)
+        blobs_dir = ul_m_repo / "blobs"
+        (blobs_dir / "hidden.incomplete").write_bytes(b"partial")
+        blobs_dir.chmod(0o111)
+        try:
+            res_ul = _run_check(unlistable_root)
+            assert res_ul.returncode != 0, res_ul.stdout + res_ul.stderr
+            assert "BLOBS_SCAN_FAILED" in res_ul.stderr
+        finally:
+            blobs_dir.chmod(0o755)
+
+    find_fail_root = tmp_path / "find-fail-stub"
+    _seed_valid_hf_whisper_cache(find_fail_root)
+    stub_find_bin = tmp_path / "stub-find-bin"
+    stub_find_bin.mkdir()
+    stub_find = stub_find_bin / "find"
+    stub_find.write_text(
+        '#!/usr/bin/env bash\necho "find: simulated permission error" >&2\nexit 1\n',
+        encoding="utf-8",
+    )
+    stub_find.chmod(0o755)
+    find_fail_env = dict(os.environ)
+    find_fail_env["WHISPER_DIR"] = str(find_fail_root)
+    find_fail_env["PATH"] = f"{stub_find_bin}:{find_fail_env['PATH']}"
+    res_find_fail = subprocess.run(
+        ["bash", "-c", readme_snippet],
+        env=find_fail_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_find_fail.returncode != 0, res_find_fail.stdout + res_find_fail.stderr
+    assert "BLOBS_SCAN_FAILED" in res_find_fail.stderr
+
     for label, rel_target in (
         (
             "zero-byte-model-bin",
@@ -1462,6 +1508,414 @@ def test_whisper_offline_cache_layout_verification_command(tmp_path: Path) -> No
         assert (d_root / rel_link).is_symlink()
         res_d = _run_check(d_root)
         assert res_d.returncode != 0, f"expected failure for {dangle_case}"
+
+
+def _extract_fenced_bash_snippet(
+    md_path: Path, predicate: Callable[[str], bool], label: str
+) -> str:
+    """Extract and dedent exactly one fenced ```bash block matching predicate."""
+    text = md_path.read_text(encoding="utf-8")
+    fence_re = re.compile(r"^([ \t]*)```bash\s*\n(.*?)^\1```[ \t]*$", re.MULTILINE | re.DOTALL)
+    matches: list[str] = []
+    for match in fence_re.finditer(text):
+        indent = match.group(1)
+        body = (
+            "\n".join(
+                ln[len(indent) :] if ln.startswith(indent) else ln
+                for ln in match.group(2).splitlines()
+            )
+            + "\n"
+        )
+        if predicate(body):
+            matches.append(body)
+    assert len(matches) == 1, f"expected 1 {label} bash snippet in {md_path}, got {len(matches)}"
+    return matches[0]
+
+
+def test_ha_password_recovery_snippet_and_pinned_parser_behavior(tmp_path: Path) -> None:
+    """Defect 1: verify interactive in-container HA password reset snippet + 2026.12.4 parser."""
+    # 1. Extract verbatim snippets from BOTH README and lifecycle runbook; enforce parity + hygiene
+    readme_snippet = _extract_fenced_bash_snippet(
+        HA_README_FILE,
+        lambda b: "from homeassistant.scripts import auth" in b and "change_password" in b,
+        "HA password recovery",
+    )
+    runbook_snippet = _extract_fenced_bash_snippet(
+        LIFECYCLE_RUNBOOK,
+        lambda b: "from homeassistant.scripts import auth" in b and "change_password" in b,
+        "HA password recovery",
+    )
+    assert readme_snippet == runbook_snippet, (
+        "HA password-recovery snippet drifted between deploy/home-assistant/README.md "
+        "and docs/operations/home-assistant-container-lifecycle.md"
+    )
+    syntax = subprocess.run(
+        ["bash", "-n"],
+        input=readme_snippet,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, f"bash -n failed: {syntax.stderr}"
+
+    # Ensure neither doc recommends broken `--script auth ... --` or plaintext password in argv
+    for doc_path in (HA_README_FILE, LIFECYCLE_RUNBOOK):
+        doc_text = doc_path.read_text(encoding="utf-8")
+        assert "--script auth -c /config change_password --" not in doc_text
+        assert "--script auth -c /config validate --" not in doc_text
+    assert "--script" not in readme_snippet
+    assert "HA_NEW_PASS" not in readme_snippet
+    assert "NEW_PASSWORD" not in readme_snippet
+
+    # 2. Reproduce pinned HA 2026.12.4 outer parser (`--script`, nargs=argparse.REMAINDER) proving
+    #    why passing `--` after `--script auth` fails with exit 2 and leaks the password to stderr!
+    outer = argparse.ArgumentParser(prog="hass")
+    outer.add_argument("--script", nargs=argparse.REMAINDER)
+    outer_err = io.StringIO()
+    with (
+        contextlib.redirect_stderr(outer_err),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        outer.parse_args(
+            [
+                "--script",
+                "auth",
+                "-c",
+                "/config",
+                "change_password",
+                "--",
+                "owner",
+                "SynthPass123!",
+            ]
+        )
+    assert exc_info.value.code == 2
+    assert "SynthPass123!" in outer_err.getvalue()
+
+    # 3. Synthetic `homeassistant.scripts.auth` package reproducing 2026.12.4 auth.py behavior
+    fake_pkg_root = tmp_path / "fake_ha_pkg"
+    scripts_dir = fake_pkg_root / "homeassistant" / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (fake_pkg_root / "homeassistant" / "__init__.py").write_text("", encoding="utf-8")
+    (scripts_dir / "__init__.py").write_text("", encoding="utf-8")
+    (scripts_dir / "auth.py").write_text(
+        "import argparse, json, os, sys\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def run(args):\n"
+        "    mode = os.environ.get('FAKE_HA_AUTH_MODE', 'normal')\n"
+        "    if mode == 'force_sys_exit_leak':\n"
+        "        sys.stderr.write(f'error: unrecognized arguments: {args[-1]}\\n')\n"
+        "        raise SystemExit(2)\n"
+        "    parser = argparse.ArgumentParser(prog='hass --script auth')\n"
+        "    parser.add_argument('-c', '--config', required=True)\n"
+        "    sub = parser.add_subparsers(dest='func', required=True)\n"
+        "    cp = sub.add_parser('change_password')\n"
+        "    cp.add_argument('username')\n"
+        "    cp.add_argument('password')\n"
+        "    vp = sub.add_parser('validate')\n"
+        "    vp.add_argument('username')\n"
+        "    vp.add_argument('password')\n"
+        "    ns = parser.parse_args(args)\n"
+        "    store_path = Path(os.environ['FAKE_HA_USERS_FILE'])\n"
+        "    users = json.loads(store_path.read_text(encoding='utf-8'))\n"
+        "    if ns.func == 'change_password':\n"
+        "        if ns.username not in users:\n"
+        "            print('User not found')\n"
+        "            return\n"
+        "        users[ns.username] = ns.password\n"
+        "        store_path.write_text(json.dumps(users), encoding='utf-8')\n"
+        "        print('Password changed')\n"
+        "        return\n"
+        "    if ns.func == 'validate':\n"
+        "        if mode == 'validate_fail' or users.get(ns.username) != ns.password:\n"
+        "            print('Auth invalid')\n"
+        "            return\n"
+        "        print('Auth valid')\n"
+        "        return\n",
+        encoding="utf-8",
+    )
+
+    # 4. Stub `sudo` logging every invocation argv and dispatching docker exec / compose restart
+    stub_bin = tmp_path / "stub-sudo-bin"
+    stub_bin.mkdir()
+    sudo_stub = stub_bin / "sudo"
+    sudo_stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "with Path(os.environ['STUB_SUDO_LOG']).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(argv) + '\\n')\n"
+        "if (\n"
+        "    len(argv) >= 7\n"
+        "    and argv[:6] == ['docker', 'exec', '-it', 'home-assistant', 'python3', '-c']\n"
+        "):\n"
+        "    env = dict(os.environ)\n"
+        "    env['PYTHONPATH'] = os.environ['FAKE_HA_PKG_ROOT']\n"
+        "    res = subprocess.run([sys.executable, '-c', argv[6]], env=env, check=False)\n"
+        "    sys.exit(res.returncode)\n"
+        "if argv == [\n"
+        "    'docker', 'compose', '-f',\n"
+        "    '/opt/secure-home/home-assistant/docker-compose.yml',\n"
+        "    'restart', 'home-assistant',\n"
+        "]:\n"
+        "    Path(os.environ['STUB_RESTART_LOG']).write_text('restarted\\n', encoding='utf-8')\n"
+        "    sys.exit(0)\n"
+        "sys.stderr.write(f'Unexpected sudo argv: {argv!r}\\n')\n"
+        "sys.exit(99)\n",
+        encoding="utf-8",
+    )
+    sudo_stub.chmod(0o755)
+
+    def _run_pty_case(
+        case_name: str,
+        username: str,
+        password: str,
+        confirm: str,
+        *,
+        auth_mode: str = "normal",
+    ) -> tuple[int, str, dict[str, str], list[list[str]], bool]:
+        case_dir = tmp_path / f"case-{case_name}"
+        case_dir.mkdir()
+        users_file = case_dir / "users.json"
+        users_file.write_text(json.dumps({"owner": "InitialSynth0!"}), encoding="utf-8")
+        sudo_log = case_dir / "sudo.jsonl"
+        restart_log = case_dir / "restart.txt"
+
+        master_fd, slave_fd = pty.openpty()
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "FAKE_HA_PKG_ROOT": str(fake_pkg_root),
+            "FAKE_HA_USERS_FILE": str(users_file),
+            "FAKE_HA_AUTH_MODE": auth_mode,
+            "STUB_SUDO_LOG": str(sudo_log),
+            "STUB_RESTART_LOG": str(restart_log),
+        }
+
+        def _setup_ctty() -> None:
+            os.setsid()
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+
+        proc = subprocess.Popen(
+            ["bash", "-c", readme_snippet],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            preexec_fn=_setup_ctty,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+
+        prompts: list[tuple[str, str]] = [
+            ("Username:", username),
+            ("New password:", password),
+            ("Confirm new password:", confirm),
+        ]
+        prompt_idx = 0
+        chunks: list[bytes] = []
+        try:
+            while True:
+                ready, _, _ = select.select([master_fd], [], [], 10.0)
+                if not ready:
+                    proc.kill()
+                    raise AssertionError(
+                        f"{case_name}: PTY timed out; output so far: {b''.join(chunks)!r}"
+                    )
+                try:
+                    data = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+                so_far = b"".join(chunks).decode("utf-8", errors="replace")
+                while prompt_idx < len(prompts) and prompts[prompt_idx][0] in so_far:
+                    os.write(master_fd, (prompts[prompt_idx][1] + "\n").encode("utf-8"))
+                    prompt_idx += 1
+        finally:
+            os.close(master_fd)
+        rc = proc.wait(timeout=10.0)
+        output = b"".join(chunks).decode("utf-8", errors="replace")
+        final_users = json.loads(users_file.read_text(encoding="utf-8"))
+        sudo_calls = [
+            json.loads(ln)
+            for ln in (
+                sudo_log.read_text(encoding="utf-8").splitlines() if sudo_log.is_file() else []
+            )
+            if ln.strip()
+        ]
+        return rc, output, final_users, sudo_calls, restart_log.is_file()
+
+    # 5a. Normal synthetic password + leading-dash synthetic passwords (`-SynthDash99!`, `--help`)
+    for tag, pw in (
+        ("normal", "SynthPass123!"),
+        ("leading-dash", "-SynthDash99!"),
+        ("double-dash-help", "--help"),
+    ):
+        rc, out, users, sudo_calls, restarted = _run_pty_case(tag, "owner", pw, pw)
+        assert rc == 0, f"{tag}: rc={rc}, output={out!r}"
+        assert "OK: Password changed and validated" in out
+        assert users["owner"] == pw
+        assert restarted is True
+        assert pw not in out, f"{tag}: password leaked in PTY output!"
+        assert all(pw not in " ".join(call) for call in sudo_calls), (
+            f"{tag}: password leaked in sudo argv!"
+        )
+
+    # 5b. Unknown user (`User not found` with exit 0 from auth.run) -> fails closed, no restart
+    rc_u, out_u, users_u, sudo_u, rest_u = _run_pty_case(
+        "unknown-user", "ghost", "SynthGhost99!", "SynthGhost99!"
+    )
+    assert rc_u != 0
+    assert rest_u is False
+    assert users_u["owner"] == "InitialSynth0!"
+    assert "SynthGhost99!" not in out_u
+    assert all("SynthGhost99!" not in " ".join(c) for c in sudo_u)
+
+    # 5c. Validation failure (`Auth invalid` with exit 0 from auth.run) -> fails closed, no restart
+    rc_v, out_v, _, _, rest_v = _run_pty_case(
+        "validate-fail", "owner", "SynthValFail9!", "SynthValFail9!", auth_mode="validate_fail"
+    )
+    assert rc_v != 0
+    assert rest_v is False
+    assert "SynthValFail9!" not in out_v
+
+    # 5d. Mismatched confirmation -> fails closed, store untouched, no restart, zero leak
+    rc_m, out_m, users_m, _, rest_m = _run_pty_case(
+        "mismatch", "owner", "SynthFirst99!", "SynthSecond99!"
+    )
+    assert rc_m != 0
+    assert rest_m is False
+    assert users_m["owner"] == "InitialSynth0!"
+    assert "SynthFirst99!" not in out_m
+    assert "SynthSecond99!" not in out_m
+
+    # 5e. Empty username and empty password -> fail closed, no restart
+    rc_eu, _, _, _, rest_eu = _run_pty_case("empty-user", "", "SynthNonEmpty9!", "SynthNonEmpty9!")
+    assert rc_eu != 0 and rest_eu is False
+    rc_ep, _, _, _, rest_ep = _run_pty_case("empty-pass", "owner", "", "")
+    assert rc_ep != 0 and rest_ep is False
+
+    # 5f. Forced SystemExit(2) inside auth.run leaking pw to stderr -> fails closed, redacted!
+    rc_l, out_l, _, _, rest_l = _run_pty_case(
+        "sysexit-redacted",
+        "owner",
+        "SynthLeakTrap9!",
+        "SynthLeakTrap9!",
+        auth_mode="force_sys_exit_leak",
+    )
+    assert rc_l != 0
+    assert rest_l is False
+    assert "SynthLeakTrap9!" not in out_l, f"password leaked on SystemExit(2): {out_l!r}"
+    assert "[REDACTED]" in out_l
+
+
+def test_stage_a_compose_descriptor_parity_snippet(tmp_path: Path) -> None:
+    """Defect 4: extract & execute verbatim Stage A Compose parity snippet from README & runbook."""
+    readme_snippet = _extract_fenced_bash_snippet(
+        HA_README_FILE,
+        lambda b: "COMPOSE_SHA256_MISMATCH" in b and "sudo sha256sum" in b,
+        "Stage A Compose parity",
+    )
+    runbook_snippet = _extract_fenced_bash_snippet(
+        LIFECYCLE_RUNBOOK,
+        lambda b: "COMPOSE_SHA256_MISMATCH" in b and "sudo sha256sum" in b,
+        "Stage A Compose parity",
+    )
+    assert readme_snippet == runbook_snippet, (
+        "Stage A Compose parity snippet drifted between deploy/home-assistant/README.md "
+        "and docs/operations/home-assistant-container-lifecycle.md"
+    )
+    syntax = subprocess.run(
+        ["bash", "-n"],
+        input=readme_snippet,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, f"bash -n failed: {syntax.stderr}"
+
+    stub_bin = tmp_path / "stub-sudo-parity"
+    stub_bin.mkdir()
+    sudo_stub = stub_bin / "sudo"
+    sudo_stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, shutil, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "with Path(os.environ['STUB_SUDO_LOG']).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(argv) + '\\n')\n"
+        "if argv and argv[0] == 'install':\n"
+        "    if os.environ.get('STUB_SKIP_INSTALL') == '1':\n"
+        "        sys.exit(0)\n"
+        "    shutil.copyfile(argv[-2], argv[-1])\n"
+        "    sys.exit(0)\n"
+        "if argv and argv[0] == 'sha256sum':\n"
+        "    if os.environ.get('STUB_FAIL_SHA256') == '1':\n"
+        "        sys.stderr.write('sha256sum: permission denied\\n')\n"
+        "        sys.exit(1)\n"
+        "    res = subprocess.run(['sha256sum', *argv[1:]], check=False)\n"
+        "    sys.exit(res.returncode)\n"
+        "sys.stderr.write(f'Unexpected sudo argv: {argv!r}\\n')\n"
+        "sys.exit(99)\n",
+        encoding="utf-8",
+    )
+    sudo_stub.chmod(0o755)
+
+    def _run_parity(
+        case_name: str,
+        *,
+        skip_install: bool = False,
+        fail_sha256: bool = False,
+    ) -> tuple[subprocess.CompletedProcess[str], list[list[str]], Path]:
+        cdir = tmp_path / f"parity-{case_name}"
+        cdir.mkdir()
+        src = cdir / "src-compose.yml"
+        dst = cdir / "dst-compose.yml"
+        src.write_text("name: new-descriptor\n", encoding="utf-8")
+        dst.write_text("name: stale-descriptor\n", encoding="utf-8")
+        sudo_log = cdir / "sudo.jsonl"
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "SRC_COMPOSE": str(src),
+            "DST_COMPOSE": str(dst),
+            "STUB_SUDO_LOG": str(sudo_log),
+            "STUB_SKIP_INSTALL": "1" if skip_install else "0",
+            "STUB_FAIL_SHA256": "1" if fail_sha256 else "0",
+        }
+        proc = subprocess.run(
+            ["bash", "-c", readme_snippet],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        calls = [
+            json.loads(ln)
+            for ln in (
+                sudo_log.read_text(encoding="utf-8").splitlines() if sudo_log.is_file() else []
+            )
+            if ln.strip()
+        ]
+        return proc, calls, dst
+
+    # 1. Matching descriptors -> exit 0 and confirms `sudo sha256sum "$DST_COMPOSE"` ran
+    res_ok, calls_ok, dst_ok = _run_parity("match")
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert "OK: docker-compose.yml sha256 verified" in res_ok.stdout
+    assert ["sha256sum", str(dst_ok)] in calls_ok
+
+    # 2. Mismatched descriptors -> exits nonzero with COMPOSE_SHA256_MISMATCH
+    res_mis, _, _ = _run_parity("mismatch", skip_install=True)
+    assert res_mis.returncode == 1
+    assert "COMPOSE_SHA256_MISMATCH" in res_mis.stderr
+
+    # 3. `sudo sha256sum` failure -> exits nonzero
+    res_err, _, _ = _run_parity("sha256-fail", fail_sha256=True)
+    assert res_err.returncode != 0
 
 
 def test_lifecycle_runbook_reference_compose_has_no_breaking_required_var_interpolation() -> None:
