@@ -6226,3 +6226,423 @@ def test_prepare_host_exit_trap_temp_cleanup_and_exit_code_preservation(tmp_path
             )
             assert "unbound variable" not in rc_res.stderr
             _assert_no_tmpdir_leaks(f"cleanup_temp_files ({how} {rc})")
+
+
+def test_pi_recovery_ssh_preservation_snippet_fail_closed(tmp_path: Path) -> None:
+    """Finding 2: execute the ACTUAL fenced SSH preservation snippet in pi-recovery runbook."""
+    doc_path = REPO_ROOT / "docs" / "operations" / "pi-recovery-and-reproducibility.md"
+    doc_text = doc_path.read_text(encoding="utf-8")
+    fence_re = re.compile(r"^([ \t]*)```bash\s*\n(.*?)^\1```[ \t]*$", re.MULTILINE | re.DOTALL)
+    snippets = [
+        m.group(2)
+        for m in fence_re.finditer(doc_text)
+        if "rev-parse --is-inside-work-tree" in m.group(2) and "bundle verify" in m.group(2)
+    ]
+    assert len(snippets) == 1, f"expected 1 SSH preservation bash snippet in {doc_path}"
+    snippet = snippets[0]
+
+    syntax = subprocess.run(
+        ["bash", "-n"],
+        input=snippet,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, f"bash -n failed: {syntax.stderr}"
+
+    # Create a real local git repository + valid git bundle so Step 2 executes verbatim too.
+    valid_repo = tmp_path / "local-valid-repo"
+    valid_repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Fixture",
+        "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+        "GIT_COMMITTER_NAME": "Fixture",
+        "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+    }
+    subprocess.run(["git", "init", "-q", str(valid_repo)], env=git_env, check=True)
+    (valid_repo / "README.txt").write_text("fixture\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(valid_repo), "add", "README.txt"], env=git_env, check=True)
+    subprocess.run(
+        ["git", "-C", str(valid_repo), "commit", "-q", "-m", "init"],
+        env=git_env,
+        check=True,
+    )
+    valid_bundle = tmp_path / "valid.bundle"
+    subprocess.run(
+        ["git", "-C", str(valid_repo), "bundle", "create", "-q", str(valid_bundle), "--all"],
+        env=git_env,
+        check=True,
+    )
+
+    # Seed real remote filesystem targets for the faithful OpenSSH `sh -c "$joined"` stub:
+    # 1. Plain valid Git worktree + valid real linked Git worktree (`git worktree add`)
+    remote_worktree = tmp_path / "remote-worktree"
+    remote_worktree.mkdir()
+    subprocess.run(["git", "init", "-q", str(remote_worktree)], env=git_env, check=True)
+
+    remote_linked_wt = tmp_path / "remote-linked-worktree"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(valid_repo),
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-ok",
+            str(remote_linked_wt),
+        ],
+        env=git_env,
+        check=True,
+    )
+
+    # 2. Bare Git repository (`rev-parse --is-inside-work-tree` returns rc=0, stdout="false")
+    remote_bare = tmp_path / "remote-bare.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(remote_bare)], env=git_env, check=True)
+
+    # 3. Confirmed non-repo paths allowed to skip: plain dir ("not a git repository") and
+    #    confirmed 0-byte uv cache .git marker ("invalid gitfile format", NON_GITDIR_FILE).
+    #    A broken/dangling `gitdir:` file MUST NOT be skipped — tested as a negative case below!
+    remote_plain_nonrepo = tmp_path / "plain-nonrepo"
+    remote_plain_nonrepo.mkdir()
+    remote_empty_gitfile = tmp_path / "uv-cache-empty-gitfile"
+    remote_empty_gitfile.mkdir()
+    (remote_empty_gitfile / ".git").write_text("", encoding="utf-8")
+    remote_dangling_gitdir = tmp_path / "broken-linked-worktree-gitfile"
+    remote_dangling_gitdir.mkdir()
+    (remote_dangling_gitdir / ".git").write_text("gitdir: /nonexistent/invalid\n", encoding="utf-8")
+
+    # 4. Hostile repo path with spaces, single quote, `$(...)`, and `;` (relative sentinel
+    #    names without `/` so the directory name is a valid single POSIX path component!)
+    inject_sentinel_1 = tmp_path / "injected-subshell"
+    inject_sentinel_2 = tmp_path / "injected-semicolon"
+    hostile_name = "my repo 'q' $(touch injected-subshell); touch injected-semicolon"
+    remote_hostile = tmp_path / hostile_name
+    remote_hostile.mkdir()
+    subprocess.run(["git", "init", "-q", str(remote_hostile)], env=git_env, check=True)
+
+    # Faithful stub `ssh` binary: verifies `-n` and `-o BatchMode=yes`, skips host, joins remote
+    # command args with spaces like OpenSSH, and either simulates controlled error modes or runs
+    # `sh -c "$joined"` verbatim.
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir()
+    ssh_stub = stub_bin / "ssh"
+    ssh_stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        'assert "-n" in args, f"ssh missing -n: {args}"\n'
+        'assert "-o" in args and "BatchMode=yes" in args, f"ssh missing BatchMode=yes: {args}"\n'
+        "i = 0\n"
+        "while i < len(args):\n"
+        '    if args[i] == "-n":\n'
+        "        i += 1\n"
+        '    elif args[i] == "-o":\n'
+        "        i += 2\n"
+        "    else:\n"
+        "        break\n"
+        "host = args[i]\n"
+        "joined = ' '.join(args[i + 1 :])\n"
+        "mode_map = json.loads(os.environ.get('SSH_STUB_RESPONSES', '{}'))\n"
+        "for needle, spec in mode_map.items():\n"
+        "    if needle in joined:\n"
+        "        if spec.get('stdout'):\n"
+        "            sys.stdout.write(spec['stdout'])\n"
+        "        if spec.get('stderr'):\n"
+        "            sys.stderr.write(spec['stderr'])\n"
+        "        sys.exit(int(spec['rc']))\n"
+        "res = subprocess.run(['sh', '-c', joined], check=False)\n"
+        "sys.exit(res.returncode)\n",
+        encoding="utf-8",
+    )
+    ssh_stub.chmod(0o755)
+
+    isolated_tmp = tmp_path / "preservation-tmpdir"
+    isolated_tmp.mkdir()
+
+    def _run_snippet(
+        candidates: list[str],
+        *,
+        responses: dict[str, dict[str, object]] | None = None,
+        bundle_path: Path = valid_bundle,
+    ) -> subprocess.CompletedProcess[str]:
+        cand_file = tmp_path / "candidates.txt"
+        cand_file.write_text("\n".join(candidates) + "\n", encoding="utf-8")
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "TMPDIR": str(isolated_tmp),
+            "REMOTE_HOST": "operator@198.51.100.10",
+            "CANDIDATE_LIST": str(cand_file),
+            "LOCAL_VALID_GIT_REPO": str(valid_repo),
+            "CAPTURED_BUNDLE_PATH": str(bundle_path),
+            "SSH_STUB_RESPONSES": json.dumps(responses or {}),
+        }
+        proc = subprocess.run(
+            ["bash", "-c", snippet],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        leaked = sorted(p.name for p in isolated_tmp.iterdir())
+        assert leaked == [], f"leaked temp files in TMPDIR: {leaked}"
+        return proc
+
+    # Cases 1-4 together: valid plain worktree, valid real linked worktree, bare repo,
+    # confirmed non-repo dir + 0-byte uv cache marker, and hostile path
+    res_ok = _run_snippet(
+        [
+            str(remote_worktree),
+            str(remote_linked_wt),
+            str(remote_bare),
+            str(remote_plain_nonrepo),
+            str(remote_empty_gitfile),
+            str(remote_hostile),
+        ]
+    )
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    verified_lines = [ln for ln in res_ok.stdout.splitlines() if ln.startswith("verified repo: ")]
+    assert verified_lines == [
+        f"verified repo: {remote_worktree}",
+        f"verified repo: {remote_linked_wt}",
+        f"verified repo: {remote_hostile}",
+    ]
+    assert not inject_sentinel_1.exists(), "command injection via $() occurred!"
+    assert not inject_sentinel_2.exists(), "command injection via ; occurred!"
+
+    # Cases 5-8: fail-closed termination on transport, permission, ownership, missing git,
+    # unexpected git error, and unexpected stdout (must abort BEFORE subsequent candidates!)
+    fail_cases: tuple[tuple[str, str, dict[str, object], int], ...] = (
+        (
+            "ssh-transport-255",
+            "/srv/fail-transport",
+            {"rc": 255, "stdout": "", "stderr": "ssh: connect to host failed\n"},
+            255,
+        ),
+        (
+            "permission-denied-128",
+            "/srv/fail-perm",
+            {
+                "rc": 128,
+                "stdout": "",
+                "stderr": "fatal: cannot open '/srv/fail-perm/.git': Permission denied\n",
+            },
+            128,
+        ),
+        (
+            "combined-not-repo-and-perm-denied-128",
+            "/srv/fail-perm-combined",
+            {
+                "rc": 128,
+                "stdout": "",
+                "stderr": "fatal: not a git repository: .git (Permission denied)\n",
+            },
+            128,
+        ),
+        (
+            "dubious-ownership-128",
+            "/srv/fail-owner",
+            {
+                "rc": 128,
+                "stdout": "",
+                "stderr": "fatal: detected dubious ownership in repository at '/srv/fail-owner'\n",
+            },
+            128,
+        ),
+        (
+            "unexpected-git-error-128",
+            "/srv/fail-bad-obj",
+            {"rc": 128, "stdout": "", "stderr": "fatal: bad object HEAD\n"},
+            128,
+        ),
+        (
+            "missing-git-127",
+            "/srv/fail-no-git",
+            {"rc": 127, "stdout": "", "stderr": "sh: 1: git: not found\n"},
+            127,
+        ),
+        (
+            "unexpected-stdout-rc0",
+            "/srv/fail-stdout",
+            {"rc": 0, "stdout": "unexpected\n", "stderr": ""},
+            1,
+        ),
+        (
+            "unanchored-path-containing-not-a-git-repo-128",
+            "/srv/not a git repository/bad",
+            {
+                "rc": 128,
+                "stdout": "",
+                "stderr": "fatal: bad object HEAD in '/srv/not a git repository/bad'\n",
+            },
+            128,
+        ),
+        (
+            "io-error-alongside-not-a-git-repo-128",
+            "/srv/fail-io-error",
+            {
+                "rc": 128,
+                "stdout": "",
+                "stderr": "fatal: not a git repository: .git (Input/output error)\n",
+            },
+            128,
+        ),
+    )
+    for label, fail_path, spec, expected_rc in fail_cases:
+        res_fail = _run_snippet(
+            [fail_path, str(remote_worktree)],
+            responses={fail_path: spec},
+        )
+        assert res_fail.returncode == expected_rc, (
+            f"{label}: expected exit {expected_rc}, got {res_fail.returncode}: "
+            f"{res_fail.stdout}{res_fail.stderr}"
+        )
+        assert f"verified repo: {remote_worktree}" not in res_fail.stdout, (
+            f"{label}: loop continued after fatal error!"
+        )
+
+    # F2-S1 real-git unreadable .git dir (chmod 000 .git) & unreadable .git/HEAD (chmod 000):
+    # Real `git rev-parse` exits 128 with `fatal: not a git repository`, which MUST now fail
+    # closed via the remote `test -d .../.git` probe (UNREADABLE_OR_CORRUPT_GIT_DIR).
+    if os.geteuid() != 0:
+        unreadable_git_dir_repo = tmp_path / "unreadable-git-dir"
+        unreadable_git_dir_repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(unreadable_git_dir_repo)], env=git_env, check=True)
+        git_dir = unreadable_git_dir_repo / ".git"
+        git_dir.chmod(0o000)
+        try:
+            res_ug = _run_snippet([str(unreadable_git_dir_repo), str(remote_worktree)])
+            assert res_ug.returncode != 0, res_ug.stdout + res_ug.stderr
+            assert "UNREADABLE_OR_CORRUPT_GIT_DIR" in res_ug.stderr
+            assert f"verified repo: {remote_worktree}" not in res_ug.stdout
+        finally:
+            git_dir.chmod(0o755)
+
+        unreadable_head_repo = tmp_path / "unreadable-git-head"
+        unreadable_head_repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(unreadable_head_repo)], env=git_env, check=True)
+        head_file = unreadable_head_repo / ".git" / "HEAD"
+        head_file.chmod(0o000)
+        try:
+            res_uh = _run_snippet([str(unreadable_head_repo), str(remote_worktree)])
+            assert res_uh.returncode != 0, res_uh.stdout + res_uh.stderr
+            assert "UNREADABLE_OR_CORRUPT_GIT_DIR" in res_uh.stderr
+            assert f"verified repo: {remote_worktree}" not in res_uh.stdout
+        finally:
+            head_file.chmod(0o644)
+
+        # Defect 2: real linked Git worktrees whose admin dir or admin HEAD is chmod 000
+        # MUST fail closed (never silently skipped as a non-repo gitfile!)
+        wt_unreadable_dir = tmp_path / "wt-unreadable-admin-dir"
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(valid_repo),
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-bad-dir",
+                str(wt_unreadable_dir),
+            ],
+            env=git_env,
+            check=True,
+        )
+        wt_admin_dir = Path(
+            (wt_unreadable_dir / ".git").read_text(encoding="utf-8").split(":", 1)[1].strip()
+        )
+        wt_admin_dir.chmod(0o000)
+        try:
+            res_wtd = _run_snippet([str(wt_unreadable_dir), str(remote_worktree)])
+            assert res_wtd.returncode != 0, res_wtd.stdout + res_wtd.stderr
+            assert f"verified repo: {remote_worktree}" not in res_wtd.stdout
+        finally:
+            wt_admin_dir.chmod(0o755)
+
+        wt_unreadable_head = tmp_path / "wt-unreadable-admin-head"
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(valid_repo),
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-bad-head",
+                str(wt_unreadable_head),
+            ],
+            env=git_env,
+            check=True,
+        )
+        wt_head_file = (
+            Path((wt_unreadable_head / ".git").read_text(encoding="utf-8").split(":", 1)[1].strip())
+            / "HEAD"
+        )
+        wt_head_file.chmod(0o000)
+        try:
+            res_wth = _run_snippet([str(wt_unreadable_head), str(remote_worktree)])
+            assert res_wth.returncode != 0, res_wth.stdout + res_wth.stderr
+            assert f"verified repo: {remote_worktree}" not in res_wth.stdout
+        finally:
+            wt_head_file.chmod(0o644)
+
+    # Defect 2: broken/dangling `gitdir:` file MUST fail closed (never skipped!)
+    res_dangling = _run_snippet([str(remote_dangling_gitdir), str(remote_worktree)])
+    assert res_dangling.returncode != 0, res_dangling.stdout + res_dangling.stderr
+    assert f"verified repo: {remote_worktree}" not in res_dangling.stdout
+
+    # Defect 2: symlink `.git` pointing to invalid/unreadable target MUST fail closed!
+    sym_git_repo = tmp_path / "symlink-git-entry"
+    sym_git_repo.mkdir()
+    (sym_git_repo / ".git").symlink_to("/nonexistent/symlink-git-target")
+    res_sym_git = _run_snippet([str(sym_git_repo), str(remote_worktree)])
+    assert res_sym_git.returncode != 0, res_sym_git.stdout + res_sym_git.stderr
+    assert "INACCESSIBLE_OR_AMBIGUOUS_GIT_ENTRY" in res_sym_git.stderr
+    assert f"verified repo: {remote_worktree}" not in res_sym_git.stdout
+
+    # Defect 2: probe/stderr mismatch (e.g. not-a-repo stderr paired with GITDIR_FILE or
+    # NON_GITDIR_FILE probe) MUST fail closed!
+    for label, probe_token, expected_err in (
+        ("not-repo-vs-gitdir-file", "GITDIR_FILE", "INACCESSIBLE_OR_AMBIGUOUS_LINKED_WORKTREE"),
+        ("not-repo-vs-non-gitdir-file", "NON_GITDIR_FILE", "INACCESSIBLE_OR_AMBIGUOUS_GIT_ENTRY"),
+    ):
+        res_mismatch = _run_snippet(
+            [str(remote_plain_nonrepo), str(remote_worktree)],
+            responses={
+                f"p='{remote_plain_nonrepo}'/.git;": {
+                    "rc": 0,
+                    "stdout": f"{probe_token}\n",
+                    "stderr": "",
+                }
+            },
+        )
+        assert res_mismatch.returncode != 0, f"{label}: {res_mismatch.stdout}{res_mismatch.stderr}"
+        assert expected_err in res_mismatch.stderr
+        assert f"verified repo: {remote_worktree}" not in res_mismatch.stdout
+
+    # SSH transport failure (rc=255) specifically during the remote `.git` classification probe
+    res_probe_255 = _run_snippet(
+        [str(remote_plain_nonrepo), str(remote_worktree)],
+        responses={
+            f"p='{remote_plain_nonrepo}'/.git;": {
+                "rc": 255,
+                "stdout": "",
+                "stderr": "ssh: connection reset by peer\n",
+            }
+        },
+    )
+    assert res_probe_255.returncode == 255, res_probe_255.stdout + res_probe_255.stderr
+    assert "SSH_PROBE_FAILED" in res_probe_255.stderr
+    assert f"verified repo: {remote_worktree}" not in res_probe_255.stdout
+
+    # Corrupt bundle must also fail closed (never masked by || true)
+    corrupt_bundle = tmp_path / "corrupt.bundle"
+    corrupt_bundle.write_bytes(b"not a valid git bundle\n")
+    res_corrupt = _run_snippet([str(remote_worktree)], bundle_path=corrupt_bundle)
+    assert res_corrupt.returncode != 0
