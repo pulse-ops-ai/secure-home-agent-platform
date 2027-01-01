@@ -181,6 +181,8 @@ supported.
 ```sh
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
+  age \
+  zstd \
   nftables \
   unattended-upgrades \
   apt-listchanges \
@@ -307,14 +309,55 @@ developer workstation:
    official Docker + Tailscale APT keyrings, external UniFi VLAN/firewall
    policy and static DHCP lease for `eth0`).
 3. **Owner-controlled secrets** in **1Password** (preferred operator vault,
-   aligned with `solar-pi`, holding owner credentials and private `age`
-   recovery identity) — with Bitwarden Secrets Manager (`bws`) supported as an
-   optional ADR-0025 machine-secret option, or local Home Assistant LLAT mint
-   during an offline LAN emergency. Neither Bitwarden nor SSH hardening is
+   aligned with `solar-pi`, holding owner credentials and primary custody of
+   the private `age` recovery identity, complemented by optional secondary
+   digital custody such as Bitwarden **and** a separate printed physical
+   offline recovery sheet) — with Bitwarden Secrets Manager (`bws`) supported
+   as an optional ADR-0025 machine-secret option, or local Home Assistant LLAT
+   mint during an offline LAN emergency. Neither Bitwarden nor SSH hardening is
    required for standalone Home Assistant deployment.
 4. **Latest verified encrypted backup archive** (`.tar.gz.enc` + `.sha256` +
    `.manifest.json`) created using public-key-only `age` (`--recipient-file`)
    from off-Pi storage.
+
+### Pre-rebuild SSH preservation and verification loop safety
+
+When preserving repositories, `git bundle` archives, or backup artifacts from a
+host over SSH prior to clean-media rebuilds, follow four fail-closed rules:
+
+1. **Always pass `ssh -n` inside `while IFS= read -r` loops** so `ssh` never
+   consumes remaining lines from loop stdin.
+2. **Validate discovered `.git` entries** with
+   `git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1` before
+   archiving so non-repository `.git` gitfiles (such as `uv` cache entries) are
+   skipped cleanly.
+3. **Run `git bundle verify` from a valid Git repository context**
+   (`git -C "$valid_repo" bundle verify "$bundle_path"`).
+4. **Never append `|| true`** or swallow nonzero exit codes on any backup,
+   checksum, signature, or `git bundle verify` verification command (reserve
+   `|| true` strictly for genuinely optional discovery/teardown such as
+   stopping an already-stopped timer or probing optional `mmcli`).
+
+```sh
+# Example fail-closed preservation verification pattern (operator workstation):
+set -euo pipefail
+
+# 1. Discover genuine Git repositories on the remote host (skips non-repo .git files;
+#    OpenSSH joins remote args and evaluates them in the remote login shell, so
+#    explicitly single-quote each path before building the remote command string):
+while IFS= read -r repo; do
+  [ -n "$repo" ] || continue
+  q_repo="'$(printf '%s' "$repo" | sed "s/'/'\\\\''/g")'"
+  if ssh -n "<OPERATOR_USER>@<PI_STATIC_LAN_IP>" \
+    "git -C ${q_repo} rev-parse --is-inside-work-tree >/dev/null 2>&1"; then
+    printf 'verified repo: %s\n' "$repo"
+  fi
+done < ./candidate-repo-paths.txt
+
+# 2. Verify a captured git bundle strictly from inside a valid Git repository context
+#    (NEVER suppress failure with `|| true`):
+git -C "<LOCAL_VALID_GIT_REPO>" bundle verify "<CAPTURED_BUNDLE_PATH>"
+```
 
 ### Step-by-step bare-metal rebuild procedure
 

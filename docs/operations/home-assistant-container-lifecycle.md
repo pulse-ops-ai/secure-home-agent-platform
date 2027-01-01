@@ -75,10 +75,12 @@ on Debian 13 ARM64 (`home-agent-pi`).
     backups).
   - **Operator credential vault (`solar-pi` operating model):** **1Password**
     is the preferred operator credential vault for Stage A owner credentials,
-    TOTP MFA seeds/recovery codes, the Voice PE ESPHome Noise encryption key,
-    and the off-Pi `age` private decryption key. **Bitwarden Secrets Manager
-    (`bws`) is NOT required for Stage A** (it remains documented solely as a
-    future Stage B machine-secret option under Proposed ADR-0025).
+    the TOTP MFA secret (seed / OTP URI; Home Assistant's built-in
+    `auth_module.totp` does **not** issue recovery codes), the Voice PE ESPHome
+    Noise encryption key, and the off-Pi `age` private decryption key.
+    **Bitwarden Secrets Manager (`bws`) is NOT required for Stage A** (it
+    remains documented solely as a future Stage B machine-secret option under
+    Proposed ADR-0025).
   - **SSH hardening is OPTIONAL and explicitly DEFERRED for Stage A:** Preserve
     existing SSH authentication, `authorized_keys`, `sudo`, and `tmux` setup on
     `home-agent-pi`; do **not** require `sshd` mutation as a Stage A standalone
@@ -326,6 +328,9 @@ services:
       - '${WYOMING_WHISPER_COMPUTE_TYPE:-int8}'
       - '--beam-size'
       - '${WYOMING_WHISPER_BEAM_SIZE:-1}'
+    environment:
+      HF_HUB_OFFLINE: '${WYOMING_WHISPER_OFFLINE:-0}'
+      WYO_WHISPER_LOCAL_FILES_ONLY: '${WYOMING_WHISPER_OFFLINE:-0}'
     networks:
       - voice_local
     ports:
@@ -685,18 +690,57 @@ Stage A onboarding uses a strict **Two-Phase Network Policy**:
      Stage A).
    - Complete location, unit system, and timezone (`America/Chicago`).
    - Immediately open **Profile → Security → Multi-factor authentication
-     modules** and enable **TOTP Authenticator App** (save TOTP seed and
-     recovery codes in **1Password**).
+     modules** and enable **TOTP Authenticator App**. Save the **TOTP secret
+     (seed / OTP URI)** in **1Password** (plus an optional secondary
+     authenticator device). Home Assistant's built-in `auth_module.totp` does
+     **not** issue TOTP recovery codes; if locked out, recover as `root` on
+     `home-agent-pi` by stopping `home-assistant` and moving
+     `/var/lib/home-assistant/config/.storage/auth_module.totp` aside to reset
+     TOTP, or reset the owner password with
+     `docker exec home-assistant python3 -m homeassistant --script auth -c /config change_password <username> <new_password>`.
 5. **Apply post-onboarding Home Assistant security hygiene:**
-   - Configure HTTP brute-force protection and recorder/log caps in
-     `/var/lib/home-assistant/config/configuration.yaml`:
+   - **Configure HTTP server IP banning strictly in the UI (`2026.12.4`):**
+     Do **not** add an `http:` block to
+     `/var/lib/home-assistant/config/configuration.yaml`. In Home Assistant
+     `2026.12.4`, `http:` YAML configuration is migrated once
+     (`yaml_migration_done`) to `.storage/http` (`stable`/`pending` pair) and
+     subsequently **ignored** with repair issue
+     `yaml_still_present_after_migration` (*"HTTP YAML configuration is ignored
+     after migration"*, `breaks_in_ha_version="2027.2.0"`). Fresh `2026.12.4`
+     boots without an `http:` YAML block mark `yaml_migration_done: true` with
+     defaults `ip_ban_enabled: true` and `login_attempts_threshold: -1`
+     (**automated IP banning is inactive** until configured in the UI).
+     1. Open **Settings → System → Network → HTTP server**.
+     2. Keep **Enable IP banning** enabled and set **Login attempts before
+        ban** (`login_attempts_threshold`) to **`5`**.
+     3. Save — Home Assistant stages the update under `.storage/http`
+        `pending`, restarts, and begins a **5-minute confirmation trial**
+        (`AUTO_REVERT_DELAY = 5 minutes`). Confirm within 5 minutes to promote
+        `pending` → `stable` (`pending: null`); if unconfirmed after 5 minutes,
+        if apply fails, or in recovery mode, Home Assistant automatically
+        reverts to `stable`.
+     4. Verify the effective persisted configuration on Pi NVMe as `root`
+        (never in Git) and confirm zero `http:` block in `configuration.yaml`
+        and zero HTTP repair issues in the UI:
 
-     ```yaml
-     # Operator-managed on Pi NVMe ONLY (never in Git)
-     http:
-       ip_ban_enabled: true
-       login_attempts_threshold: 5
-     ```
+        ```sh
+        sudo jq '{
+          ip_ban_enabled: .data.stable.ip_ban_enabled,
+          login_attempts_threshold: .data.stable.login_attempts_threshold,
+          pending: .data.pending,
+          yaml_migration_done: .data.yaml_migration_done
+        }' /var/lib/home-assistant/config/.storage/http
+        # Expect: ip_ban_enabled=true, login_attempts_threshold=5, pending=null, yaml_migration_done=true
+        ```
+
+     5. **Loopback SSH-tunnel IP-ban caveat:** If repeated failed logins over
+        the Phase 1 SSH tunnel ever ban `127.0.0.1`, remove the `127.0.0.1`
+        entry from `/var/lib/home-assistant/config/ip_bans.yaml` as `root` and
+        restart `home-assistant`.
+   - Keep `recorder:` (`purge_keep_days: 14`, `auto_purge: true`,
+     `commit_interval: 5`) and `logger: { default: warning }` in
+     `/var/lib/home-assistant/config/configuration.yaml` (§4.3 — still
+     supported in YAML).
 
    - **Do NOT enable arbitrary command-execution integrations** (`shell_command`,
      `command_line` services, or unguarded `rest_command`) without separate
@@ -1045,12 +1089,65 @@ pairing the household's existing **Home Assistant Voice Preview Edition**
    # Expect strictly 127.0.0.1:10200 and 127.0.0.1:10300 (NEVER 0.0.0.0 or [::])
    ```
 
-2. **Zero HA admin tokens & disjoint model storage:** Neither Wyoming container
-   mounts `/var/lib/home-assistant/config` nor receives any Home Assistant
-   credential. Model weights download once over outbound HTTPS on first startup
-   into `/var/lib/home-assistant/wyoming/{whisper,piper}` (excluded from
+2. **Zero HA admin tokens, disjoint model storage, & strict offline Whisper startup:**
+   Neither Wyoming container mounts `/var/lib/home-assistant/config` nor
+   receives any Home Assistant credential. Model weights download once over
+   outbound HTTPS on first startup into
+   `/var/lib/home-assistant/wyoming/{whisper,piper}` (excluded from
    `age -e -R` config backups); thereafter the entire Assist pipeline operates
    **100% offline** with **zero cloud speech processing**.
+   - **Offline Whisper startup transition (`rhasspy/wyoming-whisper:3.13.0`,
+     `sha256:cc2de7bc...`):** The pinned Whisper image sets `HF_HOME=/data`.
+     `WYO_WHISPER_LOCAL_FILES_ONLY=1` causes `wyoming_faster_whisper` to pass
+     `local_files_only=True` to `faster_whisper.WhisperModel(download_root="/data")`,
+     while `HF_HUB_OFFLINE=1` is **also** required because
+     `rhasspy/faster-whisper-tiny-int8` omits `tokenizer.json` and
+     `faster_whisper` calls `tokenizers.Tokenizer.from_pretrained("openai/whisper-tiny")`
+     without forwarding `local_files_only=True` (loading the cached tokenizer
+     from `$HF_HOME/hub/models--openai--whisper-tiny` without outbound Hugging
+     Face revision checks only when `HF_HUB_OFFLINE=1`). `wyoming-piper:2.5.7`
+     already loads cached `<voice>.onnx` + `<voice>.onnx.json` directly from
+     `/data` with zero outbound network calls unless missing or
+     `--update-voices` is passed (never passed), so `wyoming-piper` keeps
+     `environment` strictly empty.
+   - **Transition steps (after initial model + tokenizer download succeeds):**
+     1. Confirm **both** cached directories exist and are non-empty on Pi NVMe
+        (fail-closed):
+
+        ```sh
+        set -euo pipefail
+        WHISPER_DIR="/var/lib/home-assistant/wyoming/whisper"
+        for rel in "models--rhasspy--faster-whisper-tiny-int8" "hub/models--openai--whisper-tiny"; do
+          target="${WHISPER_DIR}/${rel}"
+          if [ ! -d "$target" ] || [ -z "$(ls -A "$target")" ]; then
+            echo "MISSING_WHISPER_CACHE: ${target}" >&2
+            exit 1
+          fi
+        done
+        echo "OK: Whisper model and tokenizer caches present"
+        ```
+
+     2. Set `WYOMING_WHISPER_OFFLINE=1` in `/opt/secure-home/home-assistant/.env`
+        (default `0` preserves first-time acquisition), recreate
+        `wyoming-whisper`
+        (`docker compose -f /opt/secure-home/home-assistant/docker-compose.yml --profile voice-local up -d wyoming-whisper`),
+        and verify `docker inspect --format '{{.State.Health.Status}}' wyoming-whisper`
+        reports `healthy`.
+     3. **Controlled model refresh:** Temporarily set
+        `WYOMING_WHISPER_OFFLINE=0`, update the model or pinned `linux/arm64`
+        digest, recreate and confirm the new model + tokenizer caches under
+        `/var/lib/home-assistant/wyoming/whisper`, then restore
+        `WYOMING_WHISPER_OFFLINE=1` and recreate.
+   - **Verification boundary (honest status separation):**
+     - **Static Compose validation & pinned-image source inspection:** Verified
+       offline (`tests/test_home_assistant_deploy.py`, inspecting pinned
+       `rhasspy/wyoming-whisper@sha256:cc2de7bc...`).
+     - **Disposable-fixture cache-layout check:** Verified offline in
+       `tests/test_home_assistant_deploy.py` (proving missing/empty model or
+       tokenizer directories fail nonzero).
+     - **Live WAN-outage cold-restart runtime verification:** **Explicitly
+       UNVERIFIED** until operator-tested on `home-agent-pi` with WAN
+       disconnected.
 3. **Critical multi-homed `eth0` Local network URL pin:** Because
    `home-agent-pi` has both wired `eth0` (`$LAN_SUBNET`) and `tailscale0`
    (`100.64.x.y`), open **Settings → System → Network** in Home Assistant and:
@@ -1146,10 +1243,12 @@ OpenSSH `ssh-keygen -Y` manifest signing):
   **cannot decrypt its own backups**.
 - **Strictly OFF the Pi (NEVER on `home-agent-pi` NVMe):** Generate the `age`
   keypair on the operator workstation (`age-keygen`) and store the private
-  decryption key (`AGE-SECRET-KEY-...`) exclusively in **1Password** and an
-  offline emergency recovery sheet — **never** on `home-agent-pi`, **never** in
-  Git, and **never** on the off-host backup server holding the encrypted
-  archives.
+  decryption key (`AGE-SECRET-KEY-...`) exclusively off-Pi in **1Password**
+  (primary vault), complemented by optional secondary digital custody (e.g., a
+  second password manager such as Bitwarden) **and** a separate printed
+  physical offline emergency recovery sheet — **never** on `home-agent-pi`,
+  **never** in Git, and **never** on the off-host backup server holding the
+  encrypted archives.
 - **Why adjacent `.sha256` sidecars alone are NOT sufficient (Finding D):**
   A `.sha256` file sitting beside `.tar.zst.age` on the same backup storage
   detects accidental bit-rot ONLY — an attacker with write access to backup
@@ -1188,9 +1287,11 @@ OpenSSH `ssh-keygen -Y` manifest signing):
   `systemd` timer) so the script can read `0700 root:root`
   `/var/lib/home-assistant/config` and stage files in `0700 root:root`
   `/var/lib/home-assistant/backups`.
-- **Host packages:** Requires `age`, `zstd`, `sqlite3`, `jq`, and `openssh-client`
-  (`ssh-keygen` for optional `-Y sign`; install `age` and `zstd` with
-  `sudo apt-get install -y --no-install-recommends age zstd`).
+- **Host packages:** Requires `age`, `zstd`, `unattended-upgrades`, `sqlite3`,
+  `jq`, and `openssh-client` (`ssh-keygen` for optional `-Y sign`; install the
+  Stage A package set up front with
+  `sudo apt-get install -y --no-install-recommends age zstd unattended-upgrades sqlite3 jq`
+  so `verify-host-readiness.sh` and encrypted backups pass on the first run).
 
 **Backup separation for optional V1 voice models:** `/var/lib/home-assistant/wyoming/`
 lives strictly outside `/var/lib/home-assistant/config` and is deliberately
@@ -1312,6 +1413,13 @@ open SQLite WAL descriptors.** Choose one of two consistent methods:
 | **Weekly encrypted snapshot** | `4` most recent weekly archives | Off-host storage | Monthly freeze-and-verify against independent trust anchor + decryption + `tar --list` + `PRAGMA integrity_check;` spot check on the operator workstation |
 | **Monthly encrypted snapshot** | `3` most recent monthly archives | Off-host storage | Quarterly review of retention size, `allowed_signers`, & key custody |
 | **Pre-upgrade snapshot** | Mandatory before every Home Assistant digest bump; retain `>= 30` days | Off-host storage + trusted 5-tuple in **1Password** + temporary local encrypted copy during upgrade window | Verified against **1Password** `archive_sha256` / `manifest_sha256` / `repo_digest` before any rollback (§12) |
+
+- **Planned off-host backup destination (UniFi NAS tier):** The planned
+  off-host backup architecture uses a local **UniFi NAS** destination with
+  **native NAS-managed replication to AWS S3 or UniFi Cloud Storage** (no
+  custom cloud-storage adapters in this repository), explicitly deferred until
+  the UniFi NAS arrives alongside automated recurring encrypted backups and the
+  `HA-O4` clean-media restore drill.
 
 ---
 
@@ -1552,7 +1660,7 @@ service credentials are **strictly non-overlapping trust domains**:
 | **Optional V1 Wyoming speech workers (`wyoming-whisper`, `wyoming-piper`)** | Local stateless audio/text workers — **Stage A** | **ZERO credentials / ZERO HA admin tokens** (model weights only in `/var/lib/home-assistant/wyoming/`) | Home Assistant Container over loopback (`127.0.0.1:10300`, `127.0.0.1:10200`) | Direct LAN/Tailscale clients (zero LAN port publish), `/var/lib/home-assistant/config`, `/run/secure-home/secrets/`, `/var/lib/secure-home/` |
 | **Future Secure Home read-only HA user (`svc_platform_ha_read`, non-admin, `local_only: true`, bounded LLAT)** | Platform control plane — **Stage B ONLY** (gated on Proposed [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md) acceptance) | Future Stage B operator vault option (e.g. Bitwarden Secrets Manager `bws` per Proposed ADR-0025; **NOT required for Stage A**) → atomically materialized `0400` file in `noswap` `tmpfs` `/run/secure-home/secrets/ha_read_token` | `services/control-plane/src/home-assistant/` (`HomeAssistantCredentialBox`) only | **Home Assistant container itself** (never mounts `/run/secure-home/secrets/`), `household-openfga`, `services/runner-control`, B4 agent sandboxes, `apps/web`, `services/workers/*`, Git |
 | **Future OpenFGA keys (`openfga_client_key`, `openfga_authn_config.yaml`) & Agent Workload signing keys** | Platform control plane — **Stage B / Post-ADR-0026 & ADR-0027 ONLY** | `noswap` `tmpfs` `/run/secure-home/secrets/` (`0400`) | Dedicated Secure Home control-plane / OpenFGA containers only | **Home Assistant container** (zero filesystem or network reach), B4 agent sandboxes, Git |
-| **Backup decryption key (`age` private key)** | Human owner — **Stage A+** | **1Password** + offline emergency recovery sheet (`age -e -R` public recipient file only on Pi) | Human owner on trusted workstation during verified restore | **`home-agent-pi` NVMe**, Home Assistant container, Secure Home containers, off-host backup server, Git |
+| **Backup decryption key (`age` private key)** | Human owner — **Stage A+** | **1Password** + optional secondary digital custody (e.g., Bitwarden) + separate printed physical offline emergency recovery sheet (`age -e -R` public recipient file only on Pi) | Human owner on trusted workstation during verified restore | **`home-agent-pi` NVMe**, Home Assistant container, Secure Home containers, off-host backup server, Git |
 
 **Key invariant:** Stage A requires **zero** Secure Home credentials, **zero**
 Bitwarden Secrets Manager (`bws`) configuration, **zero** OpenFGA stores,
@@ -1584,10 +1692,11 @@ Stage A.
    VLAN with WAN port-forwards disabled (`8123/tcp`, `443/tcp`, `22/tcp`), and
    has zero Tailscale Funnel configuration.
 4. **Confirm 1Password + `age` keypair readiness (off-Pi):** Generate the `age`
-   keypair on the operator workstation, save the private key in **1Password** +
-   offline recovery sheet, and stage **only** the public recipient key
-   (`age1...`) into `/opt/secure-home/config/backup-age-recipients.txt` on the
-   Pi.
+   keypair on the operator workstation, save the private key in **1Password**
+   (plus optional secondary digital custody such as Bitwarden) and a separate
+   printed physical offline recovery sheet, and stage **only** the public
+   recipient key (`age1...`) into
+   `/opt/secure-home/config/backup-age-recipients.txt` on the Pi.
 5. **Confirm Tailscale roadmap item:** Track migration to a dedicated
    Tailscale server identity + restricted ACL policy **before January 30, 2027**
    key expiry (non-blocking for Stage A Phase 1 onboarding, which uses loopback
@@ -1604,10 +1713,10 @@ Stage A.
 | Step | Action | Verification gate |
 |---|---|---|
 | **0. Governance gate** | Confirm `ADR-0028` accepted via the live `ADR-0021`/`ADR-0023` governance registry, narrow `deploy/` amendment + `deploy/home-assistant/` merged (PR-2), and explicit operator execution authorization granted. | Reviewed `linux/arm64` `@sha256:` digests pinned in `deploy/home-assistant/` (`home-assistant` + optional `wyoming-whisper` & `wyoming-piper`). |
-| **1. Standalone boot prep (memory cgroup)** | Install `age` and `zstd` (plus Track 3 packages), run `sudo bash deploy/pi/prepare-host.sh --apply --memory-cgroup-only` (FAT32-safe, requires no `--lan-subnet`, touches zero users/firewall/Stage B files), and reboot cleanly. | `grep -qw memory /sys/fs/cgroup/cgroup.controllers`; `docker info --format '{{.MemoryLimit}}'` = `true`; `timedatectl` synced (`America/Chicago`). |
+| **1. Standalone boot prep (memory cgroup)** | Install Stage A host prerequisites (`sudo apt-get install -y --no-install-recommends age zstd unattended-upgrades sqlite3 jq`) so `verify-host-readiness.sh` passes on the first run, run `sudo bash deploy/pi/prepare-host.sh --apply --memory-cgroup-only` (FAT32-safe, requires no `--lan-subnet`, touches zero users/firewall/Stage B files), and reboot cleanly. | `grep -qw memory /sys/fs/cgroup/cgroup.controllers`; `docker info --format '{{.MemoryLimit}}'` = `true`; `timedatectl` synced (`America/Chicago`). |
 | **2. Stage A host prep & Phase 1 `nftables` lock-down** | Run `sudo bash deploy/pi/prepare-host.sh --apply --stage stage-a --lan-subnet "<LAN_SUBNET_CIDR>" --ha-firewall-phase phase1` (installs `10-secure-home-table-scoped.conf`, `/etc/docker/daemon.json`, `99-secure-home.conf`, `unattended-upgrades`, and Phase 1 non-loopback `8123/tcp` drop; snapshots prior live `table inet secure_home_host`; **retains** `bluez` & `avahi-daemon`; preserves existing SSH `authorized_keys`/`sshd`/`sudo`/`tmux`; skips all Stage B `secure-home` user / `openfga` / `/run/secure-home/secrets` provisioning; arms 120s table-scoped `secure-home-remote-rollback` timer); verify second SSH session, cancel rollback timer, and create `/var/lib/home-assistant/{config,backups,wyoming/whisper,wyoming/piper}` + `/opt/secure-home/home-assistant`. | `sudo bash deploy/pi/verify-host-readiness.sh --stage stage-a --expected-ha-firewall-phase phase1 --require-onboarding-ready` (live kernel Phase 1 isolation) and `sudo bash deploy/pi/check-drift.sh --stage stage-a` (on-disk drift only) both exit `0`; separate external workstation probe confirms `:8123` is unreachable over LAN/Tailscale; zero Stage B `secure-home` user or `/run/secure-home/secrets` mount exists. |
 | **3. Stage & launch HA Container (+ optional `voice-local`)** | Stage reviewed `deploy/home-assistant/` into `/opt/secure-home/home-assistant/`, pull pinned `linux/arm64` digests, and run `docker compose -f /opt/secure-home/home-assistant/docker-compose.yml --profile voice-local up -d` (omit `--profile voice-local` if deploying core HA only). | `docker inspect` shows `Health=healthy`, `Restarts=0`, `Privileged=false`, `NetworkMode=host`, `Memory=2147483648` for HA; `wyoming-whisper` & `wyoming-piper` report `healthy` (empirically confirming pinned image entrypoint, container UID, and Python socket healthcheck compatibility against `0750` `/data` per PR-2 / `HA-O3`) with `ss -tlpn` showing ONLY `127.0.0.1:10300` and `127.0.0.1:10200` (zero LAN ports); remote LAN/Tailscale probe to `:8123` is dropped. |
-| **4. Phase 1 Owner Onboarding** | Execute the Owner Onboarding Checklist (§14.3) **exclusively** via `ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi` → `http://127.0.0.1:8123`, storing credentials + TOTP MFA in **1Password**. | Owner account + TOTP MFA active; `http.ip_ban_enabled: true` + `recorder` purge set; SSH tunnel closed. |
+| **4. Phase 1 Owner Onboarding** | Execute the Owner Onboarding Checklist (§14.3) **exclusively** via `ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi` → `http://127.0.0.1:8123`, storing credentials + TOTP secret (seed / OTP URI) in **1Password**. | Owner account + TOTP MFA active; UI-managed HTTP IP-ban threshold (`5`) confirmed in `.storage/http` (`pending: null`, zero `http:` YAML block); `recorder` purge & `logger: warning` set in `configuration.yaml`; SSH tunnel closed. |
 | **5. Backup #1 (post-onboarding encrypted snapshot)** | Run Cold Method A (§10.2) as `root` with `age -e -R /opt/secure-home/config/backup-age-recipients.txt` (capturing `/var/lib/home-assistant/config` ONLY, excluding `/var/lib/home-assistant/wyoming/`, writing post-encryption manifest & optional `ssh-keygen -Y sign`), copy off-host, record the trusted 5-tuple (`timestamp_utc`, `archive_filename`, `archive_sha256`, `manifest_sha256`, `repo_digest`) off-storage in **1Password**, and freeze-and-verify + test decrypt on workstation (§11 Step 3). | `PRAGMA integrity_check;` = `ok`; workstation freeze-and-verify against **1Password** digests (+ optional `ssh-keygen -Y verify`) passes; test decrypt succeeds; zero plaintext archive left on Pi; archive excludes Wyoming model weights. |
 | **6. Phase 2 steady-state `nftables`, Voice PE validation, & mandatory Backup #2** | Transition host firewall cleanly via `sudo bash deploy/pi/prepare-host.sh --apply --stage stage-a --lan-subnet "<LAN_SUBNET_CIDR>" --ha-firewall-phase phase2`, confirm second SSH session, cancel rollback timer, and verify `sudo bash deploy/pi/verify-host-readiness.sh --stage stage-a --expected-ha-firewall-phase phase2` + `sudo bash deploy/pi/check-drift.sh --stage stage-a` (if Voice PE sits on a separate UDM Pro Max IoT VLAN, apply minimum UDM Pro Max rules + narrow Phase-2-only static-IP `8123/tcp` exception per §7.2/§9.3). Pin **Settings → System → Network → Local network URL** to `http://<PI_STATIC_LAN_IP>:8123` (preferring `eth0`), adopt Voice PE via ESPHome (store Noise encryption key in **1Password**), configure Wyoming Whisper (`127.0.0.1:10300`), built-in Conversation, and Wyoming Piper (`127.0.0.1:10200`) on the local Assist pipeline, execute the physical Stage A demonstration **`"Okay Nabu, what time is it?"`** (§9.3), and immediately capture **Backup #2** (§10.2) preserving the configured Voice PE & Assist pipeline with its trusted 5-tuple recorded off-storage in **1Password**. | `verify-host-readiness.sh --stage stage-a --expected-ha-firewall-phase phase2` and `check-drift.sh --stage stage-a` exit `0`; separate operator workstation check confirms `:8123` reaches HA over LAN/Tailscale with MFA while WAN and Tailscale Funnel remain blocked; Voice PE answers **`"Okay Nabu, what time is it?"`** 100% locally with zero cloud speech; Backup #2 verified off-host against **1Password**; zero Stage B services/secrets touched. |
 | **7. Recovery drill (`HA-O4`)** | Schedule and record an authorized backup freeze-and-verify + decryption + clean-directory/replacement-media restore drill (proving dual-replacement forgery and rollback/swap are refused and verifying `/var/lib/home-assistant/wyoming/` rebuilds cleanly) to retire the `UNVERIFIED` restore caveat (§11). | Drill evidence recorded; restored SQLite `PRAGMA integrity_check;` = `ok`. |
@@ -1618,8 +1727,8 @@ Stage A.
 - [ ] Standalone boot prep (`prepare-host.sh --apply --memory-cgroup-only` + reboot) and Stage A Phase 1 (`prepare-host.sh --apply --stage stage-a --ha-firewall-phase phase1`) verified via `verify-host-readiness.sh --stage stage-a --expected-ha-firewall-phase phase1 --require-onboarding-ready` (live kernel Phase 1 isolation) and `check-drift.sh --stage stage-a` (on-disk drift only), plus separate external workstation probe confirming `:8123` is unreachable over LAN/Tailscale (zero Stage B provisioning; `10-secure-home-table-scoped.conf` loaded).
 - [ ] Authorized operator tunnel opened: `ssh -N -L 127.0.0.1:8123:127.0.0.1:8123 home-pi`.
 - [ ] Navigated to `http://127.0.0.1:8123` on operator workstation and created unique non-default owner account (high-entropy password saved in **1Password**).
-- [ ] TOTP MFA enabled immediately under **Profile → Security** (seed + recovery codes saved in **1Password**).
-- [ ] Timezone `America/Chicago`, `http.ip_ban_enabled: true`, `recorder` (`purge_keep_days: 14`, `auto_purge: true`), and `logger: warning` configured on Pi NVMe (`/var/lib/home-assistant/config/configuration.yaml`); zero `shell_command`/`command_line` integrations enabled.
+- [ ] TOTP MFA enabled immediately under **Profile → Security** (TOTP secret / OTP URI saved in **1Password** + optional secondary authenticator; HA `auth_module.totp` does not issue recovery codes).
+- [ ] Timezone `America/Chicago` verified; UI-managed HTTP server IP banning configured under **Settings → System → Network → HTTP server** (**Enable IP banning** enabled, **Login attempts before ban** = `5`, confirmed within the 5-minute restart trial, verified in `/var/lib/home-assistant/config/.storage/http` with `data.stable.ip_ban_enabled == true`, `data.stable.login_attempts_threshold == 5`, `data.pending == null`, `data.yaml_migration_done == true`, zero `http:` YAML block, and zero HTTP repair issues); `recorder` (`purge_keep_days: 14`, `auto_purge: true`) and `logger: warning` configured in `/var/lib/home-assistant/config/configuration.yaml`; zero `shell_command`/`command_line` integrations enabled.
 - [ ] Zero Secure Home service accounts, LLATs, Bitwarden tokens, OpenFGA stores, or Gridwise couplings created; zero HA tokens provided to Wyoming speech containers.
 - [ ] Temporary SSH tunnel closed (`Ctrl+C`).
 - [ ] **Backup #1** (`age -e -R` of `/var/lib/home-assistant/config` excluding `/var/lib/home-assistant/wyoming/`, post-encryption manifest + optional `ssh-keygen -Y sign`) captured as `root`, transferred off-host, trusted 5-tuple recorded off-storage in **1Password**, and freeze-and-verified + spot-decrypted on workstation (private key never on Pi).
@@ -1710,6 +1819,9 @@ sudo bash deploy/pi/check-drift.sh --stage stage-a
 | Voice PE triggers wake word and transcribes, but speaks no audio reply | Home Assistant advertised an unreachable `100.64.x.y` Tailscale TTS URL, or Voice PE on a separate UniFi IoT VLAN cannot reach `8123/tcp` | Pin **Settings → System → Network → Local network URL** explicitly to `http://<PI_STATIC_LAN_IP>:8123` (preferring `eth0`, §9.3); if on a separate UniFi IoT VLAN, allow Voice PE → Pi `8123/tcp` in both UniFi and host `nftables` (§7.2). |
 | `ss -tlpn` shows port `10300` or `10200` bound to `0.0.0.0` or `[::]` | Compose `ports:` omitted `127.0.0.1:` loopback prefix | Stop `--profile voice-local` immediately; enforce `'127.0.0.1:10300:10300'` and `'127.0.0.1:10200:10200'` and re-verify `ss -tlpn`. |
 | First `--profile voice-local` startup times out or Whisper latency feels slow on Pi 5 | One-time model weight download still in progress, or `base-int8` exceeds preferred latency | Check `docker logs wyoming-whisper wyoming-piper` and `/var/lib/home-assistant/wyoming/`; switch `WYOMING_WHISPER_MODEL=tiny-int8` (or evaluate optional future loopback swap to `rhasspy/wyoming-speech-to-phrase` per ADR-0028 §4.10). |
+| `wyoming-whisper` fails startup after setting `WYOMING_WHISPER_OFFLINE=1` | Missing `models--rhasspy--faster-whisper-tiny-int8` or `hub/models--openai--whisper-tiny` under `/var/lib/home-assistant/wyoming/whisper` (`LocalEntryNotFoundError` / `OfflineModeIsEnabled`) | Run the §9.3 fail-closed cache check; temporarily set `WYOMING_WHISPER_OFFLINE=0`, recreate `wyoming-whisper` to populate both model and tokenizer caches, re-verify both directories, then restore `WYOMING_WHISPER_OFFLINE=1`. |
+| UI shows HTTP repair issue `yaml_still_present_after_migration`, IP banning reverted after 5 minutes, or `127.0.0.1` is banned (`403`) | Stale `http:` block left in `configuration.yaml`, UI confirmation trial was not confirmed within 5 minutes, or failed logins over SSH tunnel triggered loopback ban | Remove any `http:` block from `configuration.yaml` and configure under **Settings → System → Network → HTTP server** (confirming within 5 minutes and verifying `.storage/http` per §6 Step 5); if `127.0.0.1` is banned, remove it from `/var/lib/home-assistant/config/ip_bans.yaml` as `root` and restart `home-assistant`. |
+| Owner TOTP authenticator lost or owner password forgotten | HA's built-in `auth_module.totp` does not issue recovery codes | Re-import the TOTP secret (seed / OTP URI) from **1Password**; for root-on-Pi lockout recovery, stop `home-assistant` and move `/var/lib/home-assistant/config/.storage/auth_module.totp` aside to reset TOTP, or reset the owner password with `docker exec home-assistant python3 -m homeassistant --script auth -c /config change_password <username> <new_password>`. |
 
 ---
 

@@ -128,6 +128,9 @@ services:
       - '${WYOMING_WHISPER_COMPUTE_TYPE:-int8}'
       - '--beam-size'
       - '${WYOMING_WHISPER_BEAM_SIZE:-1}'
+    environment:
+      HF_HUB_OFFLINE: '${WYOMING_WHISPER_OFFLINE:-0}'
+      WYO_WHISPER_LOCAL_FILES_ONLY: '${WYOMING_WHISPER_OFFLINE:-0}'
     networks:
       - voice_local
     ports:

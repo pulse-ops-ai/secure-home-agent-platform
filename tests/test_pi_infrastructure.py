@@ -6037,3 +6037,192 @@ def test_post_pr193_finding3_and_adversarial_live_firewall_real_namespace(
 
     _run_finding3_live_readiness_matrix(p1_root, p1_env, p2_root, p2_env, _run_ns_file)
     _run_b1_and_codex_p1_bypass_matrix(p1_root, p1_env, p2_root, p2_env, _run_ns_conf)
+
+
+def test_prepare_host_exit_trap_temp_cleanup_and_exit_code_preservation(tmp_path: Path) -> None:
+    """Track 1 regression: post-main() EXIT trap never hits unbound locals or leaks TMPDIR files."""
+    isolated_tmp = tmp_path / "tmpdir"
+    isolated_tmp.mkdir()
+    tmp_env = {"TMPDIR": str(isolated_tmp)}
+
+    def _assert_no_tmpdir_leaks(context: str) -> None:
+        leftover = sorted(p.name for p in isolated_tmp.iterdir())
+        assert leftover == [], f"{context}: leaked temp files in TMPDIR: {leftover}"
+
+    # 1. Structural guard: script-global temp paths, rc-preserving cleanup, no early exit 0
+    prep_src = (DEPLOY_PI / "prepare-host.sh").read_text(encoding="utf-8")
+    assert 'PREPARE_HOST_CHANGED_TRACK_FILE=""' in prep_src
+    assert 'PREPARE_HOST_PLAN_REMOTE_FILE=""' in prep_src
+    assert "local git_commit changed_track_file" not in prep_src
+    assert "local rc=$?" in prep_src
+    assert 'return "$rc"' in prep_src
+    assert (
+        'log_info "Staging run complete (${mode}). '
+        'Live systemd/sshd/nft/docker actions skipped by design."\n    exit 0' not in prep_src
+    )
+    assert (
+        'log_info "Dry-run complete (--check). '
+        'Zero files written and zero services modified."\n    exit 0' not in prep_src
+    )
+
+    # 2. Successful --apply (initial + idempotent repeat) & --check fall through closing `}`
+    #    of main(), destroying all local variables BEFORE the top-level EXIT trap runs.
+    root_ok = _seed_staging_root(tmp_path / "ok-stage-a", operator="piop")
+    for label, mode_flag in (
+        ("stage-a check", "--check"),
+        ("stage-a apply #1", "--apply"),
+        ("stage-a apply #2 (idempotent)", "--apply"),
+    ):
+        res = _run_bash(
+            DEPLOY_PI / "prepare-host.sh",
+            mode_flag,
+            "--stage",
+            "stage-a",
+            "--root",
+            str(root_ok),
+            "--lan-subnet",
+            "198.51.100.0/24",
+            "--ha-firewall-phase",
+            "phase1",
+            env_extra=tmp_env,
+        )
+        assert res.returncode == 0, f"{label}: {res.stdout}{res.stderr}"
+        assert "unbound variable" not in res.stderr, f"{label}: {res.stderr}"
+        _assert_no_tmpdir_leaks(label)
+
+    # 3. Genuine failure: damaged provenance (exit 2) preserves exit 2 & zero leaks
+    prov_file = root_ok / "opt" / "secure-home" / "provenance.json"
+    prov_file.write_text("{corrupt-json\n", encoding="utf-8")
+    damaged_res = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--stage",
+        "stage-a",
+        "--root",
+        str(root_ok),
+        "--lan-subnet",
+        "198.51.100.0/24",
+        "--ha-firewall-phase",
+        "phase1",
+        env_extra=tmp_env,
+    )
+    assert damaged_res.returncode == 2, damaged_res.stdout + damaged_res.stderr
+    assert "unbound variable" not in damaged_res.stderr
+    _assert_no_tmpdir_leaks("damaged provenance exit 2")
+
+    # 4. Genuine failure AFTER mktemp (symlink target in Python planner -> exit 1) cleans both files
+    root_sym = _seed_staging_root(tmp_path / "sym-after-mktemp", operator="piop")
+    (root_sym / "etc" / "docker").mkdir(parents=True)
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}\n", encoding="utf-8")
+    (root_sym / "etc" / "docker" / "daemon.json").symlink_to(outside)
+    sym_res = _run_bash(
+        DEPLOY_PI / "prepare-host.sh",
+        "--apply",
+        "--stage",
+        "stage-a",
+        "--root",
+        str(root_sym),
+        "--lan-subnet",
+        "198.51.100.0/24",
+        "--ha-firewall-phase",
+        "phase1",
+        env_extra=tmp_env,
+    )
+    assert sym_res.returncode == 1, sym_res.stdout + sym_res.stderr
+    assert "Refusing to operate on symlink" in sym_res.stderr
+    assert "unbound variable" not in sym_res.stderr
+    _assert_no_tmpdir_leaks("symlink failure after mktemp exit 1")
+
+    # 5. Injected abort / signal paths (ERR -> 99, SIGTERM -> 143, SIGINT -> 130):
+    #    exact exit code preserved, persistent rollback succeeds, zero leaked TMPDIR files!
+    for label, extra_flags, expected_rc in (
+        ("injected ERR", {"SECURE_HOME_TEST_FAIL_AFTER_REMOTE": "1"}, 99),
+        ("injected SIGTERM", {"SECURE_HOME_TEST_SIGNAL_AFTER_REMOTE": "TERM"}, 143),
+        ("injected SIGINT", {"SECURE_HOME_TEST_SIGNAL_AFTER_REMOTE": "INT"}, 130),
+    ):
+        root_sig = _seed_staging_root(tmp_path / f"sig-{expected_rc}", operator="piop")
+        (root_sig / "etc").mkdir(parents=True, exist_ok=True)
+        orig_nft = "# prior nftables\ntable inet prior_only {}\n"
+        (root_sig / "etc" / "nftables.conf").write_text(orig_nft, encoding="utf-8")
+        sig_res = _run_bash(
+            DEPLOY_PI / "prepare-host.sh",
+            "--apply",
+            "--stage",
+            "stage-a",
+            "--root",
+            str(root_sig),
+            "--lan-subnet",
+            "198.51.100.0/24",
+            "--ha-firewall-phase",
+            "phase1",
+            env_extra={**tmp_env, **extra_flags},
+        )
+        assert sig_res.returncode == expected_rc, (
+            f"{label}: expected exit {expected_rc}, got {sig_res.returncode}: "
+            f"{sig_res.stdout}{sig_res.stderr}"
+        )
+        assert "unbound variable" not in sig_res.stderr, f"{label}: {sig_res.stderr}"
+        assert (root_sig / "etc" / "nftables.conf").read_text(encoding="utf-8") == orig_nft
+        _assert_no_tmpdir_leaks(label)
+
+    # 6. Post-disable verification failure path (exit 1) AND arbitrary return/exit codes
+    #    (0, 1, 2, 130, 143) exercising top-level cleanup_temp_files EXIT trap after function return
+    root_pd = _seed_staging_root(tmp_path / "post-disable-cleanup", operator="piop")
+    pd_cmd = (
+        f'source "{DEPLOY_PI / "prepare-host.sh"}"\n'
+        "run_sim() {\n"
+        '  PREPARE_HOST_CHANGED_TRACK_FILE=""\n'
+        '  PREPARE_HOST_PLAN_REMOTE_FILE=""\n'
+        "  trap cleanup_temp_files EXIT\n"
+        '  PREPARE_HOST_CHANGED_TRACK_FILE="$(mktemp)"\n'
+        '  PREPARE_HOST_PLAN_REMOTE_FILE="$(mktemp)"\n'
+        f'  handle_post_disable_verification_failure "{root_pd}" 1 "" "" 0\n'
+        "  exit 1\n"
+        "}\n"
+        "run_sim\n"
+    )
+    pd_res = subprocess.run(
+        ["bash", "-c", pd_cmd],
+        env={**os.environ, **tmp_env},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pd_res.returncode == 1, pd_res.stdout + pd_res.stderr
+    assert "unbound variable" not in pd_res.stderr
+    assert (root_pd / "opt" / "secure-home" / "provenance.incomplete.json").is_file()
+    _assert_no_tmpdir_leaks("post-disable verification failure exit 1")
+
+    for rc in (0, 1, 2, 130, 143):
+        # Verify BOTH returning off a function's closing `}` AND explicit `exit $rc`
+        for how in ("return", "exit"):
+            if how == "return" and rc != 0:
+                end_stmt = f"return {rc};"
+            elif how == "return":
+                end_stmt = ""
+            else:
+                end_stmt = f"exit {rc};"
+            body = (
+                "run_fn() {\n"
+                "  local dummy=1\n"
+                '  PREPARE_HOST_CHANGED_TRACK_FILE="$(mktemp)"\n'
+                '  PREPARE_HOST_PLAN_REMOTE_FILE="$(mktemp)"\n'
+                f"  {end_stmt}\n"
+                "}\n"
+                "trap cleanup_temp_files EXIT\n"
+                "run_fn\n"
+            )
+            rc_res = subprocess.run(
+                ["bash", "-c", f'source "{DEPLOY_PI / "prepare-host.sh"}"\n{body}'],
+                env={**os.environ, **tmp_env},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert rc_res.returncode == rc, (
+                f"cleanup_temp_files ({how} {rc}): got {rc_res.returncode}: "
+                f"{rc_res.stdout}{rc_res.stderr}"
+            )
+            assert "unbound variable" not in rc_res.stderr
+            _assert_no_tmpdir_leaks(f"cleanup_temp_files ({how} {rc})")
