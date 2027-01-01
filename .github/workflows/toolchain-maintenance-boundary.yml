@@ -176,7 +176,7 @@ jobs:
       - name: Package the candidate payload for the subject domain
         run: tar -C /tmp -cf /tmp/candidate-payload.tar candidate
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: subject-input
           path: |
@@ -227,7 +227,7 @@ jobs:
             --candidate-root /tmp/subject/candidate \
             --out /tmp/subject-result
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: subject-result
@@ -379,7 +379,7 @@ jobs:
           echo "MAN-TS7-01 remains an owner control: re-confirm head, base, merge tree and"
           echo "protected authorities at merge. This run does not admit a merge."
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: maintenance-evidence
           path: maintenance-evidence.json
