@@ -52,6 +52,7 @@ from .const import (
     CORRELATION_ID_RE,
     DEFAULT_TIMEOUT_SECONDS,
     DISALLOWED_HTTP200_OUTCOME_FALLBACKS,
+    EXPECTED_TTS_PROTOCOL,
     FORBIDDEN_CONFIG_KEYS,
     FORBIDDEN_OUTBOUND_HEADERS,
     HA_ENTITY_ID_RE,
@@ -418,6 +419,10 @@ def read_bridge_bearer_token(
     """
     try:
         validated_path = validate_token_file_path(path)
+    except InvalidConfigError as err:
+        raise TokenFileError(str(err), reason_code="credential_path_invalid") from err
+
+    try:
         resolved_uid = validate_posix_id(
             expected_uid,
             field_name="expected_token_uid",
@@ -429,7 +434,7 @@ def read_bridge_bearer_token(
             default=_default_posix_gid(),
         )
     except InvalidConfigError as err:
-        raise TokenFileError(str(err), reason_code="credential_path_invalid") from err
+        raise TokenFileError(str(err), reason_code=err.reason_code) from err
 
     if max_bytes <= 0 or max_bytes > MAX_TOKEN_FILE_BYTES:
         raise TokenFileError("Invalid credential file read bound", reason_code="invalid_bound")
@@ -1125,12 +1130,17 @@ def parse_and_validate_bridge_response(
             bridge_outcome=raw_outcome,
         )
     tts_status = raw_tts.get("status")
+    tts_protocol = raw_tts.get("protocol")
     tts_audio_bytes = raw_tts.get("audioBytes")
+    tts_chunk_count = raw_tts.get("chunkCount")
     if (
         not isinstance(tts_status, str)
         or tts_status not in ALLOWED_TTS_STATUSES
+        or tts_protocol != EXPECTED_TTS_PROTOCOL
         or type(tts_audio_bytes) is not int
         or tts_audio_bytes < 0
+        or type(tts_chunk_count) is not int
+        or tts_chunk_count < 0
     ):
         return BridgeTurnResult(
             ok=False,

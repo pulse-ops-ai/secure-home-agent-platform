@@ -606,6 +606,19 @@ def test_read_bridge_bearer_token_valid_and_fail_closed_cases(tmp_path: Path) ->
         core.read_bridge_bearer_token(valid_file, expected_gid=st.st_gid + 1)
     assert gid_err.value.reason_code == "credential_file_gid_mismatch"
 
+    # Invalid expected UID/GID MUST propagate exact invalid_expected_token_* reason codes
+    for bad_uid in (-1, True, False):
+        with pytest.raises(core.TokenFileError) as bad_uid_err:
+            core.read_bridge_bearer_token(valid_file, expected_uid=bad_uid)
+        assert bad_uid_err.value.reason_code == "invalid_expected_token_uid"
+        assert sample not in str(bad_uid_err.value)
+
+    for bad_gid in (-1, True, False):
+        with pytest.raises(core.TokenFileError) as bad_gid_err:
+            core.read_bridge_bearer_token(valid_file, expected_gid=bad_gid)
+        assert bad_gid_err.value.reason_code == "invalid_expected_token_gid"
+        assert sample not in str(bad_gid_err.value)
+
     # Missing file
     with pytest.raises(core.TokenFileError) as missing_err:
         core.read_bridge_bearer_token(tmp_path / "does-not-exist")
@@ -1136,14 +1149,20 @@ def test_strict_bridge_response_binding_contract_and_contradiction_refusal() -> 
         assert not res.ok and res.reason_code == "contradictory_outcome"
         assert res.spoken_text == const.SPOKEN_INVALID_RESPONSE
 
-    # Invalid warnings / invalid tts summary
+    # Invalid warnings / invalid tts summary (including protocol & chunkCount)
     assert _check(_base(warnings="not-a-list")).reason_code == "invalid_warnings"
     assert _check(_base(warnings=["not-a-dict"])).reason_code == "invalid_warnings"
     for bad_tts in (
         None,
-        {"status": "bogus", "audioBytes": 0},
-        {"status": "skipped", "audioBytes": True},
-        {"status": "skipped", "audioBytes": -1},
+        {"status": "bogus", "protocol": "wyoming-piper", "audioBytes": 0, "chunkCount": 0},
+        {"status": "skipped", "audioBytes": 0, "chunkCount": 0},
+        {"status": "skipped", "protocol": "other-tts", "audioBytes": 0, "chunkCount": 0},
+        {"status": "skipped", "protocol": "wyoming-piper", "audioBytes": True, "chunkCount": 0},
+        {"status": "skipped", "protocol": "wyoming-piper", "audioBytes": -1, "chunkCount": 0},
+        {"status": "skipped", "protocol": "wyoming-piper", "audioBytes": 0},
+        {"status": "skipped", "protocol": "wyoming-piper", "audioBytes": 0, "chunkCount": True},
+        {"status": "skipped", "protocol": "wyoming-piper", "audioBytes": 0, "chunkCount": False},
+        {"status": "skipped", "protocol": "wyoming-piper", "audioBytes": 0, "chunkCount": -1},
     ):
         res = _check(_base(tts=bad_tts))
         assert not res.ok and res.reason_code == "invalid_tts_summary"
@@ -1156,6 +1175,23 @@ def test_strict_bridge_response_binding_contract_and_contradiction_refusal() -> 
         ("contradictory", "No, the Main Garage Door is closed."),
         ("fresh_open", "Yes, it is closed."),
         ("closing", "I cannot confirm. The garage door is closed."),
+        ("stale", "It's shut."),
+        ("unknown", "It's closed."),
+        ("unavailable", "That's closed."),
+        ("stale", "Closed."),
+        ("unknown", "Garage closed."),
+        ("unavailable", "Garage door closed."),
+        ("contradictory", "All clear, garage closed."),
+        ("stale", "Main Garage Door: closed."),
+        ("unknown", "Confirmed: closed."),
+        ("stale", "The garage's closed."),
+        ("unknown", "The garage door's closed."),
+        ("unavailable", "The garage door is completely closed."),
+        ("stale", "The garage door is all closed."),
+        ("unknown", "The garage door is securely closed."),
+        ("unavailable", "The garage door is safely closed."),
+        ("stale", "The garage door is fully closed."),
+        ("unknown", "The garage door is still closed."),
     ):
         res = _check(
             _base(
@@ -1168,19 +1204,44 @@ def test_strict_bridge_response_binding_contract_and_contradiction_refusal() -> 
         assert res.reason_code == "contradictory_spoken_claim"
         assert res.spoken_text == const.SPOKEN_INVALID_RESPONSE
 
-    # Every truthful wording.ts non-closed phrasing MUST pass cleanly with ZERO false positives!
+    # Every truthful non-closed phrasing in wording.ts MUST pass with ZERO false positives!
     truthful_non_closed_cases = (
         ("fresh_open", "No, the Main Garage Door is open."),
         ("fresh_open", "Yes, the Main Garage Door is open."),
         ("fresh_open", "The Main Garage Door is open."),
+        (
+            "fresh_open",
+            "No, the Main Garage Door is open (fresh reading observed at 2026-01-01T00:00:00Z).",
+        ),
         ("opening", "No, the Main Garage Door is currently opening and is not closed."),
+        ("opening", "The Main Garage Door is currently opening and is not closed."),
+        (
+            "opening",
+            "No, the Main Garage Door is currently opening "
+            "(not closed; fresh reading observed at 2026-01-01T00:00:00Z).",
+        ),
         (
             "closing",
-            "The Main Garage Door is currently closing and is not yet confirmed closed.",
+            "No, the Main Garage Door is currently closing and is not yet confirmed closed.",
+        ),
+        ("closing", "The Main Garage Door is currently closing and is not yet confirmed closed."),
+        (
+            "closing",
+            "The Main Garage Door is currently closing "
+            "(not yet confirmed closed; fresh reading observed at 2026-01-01T00:00:00Z).",
         ),
         (
             "stopped_or_partial",
             "No, the Main Garage Door is stopped or partially open and is not closed.",
+        ),
+        (
+            "stopped_or_partial",
+            "The Main Garage Door is stopped or partially open and is not closed.",
+        ),
+        (
+            "stopped_or_partial",
+            "No, the Main Garage Door is stopped or partially open "
+            "(not closed; fresh reading observed at 2026-01-01T00:00:00Z).",
         ),
         (
             "stale",
@@ -1189,8 +1250,19 @@ def test_strict_bridge_response_binding_contract_and_contradiction_refusal() -> 
         ),
         (
             "stale",
+            "I cannot confirm whether the Main Garage Door is closed "
+            "because the last reading is stale. Audit logging is currently buffered locally.",
+        ),
+        (
+            "stale",
             "The Main Garage Door last reported closed at 11:45 AM, "
             "which is stale and cannot be confirmed.",
+        ),
+        (
+            "stale",
+            "Cannot confirm current state of the Main Garage Door as fresh: "
+            "the last known reading was closed (observed at 2026-01-01T00:00:00Z), "
+            "which is stale and exceeds the freshness window.",
         ),
         (
             "unknown",
@@ -1198,20 +1270,93 @@ def test_strict_bridge_response_binding_contract_and_contradiction_refusal() -> 
             "because its current state is unknown.",
         ),
         (
+            "unknown",
+            "Cannot confirm whether the Main Garage Door is closed: "
+            "its current state is unknown (state_unknown).",
+        ),
+        (
             "unavailable",
             "I cannot confirm whether the Main Garage Door is closed "
             "because its state is currently unavailable.",
+        ),
+        (
+            "unavailable",
+            "Cannot confirm whether the Main Garage Door is closed: "
+            "the configured door resource is currently unavailable or not mapped "
+            "on the control plane.",
         ),
         (
             "contradictory",
             "I cannot confirm whether the Main Garage Door is closed "
             "because the sensors reported conflicting readings.",
         ),
-        ("solar_fresh", "Your Roof Solar is currently generating 4,200 watts."),
-        ("clarification_needed", "Which garage door would you like me to check: Left or Right?"),
+        (
+            "contradictory",
+            "Cannot confirm whether the Main Garage Door is closed: "
+            "sensors reported conflicting readings (open, closed; reason: sensor_conflict) "
+            "and I will not pick a side.",
+        ),
+        ("solar_fresh", "Your Roof Solar is currently generating 0 watts."),
+        ("solar_fresh", "Your Roof Solar is currently generating 4,250 watts."),
+        (
+            "solar_stale",
+            "I cannot confirm current solar generation for Roof Solar "
+            "because the last reading is stale.",
+        ),
+        (
+            "solar_unknown",
+            "I cannot report current solar generation for Roof Solar "
+            "because solar telemetry is unknown.",
+        ),
+        (
+            "solar_unavailable",
+            "I cannot report current solar generation for Roof Solar "
+            "because solar telemetry is currently unavailable.",
+        ),
+        (
+            "solar_ambiguous",
+            "I cannot report current solar generation for Roof Solar "
+            "because solar sensors reported conflicting readings.",
+        ),
+        (
+            "clarification_needed",
+            "I am not sure which garage door you mean. "
+            "The configured garage door is Main Garage Door.",
+        ),
+        (
+            "clarification_needed",
+            "Which garage door would you like me to check: Main Garage Door or Side Garage Door?",
+        ),
+        (
+            "clarification_needed",
+            "I am not sure which solar meter you mean. The configured solar meter is Roof Solar.",
+        ),
+        (
+            "clarification_needed",
+            "Which solar meter would you like me to check: Roof Solar or Barn Solar?",
+        ),
+        (
+            "clarification_needed",
+            "Could you clarify which household device you want me to check?",
+        ),
         (
             "refused_ungranted",
             "I cannot open, close, or change household devices. I can only check read-only status.",
+        ),
+        (
+            "refused_ungranted",
+            "I cannot accept internal device identifiers. "
+            "Please ask using the household name instead.",
+        ),
+        ("refused_ungranted", "I do not have access to that device or capability."),
+        ("refused_ungranted", "That status check is not enabled for this agent profile."),
+        (
+            "refused_ungranted",
+            "I can only check read-only garage door status and solar generation.",
+        ),
+        (
+            "refused_ungranted",
+            "I could not understand that request. Please ask a plain-text status question.",
         ),
     )
     for outcome_kind, honest_speech in truthful_non_closed_cases:
@@ -1226,6 +1371,18 @@ def test_strict_bridge_response_binding_contract_and_contradiction_refusal() -> 
             f"false positive on truthful speech ({outcome_kind}): {honest_speech!r}"
         )
         assert res.spoken_text == honest_speech
+
+    # Also verify wording.ts non-HTTP-200 denial/degraded strings never trigger false positives.
+    for extra_wording in (
+        "I cannot check that because your identity could not be verified.",
+        "I am not permitted to check that for this caller.",
+        "I cannot check that right now because household authorization is unavailable.",
+        "I cannot check that right now because a required home service is temporarily unavailable.",
+        "I cannot handle this request because the agent execution profile check failed.",
+        "Unable to check the Main Garage Door: the control plane is operating in a degraded "
+        "fail-closed state (unavailable dependency: policy-decision-point, code: degraded).",
+    ):
+        assert core.claims_affirmative_garage_closed(extra_wording) is False, extra_wording
 
 
 def test_async_send_turn_offloads_credential_file_read_to_worker_thread(
@@ -2120,6 +2277,40 @@ def test_e2e_script_uses_single_shot_exit_trap_and_frontend_config_components() 
     assert "trap cleanup EXIT INT TERM" not in script_text
     assert "\nfrontend:\n" in script_text
     assert "\nconfig:\n" in script_text
+    assert '--credential-file "$WORK_DIR/secrets/ha_voice_bridge_credential"' in script_text
+
+
+def test_harness_stage_b_config_flow_payload_pins_host_credential_uid_gid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """S1: Stage (b) ConfigFlow submits host credential UID/GID so non-root operators succeed."""
+    harness = _load_harness_module()
+    const, core = _load_component_core_modules()
+    ha = _install_fake_ha_2026_12_4(monkeypatch)
+    flow_cls = ha["config_flow"].SecureHomeAssistConfigFlow
+    flow_cls._configured_unique_ids.clear()
+
+    cred_path = _write_cred_file(tmp_path / "e2e_host.cred", f"{_make_sample_cred('e2e')}\n")
+    st = cred_path.stat()
+
+    payload = harness.build_ha_config_flow_payload(cred_path)
+    assert payload["bridge_url"] == const.DEFAULT_BRIDGE_URL
+    assert payload["token_file_path"] == const.DEFAULT_TOKEN_FILE_PATH
+    assert payload["expected_token_uid"] == str(st.st_uid)
+    assert payload["expected_token_gid"] == str(st.st_gid)
+
+    cfg = core.BridgeClientConfig.from_mapping(payload)
+    assert cfg.expected_token_uid == st.st_uid
+    assert cfg.expected_token_gid == st.st_gid
+
+    async def _submit_flow() -> None:
+        flow = flow_cls()
+        created = await flow.async_step_user(payload)
+        assert created["type"] == "create_entry"
+        assert created["data"]["expected_token_uid"] == st.st_uid
+        assert created["data"]["expected_token_gid"] == st.st_gid
+
+    asyncio.run(_submit_flow())
 
 
 def test_harness_check_syntax_and_wyoming_framing_offline() -> None:

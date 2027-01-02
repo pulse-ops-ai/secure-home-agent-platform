@@ -639,6 +639,25 @@ def _run_ws_assist_intent(
                 raise RuntimeError(f"assist_pipeline error event: {event}")
 
 
+def build_ha_config_flow_payload(credential_file: Path) -> dict[str, Any]:
+    """Build Stage (b) ConfigFlow payload pinned to host credential UID/GID.
+
+    When a non-root workstation operator launches disposable HA (which runs as
+    UID 0:0 inside the container), passing the bind-mounted credential file's
+    POSIX UID/GID aligns 2D ownership verification and exercises ConfigFlow
+    UID/GID configuration live.
+    """
+    st = credential_file.stat()
+    return {
+        "bridge_url": "http://127.0.0.1:8787/v1/assist/conversation",
+        "token_file_path": "/run/secure-home/secrets/ha_voice_bridge_credential",
+        "allowed_satellite_ids": "",
+        "timeout_seconds": 5.0,
+        "expected_token_uid": str(st.st_uid),
+        "expected_token_gid": str(st.st_gid),
+    }
+
+
 def run_e2e_verification(args: argparse.Namespace) -> dict[str, Any]:
     """Execute stages (a)-(e) against disposable local containers."""
     report: dict[str, Any] = {"ok": False, "stages": {}}
@@ -687,20 +706,14 @@ def run_e2e_verification(args: argparse.Namespace) -> dict[str, Any]:
         raise RuntimeError(f"Failed to start secure_home_assist config flow: HTTP {status}")
     flow_id = json.loads(flow_raw.decode("utf-8"))["flow_id"]
 
+    config_flow_payload = build_ha_config_flow_payload(Path(args.credential_file))
     status, finish_raw = _ha_http_request(
         "127.0.0.1",
         args.ha_port,
         "POST",
         f"/api/config/config_entries/flow/{flow_id}",
         headers=ha_headers,
-        body=json.dumps(
-            {
-                "bridge_url": "http://127.0.0.1:8787/v1/assist/conversation",
-                "token_file_path": "/run/secure-home/secrets/ha_voice_bridge_credential",
-                "allowed_satellite_ids": "",
-                "timeout_seconds": 5.0,
-            }
-        ).encode("utf-8"),
+        body=json.dumps(config_flow_payload).encode("utf-8"),
     )
     if status != 200 or json.loads(finish_raw.decode("utf-8")).get("type") != "create_entry":
         raise RuntimeError(f"Config flow completion failed: HTTP {status} {finish_raw!r}")
@@ -875,10 +888,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if not (args.ha_port and args.whisper_port and args.piper_port and args.bridge_state_file):
+    if not (
+        args.ha_port
+        and args.whisper_port
+        and args.piper_port
+        and args.credential_file
+        and args.bridge_state_file
+    ):
         parser.error(
             "Verification mode requires --ha-port, --whisper-port, --piper-port, "
-            "and --bridge-state-file (or pass --check-syntax)."
+            "--credential-file, and --bridge-state-file (or pass --check-syntax)."
         )
 
     result = run_e2e_verification(args)

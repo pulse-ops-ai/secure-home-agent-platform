@@ -479,4 +479,5 @@ python3 "$HARNESS_PY" \
   --ha-port "$HA_PORT" \
   --whisper-port "$WHISPER_PORT" \
   --piper-port "$PIPER_PORT" \
+  --credential-file "$WORK_DIR/secrets/ha_voice_bridge_credential" \
   --bridge-state-file "$WORK_DIR/bridge-state/bridge-state.json"

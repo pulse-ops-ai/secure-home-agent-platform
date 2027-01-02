@@ -165,17 +165,24 @@ DISALLOWED_HTTP200_OUTCOME_FALLBACKS: Mapping[str, tuple[str, str]] = {
 }
 
 ALLOWED_TTS_STATUSES: frozenset[str] = frozenset({"skipped", "synthesized", "unavailable"})
+EXPECTED_TTS_PROTOCOL = "wyoming-piper"
 
 # Conservative affirmative garage-closed claim detectors used strictly when
 # confirmedClosed is False so contradictory speech fails closed.
 AFFIRMATIVE_CLOSED_CLAIM_RE: re.Pattern[str] = re.compile(
     r"(?:"
     r"(?:^|\b)(?:(?:the|your|my)\s+)?(?:[a-z0-9_-]+\s+){0,4}"
-    r"(?:garage(?:\s+door)?|door)\s+(?:is|are|appears\s+to\s+be|remains)\s+"
-    r"(?:currently\s+|now\s+|confirmed\s+|definitely\s+|fully\s+)?(?:closed|shut)\b"
+    r"(?:garage(?:\s+door)?|door)"
+    r"(?:\s*:\s*|\s+(?:is|are|appears\s+to\s+be|remains|looks|shows)\s+|'s\s+|\s+)"
+    r"(?:(?:currently|now|still|confirmed|definitely|completely|securely|safely|all|fully)\s+)*"
+    r"(?:closed|shut)\b"
     r"|^\s*yes\b[^.!?;]{0,80}\b(?:closed|shut)\b"
-    r"|(?:^|\b)(?:it|that)\s+(?:is|'s)\s+"
-    r"(?:currently\s+|now\s+|confirmed\s+|definitely\s+|fully\s+)?(?:closed|shut)\b"
+    r"|(?:^|\b)(?:it|that)(?:\s+is|'s)\s+"
+    r"(?:(?:currently|now|still|confirmed|definitely|completely|securely|safely|all|fully)\s+)*"
+    r"(?:closed|shut)\b"
+    r"|^\s*(?:(?:confirmed|status|result|state)\s*:\s*)?"
+    r"(?:(?:currently|now|still|confirmed|definitely|completely|securely|safely|all|fully)\s+)*"
+    r"(?:closed|shut)\s*$"
     r")",
     re.IGNORECASE,
 )
@@ -185,7 +192,7 @@ NON_AFFIRMATIVE_CLOSED_QUALIFIER_RE: re.Pattern[str] = re.compile(
     r"not|never|cannot\s+confirm|can't\s+confirm|unable\s+to\s+confirm|"
     r"could\s+not\s+confirm|couldn't\s+confirm|whether|if|uncertain|"
     r"unconfirmed|unsure|unknown|unavailable|stale|conflicting|"
-    r"contradictory|last\s+reported|last\s+observed|previously|was\s+last"
+    r"contradictory|last\s+reported|last\s+observed|last\s+known|previously|was\s+last"
     r")\b",
     re.IGNORECASE,
 )
