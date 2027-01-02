@@ -151,7 +151,7 @@ export type VoiceCallerSessionResolver = (input: {
 }) => Promise<VoiceCallerSessionResolution> | VoiceCallerSessionResolution
 
 export interface AssistTtsSummary {
-  readonly status: 'synthesized' | 'unavailable'
+  readonly status: 'synthesized' | 'unavailable' | 'skipped'
   readonly protocol: 'wyoming-piper'
   readonly audioBytes: number
   readonly chunkCount: number
@@ -191,7 +191,10 @@ export interface AssistConversationResponse {
 }
 
 export interface VoiceAssistAuditEvent {
-  readonly eventType: 'voice_assist.authn.failed' | 'voice_assist.conversation.completed'
+  readonly eventType:
+    | 'voice_assist.authn.failed'
+    | 'voice_assist.request.rejected'
+    | 'voice_assist.conversation.completed'
   readonly occurredAt: string
   readonly conversationId: string
   readonly correlationId: string
@@ -210,7 +213,7 @@ export interface VoiceAssistAuditEvent {
   readonly profileName?: string
   readonly profileVersion?: string
   readonly profileDigest?: string
-  readonly ttsStatus: 'synthesized' | 'unavailable'
+  readonly ttsStatus: 'synthesized' | 'unavailable' | 'skipped'
   readonly ttsAudioBytes: number
 }
 
@@ -468,23 +471,21 @@ function buildHeaderMapFromRawHeaders(rawHeaders: readonly string[]): AssistHead
   return Object.freeze(result)
 }
 
-function extractSafeConversationIdHint(raw: unknown): string {
-  if (!isPlainRecord(raw)) {
-    return 'unknown'
-  }
-  const candidate = raw['conversationId']
-  if (typeof candidate === 'string' && SAFE_CORRELATION_ID_RE.test(candidate.trim())) {
-    return candidate.trim()
-  }
-  return 'unknown'
-}
+const SKIPPED_TTS_SUMMARY: AssistTtsSummary = Object.freeze({
+  status: 'skipped' as const,
+  protocol: 'wyoming-piper' as const,
+  audioBytes: 0,
+  chunkCount: 0,
+})
 
-function sanitizeSpokenText(text: string, secretToScrub?: string): string {
-  if (
-    containsRawSubstrateEntityId(text) ||
-    (secretToScrub !== undefined && secretToScrub.length > 0 && text.includes(secretToScrub))
-  ) {
+function sanitizeSpokenText(text: string, secretsToScrub: readonly string[] = []): string {
+  if (containsRawSubstrateEntityId(text)) {
     return 'I cannot safely speak that response.'
+  }
+  for (const secret of secretsToScrub) {
+    if (secret.length > 0 && text.includes(secret)) {
+      return 'I cannot safely speak that response.'
+    }
   }
   return text
 }
@@ -558,15 +559,13 @@ export class VoiceAssistBridge {
         : this.#nextSafeId('req', seq)
 
     // 1. Reject client-supplied spoofed identity headers fail-closed BEFORE any
-    //    session lookup, intent dispatch, or control-plane call.
+    //    body inspection, session lookup, TTS call, or control-plane call.
     const spoofedHeaders = detectAssistSpoofedHeaders(input.headers)
     if (spoofedHeaders.length > 0) {
-      const conversationId = extractSafeConversationIdHint(input.body)
-      const tts = await this.#synthesizeSafely(SAFE_UNAUTHENTICATED_SPOKEN_TEXT)
       this.#emitAudit({
         eventType: 'voice_assist.authn.failed',
         occurredAt: this.#clock().toISOString(),
-        conversationId,
+        conversationId: 'unknown',
         correlationId,
         requestId,
         authenticated: false,
@@ -574,13 +573,13 @@ export class VoiceAssistBridge {
         outcomeKind: 'unauthorized',
         reasonCode: 'spoofed_identity_header',
         spoofedHeaderNames: spoofedHeaders,
-        ttsStatus: tts.status,
-        ttsAudioBytes: tts.audioBytes,
+        ttsStatus: SKIPPED_TTS_SUMMARY.status,
+        ttsAudioBytes: 0,
       })
       return Object.freeze({
         status: 401,
         body: Object.freeze({
-          conversationId,
+          conversationId: 'unknown',
           correlationId,
           requestId,
           authenticated: false,
@@ -589,61 +588,33 @@ export class VoiceAssistBridge {
           spokenText: SAFE_UNAUTHENTICATED_SPOKEN_TEXT,
           reasonCode: 'spoofed_identity_header',
           warnings: Object.freeze([]),
-          tts,
+          tts: SKIPPED_TTS_SUMMARY,
         }),
       })
     }
 
-    // 2. Strictly validate the supported Home Assistant Assist request payload.
-    const parsedRequest = validateAssistConversationRequest(input.body)
-    if (!parsedRequest.ok) {
-      const tts = await this.#synthesizeSafely(SAFE_INVALID_REQUEST_SPOKEN_TEXT)
-      return Object.freeze({
-        status: 400,
-        body: Object.freeze({
-          conversationId: parsedRequest.conversationId,
-          correlationId,
-          requestId,
-          authenticated: false,
-          outcomeKind: 'invalid_request' as const,
-          confirmedClosed: false,
-          spokenText: SAFE_INVALID_REQUEST_SPOKEN_TEXT,
-          reasonCode: 'invalid_assist_request',
-          warnings: Object.freeze([]),
-          tts,
-        }),
-      })
-    }
-
-    const assistRequest = parsedRequest.value
-
-    // 3. Enforce strict Bearer authentication — wake word, satelliteId,
-    //    areaHint, and spoken utterance NEVER grant identity or authority!
+    // 2. Enforce strict Bearer authentication BEFORE body validation or TTS —
+    //    wake word, satelliteId, areaHint, and spoken utterance NEVER grant
+    //    identity or authority, and unauthenticated callers cannot trigger TTS.
     const extractedBearer = extractAssistBearerCredential(input.headers)
     if (!extractedBearer.ok) {
-      const tts = await this.#synthesizeSafely(SAFE_UNAUTHENTICATED_SPOKEN_TEXT)
       this.#emitAudit({
         eventType: 'voice_assist.authn.failed',
         occurredAt: this.#clock().toISOString(),
-        conversationId: assistRequest.conversationId,
+        conversationId: 'unknown',
         correlationId,
         requestId,
         authenticated: false,
         httpStatus: 401,
         outcomeKind: 'unauthorized',
         reasonCode: extractedBearer.reasonCode,
-        ...(assistRequest.satelliteId !== undefined
-          ? { satelliteId: assistRequest.satelliteId }
-          : {}),
-        ...(assistRequest.wakeWord !== undefined ? { wakeWord: assistRequest.wakeWord } : {}),
-        ...(assistRequest.areaHint !== undefined ? { areaHint: assistRequest.areaHint } : {}),
-        ttsStatus: tts.status,
-        ttsAudioBytes: tts.audioBytes,
+        ttsStatus: SKIPPED_TTS_SUMMARY.status,
+        ttsAudioBytes: 0,
       })
       return Object.freeze({
         status: 401,
         body: Object.freeze({
-          conversationId: assistRequest.conversationId,
+          conversationId: 'unknown',
           correlationId,
           requestId,
           authenticated: false,
@@ -652,12 +623,13 @@ export class VoiceAssistBridge {
           spokenText: SAFE_UNAUTHENTICATED_SPOKEN_TEXT,
           reasonCode: extractedBearer.reasonCode,
           warnings: Object.freeze([]),
-          tts,
+          tts: SKIPPED_TTS_SUMMARY,
         }),
       })
     }
 
-    // 4. Resolve verified caller session strictly from the Bearer credential.
+    // 3. Resolve verified caller session strictly from the Bearer credential
+    //    BEFORE parsing or validating the untrusted request body.
     let session: VoiceCallerSessionResolution
     try {
       session = await this.#sessionResolver({
@@ -673,29 +645,23 @@ export class VoiceAssistBridge {
     }
 
     if (!session.authenticated) {
-      const tts = await this.#synthesizeSafely(SAFE_UNAUTHENTICATED_SPOKEN_TEXT)
       this.#emitAudit({
         eventType: 'voice_assist.authn.failed',
         occurredAt: this.#clock().toISOString(),
-        conversationId: assistRequest.conversationId,
+        conversationId: 'unknown',
         correlationId,
         requestId,
         authenticated: false,
         httpStatus: 401,
         outcomeKind: 'unauthorized',
         reasonCode: session.reasonCode,
-        ...(assistRequest.satelliteId !== undefined
-          ? { satelliteId: assistRequest.satelliteId }
-          : {}),
-        ...(assistRequest.wakeWord !== undefined ? { wakeWord: assistRequest.wakeWord } : {}),
-        ...(assistRequest.areaHint !== undefined ? { areaHint: assistRequest.areaHint } : {}),
-        ttsStatus: tts.status,
-        ttsAudioBytes: tts.audioBytes,
+        ttsStatus: SKIPPED_TTS_SUMMARY.status,
+        ttsAudioBytes: 0,
       })
       return Object.freeze({
         status: 401,
         body: Object.freeze({
-          conversationId: assistRequest.conversationId,
+          conversationId: 'unknown',
           correlationId,
           requestId,
           authenticated: false,
@@ -704,10 +670,47 @@ export class VoiceAssistBridge {
           spokenText: SAFE_UNAUTHENTICATED_SPOKEN_TEXT,
           reasonCode: session.reasonCode,
           warnings: Object.freeze([]),
-          tts,
+          tts: SKIPPED_TTS_SUMMARY,
         }),
       })
     }
+
+    // 4. Strictly validate the supported Home Assistant Assist request payload
+    //    only AFTER caller authentication succeeds.
+    const parsedRequest = validateAssistConversationRequest(input.body)
+    if (!parsedRequest.ok) {
+      this.#emitAudit({
+        eventType: 'voice_assist.request.rejected',
+        occurredAt: this.#clock().toISOString(),
+        conversationId: parsedRequest.conversationId,
+        correlationId,
+        requestId,
+        authenticated: true,
+        httpStatus: 400,
+        outcomeKind: 'invalid_request',
+        reasonCode: 'invalid_assist_request',
+        delegatedActorSub: session.delegatedActorSub,
+        ttsStatus: SKIPPED_TTS_SUMMARY.status,
+        ttsAudioBytes: 0,
+      })
+      return Object.freeze({
+        status: 400,
+        body: Object.freeze({
+          conversationId: parsedRequest.conversationId,
+          correlationId,
+          requestId,
+          authenticated: true,
+          outcomeKind: 'invalid_request' as const,
+          confirmedClosed: false,
+          spokenText: SAFE_INVALID_REQUEST_SPOKEN_TEXT,
+          reasonCode: 'invalid_assist_request',
+          warnings: Object.freeze([]),
+          tts: SKIPPED_TTS_SUMMARY,
+        }),
+      })
+    }
+
+    const assistRequest = parsedRequest.value
 
     // 5. Invoke governed HomeStatusAgent (v1.1.0) -> @secure-home/agent-sdk ->
     //    real HTTP control-plane endpoint with strict per-request token isolation.
@@ -742,12 +745,12 @@ export class VoiceAssistBridge {
 
     const agentResult = await agent.ask(assistRequest.utterance, runContext)
 
-    // 6. Render concise, truth-preserving, leak-free spoken response and
-    //    synthesize through local Wyoming Piper over real loopback TCP.
-    const spokenText = sanitizeSpokenText(
-      renderSpokenHomeStatusResponse(agentResult),
+    // 6. Render concise, truth-preserving, leak-free spoken response (scrubbing
+    //    BOTH inbound and forwarded bearer credentials) and synthesize via Piper.
+    const spokenText = sanitizeSpokenText(renderSpokenHomeStatusResponse(agentResult), [
+      extractedBearer.credential,
       requestBearer,
-    )
+    ])
     const tts = await this.#synthesizeSafely(spokenText)
 
     const httpStatus = this.#mapResultHttpStatus(agentResult)
@@ -857,6 +860,9 @@ export class VoiceAssistBridge {
     if (result.kind === 'unauthorized') {
       return result.status
     }
+    if (result.kind === 'profile_denied') {
+      return 403
+    }
     if (result.kind === 'degraded') {
       return result.status === 503 || result.degradedSource === 'transport_error' ? 503 : 502
     }
@@ -933,13 +939,34 @@ export async function startVoiceAssistHttpServer(
   const activeSockets = new Set<Socket>()
 
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    req.on('error', () => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.destroy()
+      }
+    })
+    res.on('error', () => undefined)
+
     const requestPath = (req.url ?? '').split('?')[0] ?? ''
     if (requestPath !== '/v1/assist/conversation') {
-      sendJsonResponse(res, 404, { error: 'not_found' })
+      res.statusCode = 404
+      res.setHeader('content-type', 'application/json')
+      res.setHeader('connection', 'close')
+      res.end(JSON.stringify({ error: 'not_found' }), () => {
+        if (!req.destroyed) {
+          req.destroy()
+        }
+      })
       return
     }
     if (req.method !== 'POST') {
-      sendJsonResponse(res, 405, { error: 'method_not_allowed' })
+      res.statusCode = 405
+      res.setHeader('content-type', 'application/json')
+      res.setHeader('connection', 'close')
+      res.end(JSON.stringify({ error: 'method_not_allowed' }), () => {
+        if (!req.destroyed) {
+          req.destroy()
+        }
+      })
       return
     }
 
@@ -948,11 +975,21 @@ export async function startVoiceAssistHttpServer(
     let oversized = false
 
     req.on('data', (chunk: Buffer) => {
+      if (oversized) {
+        return
+      }
       receivedBytes += chunk.length
       if (receivedBytes > MAX_ASSIST_BODY_BYTES) {
         oversized = true
-        sendJsonResponse(res, 413, { error: 'payload_too_large' })
-        req.destroy()
+        req.pause()
+        res.statusCode = 413
+        res.setHeader('content-type', 'application/json')
+        res.setHeader('connection', 'close')
+        res.end(JSON.stringify({ error: 'payload_too_large' }), () => {
+          if (!req.destroyed) {
+            req.destroy()
+          }
+        })
         return
       }
       chunks.push(chunk)

@@ -168,6 +168,7 @@ export interface HomeStatusFreshClosedResult extends HomeStatusResultBase {
   readonly kind: 'fresh_closed'
   readonly confirmedClosed: true
   readonly position: 'closed'
+  readonly questionPolarity?: HomeStatusQuestionPolarity
   readonly observedAt: string
   readonly resolvedDoor: HomeStatusResolvedDoor
   readonly sdkResult: GetGarageDoorStateResult
@@ -177,6 +178,7 @@ export interface HomeStatusFreshOpenResult extends HomeStatusResultBase {
   readonly kind: 'fresh_open'
   readonly confirmedClosed: false
   readonly position: 'open'
+  readonly questionPolarity?: HomeStatusQuestionPolarity
   readonly observedAt: string
   readonly resolvedDoor: HomeStatusResolvedDoor
   readonly sdkResult: GetGarageDoorStateResult
@@ -186,6 +188,7 @@ export interface HomeStatusOpeningResult extends HomeStatusResultBase {
   readonly kind: 'opening'
   readonly confirmedClosed: false
   readonly position: 'opening'
+  readonly questionPolarity?: HomeStatusQuestionPolarity
   readonly observedAt: string
   readonly resolvedDoor: HomeStatusResolvedDoor
   readonly sdkResult: GetGarageDoorStateResult
@@ -195,6 +198,7 @@ export interface HomeStatusClosingResult extends HomeStatusResultBase {
   readonly kind: 'closing'
   readonly confirmedClosed: false
   readonly position: 'closing'
+  readonly questionPolarity?: HomeStatusQuestionPolarity
   readonly observedAt: string
   readonly resolvedDoor: HomeStatusResolvedDoor
   readonly sdkResult: GetGarageDoorStateResult
@@ -204,6 +208,7 @@ export interface HomeStatusStoppedOrPartialResult extends HomeStatusResultBase {
   readonly kind: 'stopped_or_partial'
   readonly confirmedClosed: false
   readonly position: 'stopped_or_partial'
+  readonly questionPolarity?: HomeStatusQuestionPolarity
   readonly observedAt: string
   readonly resolvedDoor: HomeStatusResolvedDoor
   readonly sdkResult: GetGarageDoorStateResult

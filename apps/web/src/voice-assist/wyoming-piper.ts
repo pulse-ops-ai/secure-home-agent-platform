@@ -400,6 +400,7 @@ export class WyomingPiperClient {
         settled = true
         clearTimeout(timer)
         socket.removeAllListeners()
+        socket.on('error', () => undefined)
         if (!socket.destroyed) {
           socket.destroy()
         }
@@ -443,9 +444,14 @@ export class WyomingPiperClient {
 
         for (const event of events) {
           if (event.type === 'error') {
+            const rawRemoteText = typeof event.data['text'] === 'string' ? event.data['text'] : ''
+            const sanitizedRemoteText = rawRemoteText
+              .replace(/[\u0000-\u001f\u007f]/g, ' ')
+              .trim()
+              .slice(0, 128)
             const remoteText =
-              typeof event.data['text'] === 'string'
-                ? event.data['text'].slice(0, 128)
+              sanitizedRemoteText.length > 0
+                ? sanitizedRemoteText
                 : 'Wyoming TTS server returned an error'
             finish(new WyomingProtocolError('REMOTE_ERROR', remoteText))
             return

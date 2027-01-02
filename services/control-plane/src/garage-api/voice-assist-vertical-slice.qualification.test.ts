@@ -752,7 +752,7 @@ describe('Stage B Voice Assist End-to-End Qualification Suite', () => {
     expect(turn1.body.tts.status).toBe('synthesized')
     expect(turn1.body.tts.audioBytes).toBeGreaterThan(0)
     expect(turn1.body.tts.format).toEqual({ rate: 22_050, width: 2, channels: 1 })
-    expect(openFgaServer.getRecordedChecks()).toHaveLength(3)
+    expect(openFgaServer.getRecordedChecks()).toHaveLength(6)
 
     const audit1 = await controlPlane.auditSink.queryByCorrelationId('corr-q-01')
     assertCausalAuditChain(audit1, 'corr-q-01', [
@@ -1049,6 +1049,7 @@ describe('Stage B Voice Assist End-to-End Qualification Suite', () => {
     expect(turnMissing.body.authenticated).toBe(false)
     expect(turnMissing.body.confirmedClosed).toBe(false)
     expect(turnMissing.body.reasonCode).toBe('missing_credential')
+    expect(turnMissing.body.tts.status).toBe('skipped')
 
     // 5b. Spoofed x-actor-sub header (even with valid Bearer)
     const turnSpoofed = await sendVoiceTurn({
@@ -1061,6 +1062,7 @@ describe('Stage B Voice Assist End-to-End Qualification Suite', () => {
     expect(turnSpoofed.status).toBe(401)
     expect(turnSpoofed.body.authenticated).toBe(false)
     expect(turnSpoofed.body.reasonCode).toBe('spoofed_identity_header')
+    expect(turnSpoofed.body.tts.status).toBe('skipped')
 
     // 5c. Expired JWS -> control-plane B3 rejects 401 + audits household.authn.failed
     const turnExpired = await sendVoiceTurn({

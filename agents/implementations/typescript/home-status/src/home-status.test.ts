@@ -1854,6 +1854,15 @@ describe('Voice PE wake-word prefix normalization and spoken response rendering'
     }
     expect(renderSpokenHomeStatusResponse(rawIdRes)).not.toContain('cover.main_garage_door')
 
+    // Exact raw substrate entity-ID grammar MUST be re-checked AFTER wake-word stripping (S2)
+    for (const dottedAfterWakeWord of ['Hey Jarvis, garage.closed', 'Okay Nabu, foo.bar']) {
+      const dottedRes = await agent.ask(dottedAfterWakeWord, runContext)
+      expect(dottedRes.kind, dottedAfterWakeWord).toBe('refused_ungranted')
+      if (dottedRes.kind === 'refused_ungranted') {
+        expect(dottedRes.refusalReason, dottedAfterWakeWord).toBe('raw_substrate_identifier')
+      }
+    }
+
     const wakeWordOnly = await agent.ask('Hey Jarvis', runContext)
     expect(wakeWordOnly.kind).toBe('refused_ungranted')
     if (wakeWordOnly.kind === 'refused_ungranted') {
@@ -2158,5 +2167,52 @@ describe('Voice PE wake-word prefix normalization and spoken response rendering'
     )
     expect(clarifSpoken).not.toContain('door:garage-')
     expect(clarifSpoken).not.toContain('cover.')
+
+    // Polarity-accurate spoken wording (S3): "is my garage open?" and status queries
+    const makeSingleStateAgent = (position: 'closed' | 'open') =>
+      createHomeStatusAgent({
+        sdk: createHouseholdAgentSdk({
+          baseUrl: TEST_BASE_URL,
+          tokenProvider: () => TEST_BEARER_CREDENTIAL,
+          transport: createSyntheticAgentSdkTransport(() =>
+            createSyntheticJsonResponse(
+              200,
+              makeGarageResponse({
+                outcome: 'known',
+                resource: makeDoorResource(),
+                value: { position },
+                freshness: {
+                  status: 'fresh',
+                  observed_at: '2026-08-06T12:00:00.000Z',
+                  received_at: '2026-08-06T12:00:01.000Z',
+                  max_age_seconds: 60,
+                },
+              }),
+            ),
+          ),
+        }),
+        doorCatalog: SINGLE_DOOR_CATALOG,
+      })
+
+    const openAgent = makeSingleStateAgent('open')
+    const closedAgent = makeSingleStateAgent('closed')
+
+    const openAskOpen = await openAgent.ask('Hey Jarvis, is my garage open?', runContext)
+    expect(renderSpokenHomeStatusResponse(openAskOpen)).toBe('Yes, the Main garage door is open.')
+    const openAskStatus = await openAgent.ask(
+      'Hey Jarvis, what is the garage door status?',
+      runContext,
+    )
+    expect(renderSpokenHomeStatusResponse(openAskStatus)).toBe('The Main garage door is open.')
+
+    const closedAskOpen = await closedAgent.ask('Hey Jarvis, is my garage open?', runContext)
+    expect(renderSpokenHomeStatusResponse(closedAskOpen)).toBe(
+      'No, the Main garage door is closed.',
+    )
+    const closedAskStatus = await closedAgent.ask(
+      'Hey Jarvis, what is the garage door status?',
+      runContext,
+    )
+    expect(renderSpokenHomeStatusResponse(closedAskStatus)).toBe('The Main garage door is closed.')
   })
 })

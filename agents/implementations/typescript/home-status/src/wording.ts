@@ -583,6 +583,7 @@ export function mapSdkResultToHomeStatusResult(
               kind: 'fresh_closed' as const,
               confirmedClosed: true as const,
               position: 'closed' as const,
+              questionPolarity: polarity,
               observedAt,
               message: appendAuditBufferedNotice(baseMessage, warnings),
               warnings,
@@ -607,6 +608,7 @@ export function mapSdkResultToHomeStatusResult(
               kind: 'fresh_open' as const,
               confirmedClosed: false as const,
               position: 'open' as const,
+              questionPolarity: polarity,
               observedAt,
               message: appendAuditBufferedNotice(baseMessage, warnings),
               warnings,
@@ -627,6 +629,7 @@ export function mapSdkResultToHomeStatusResult(
               kind: 'opening' as const,
               confirmedClosed: false as const,
               position: 'opening' as const,
+              questionPolarity: polarity,
               observedAt,
               message: appendAuditBufferedNotice(baseMessage, warnings),
               warnings,
@@ -647,6 +650,7 @@ export function mapSdkResultToHomeStatusResult(
               kind: 'closing' as const,
               confirmedClosed: false as const,
               position: 'closing' as const,
+              questionPolarity: polarity,
               observedAt,
               message: appendAuditBufferedNotice(baseMessage, warnings),
               warnings,
@@ -667,6 +671,7 @@ export function mapSdkResultToHomeStatusResult(
               kind: 'stopped_or_partial' as const,
               confirmedClosed: false as const,
               position: 'stopped_or_partial' as const,
+              questionPolarity: polarity,
               observedAt,
               message: appendAuditBufferedNotice(baseMessage, warnings),
               warnings,
@@ -964,30 +969,45 @@ export function renderSpokenHomeStatusResponse(result: HomeStatusAgentResult): s
   switch (result.kind) {
     case 'fresh_closed': {
       const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
-      return appendSpokenAuditBufferedNotice(`Yes, the ${doorName} is closed.`, result.warnings)
+      const sentence =
+        result.questionPolarity === 'closed_check'
+          ? `Yes, the ${doorName} is closed.`
+          : result.questionPolarity === 'open_check'
+            ? `No, the ${doorName} is closed.`
+            : `The ${doorName} is closed.`
+      return appendSpokenAuditBufferedNotice(sentence, result.warnings)
     }
     case 'fresh_open': {
       const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
-      return appendSpokenAuditBufferedNotice(`No, the ${doorName} is open.`, result.warnings)
+      const sentence =
+        result.questionPolarity === 'closed_check'
+          ? `No, the ${doorName} is open.`
+          : result.questionPolarity === 'open_check'
+            ? `Yes, the ${doorName} is open.`
+            : `The ${doorName} is open.`
+      return appendSpokenAuditBufferedNotice(sentence, result.warnings)
     }
     case 'opening': {
       const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
+      const prefix = result.questionPolarity === 'closed_check' ? 'No, the ' : 'The '
       return appendSpokenAuditBufferedNotice(
-        `No, the ${doorName} is currently opening and is not closed.`,
+        `${prefix}${doorName} is currently opening and is not closed.`,
         result.warnings,
       )
     }
     case 'closing': {
       const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
+      const prefix = result.questionPolarity === 'closed_check' ? 'No, the ' : 'The '
       return appendSpokenAuditBufferedNotice(
-        `No, the ${doorName} is currently closing and is not yet confirmed closed.`,
+        `${prefix}${doorName} is currently closing and is not yet confirmed closed.`,
         result.warnings,
       )
     }
     case 'stopped_or_partial': {
       const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
+      const prefix = result.questionPolarity === 'closed_check' ? 'No, the ' : 'The '
       return appendSpokenAuditBufferedNotice(
-        `No, the ${doorName} is stopped or partially open and is not closed.`,
+        `${prefix}${doorName} is stopped or partially open and is not closed.`,
         result.warnings,
       )
     }

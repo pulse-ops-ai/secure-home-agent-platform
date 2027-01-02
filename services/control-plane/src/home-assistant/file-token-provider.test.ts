@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -49,7 +50,6 @@ describe('FileHomeAssistantTokenProvider', () => {
     expect(inspect(provider400)).not.toContain(val400)
     expect(Object.keys(provider400)).toEqual([])
 
-    // Integrates cleanly with parseReadOnlyHomeAssistantConfig without leaking
     const config = parseReadOnlyHomeAssistantConfig({
       url: 'ws://127.0.0.1:8123/api/websocket',
       credential: provider400,
@@ -57,7 +57,6 @@ describe('FileHomeAssistantTokenProvider', () => {
     expect(config.credential.getAccessToken()).toBe(val400)
     expect(inspect(config)).not.toContain(val400)
 
-    // Supports CRLF single trailing newline and mode 0600
     const val600 = makeSyntheticHaValue('mode600')
     const file600 = join(dir, 'ha-cred-600')
     writeFileSync(file600, `${val600}\r\n`, { mode: 0o600 })
@@ -88,7 +87,7 @@ describe('FileHomeAssistantTokenProvider', () => {
     }
   })
 
-  it('rejects symlinks, directories, missing files, empty/whitespace files, and embedded control characters', () => {
+  it('rejects symlinks, directories, FIFOs without blocking, oversized files, missing/empty files, and embedded control chars', () => {
     const dir = makeTempDir()
     const targetPath = join(dir, 'real-cred')
     const realVal = makeSyntheticHaValue('real')
@@ -107,6 +106,28 @@ describe('FileHomeAssistantTokenProvider', () => {
     mkdirSync(subDir, { mode: 0o700 })
     chmodSync(subDir, 0o700)
     expect(() => new FileHomeAssistantTokenProvider({ filePath: subDir })).toThrow(/regular file/)
+
+    // FIFO (named pipe) rejected immediately without blocking the event loop
+    const fifoPath = join(dir, 'cred-fifo')
+    execFileSync('mkfifo', ['-m', '0400', fifoPath])
+    const startMs = Date.now()
+    expect(() => new FileHomeAssistantTokenProvider({ filePath: fifoPath })).toThrow(/regular file/)
+    expect(Date.now() - startMs).toBeLessThan(500)
+
+    // Oversized file (> maxBytes) rejected without leaking content
+    const oversizedVal = `${makeSyntheticHaValue('oversized')}${'x'.repeat(128)}`
+    const oversizedPath = join(dir, 'oversized-cred')
+    writeFileSync(oversizedPath, oversizedVal, { mode: 0o400 })
+    chmodSync(oversizedPath, 0o400)
+    let caughtOversized: unknown
+    try {
+      new FileHomeAssistantTokenProvider({ filePath: oversizedPath, maxBytes: 64 })
+    } catch (error: unknown) {
+      caughtOversized = error
+    }
+    expect(caughtOversized).toBeInstanceOf(HomeAssistantConfigurationError)
+    expect((caughtOversized as Error).message).toContain('between 1 and 64 bytes')
+    expect((caughtOversized as Error).message).not.toContain(oversizedVal)
 
     // Missing file rejected
     expect(
@@ -129,20 +150,28 @@ describe('FileHomeAssistantTokenProvider', () => {
       /empty or whitespace/,
     )
 
-    // Multiple newlines (embedded newline control char) rejected without leaking secret
-    const multiLineVal = makeSyntheticHaValue('multiline')
-    const multiLinePath = join(dir, 'multiline-cred')
-    writeFileSync(multiLinePath, `${multiLineVal}\n\n`, { mode: 0o400 })
-    chmodSync(multiLinePath, 0o400)
-    let caughtMulti: unknown
-    try {
-      new FileHomeAssistantTokenProvider({ filePath: multiLinePath })
-    } catch (error: unknown) {
-      caughtMulti = error
+    // Embedded \r, \0, \t, and double-\n control characters rejected without leaking secret
+    const controlVariants: ReadonlyArray<{ readonly name: string; readonly suffix: string }> = [
+      { name: 'multiline', suffix: '\n\n' },
+      { name: 'embedded-cr', suffix: '\rpart2' },
+      { name: 'embedded-nul', suffix: '\0part2' },
+      { name: 'embedded-tab', suffix: '\tpart2' },
+    ]
+    for (const variant of controlVariants) {
+      const val = makeSyntheticHaValue(variant.name)
+      const filePath = join(dir, `ctrl-${variant.name}`)
+      writeFileSync(filePath, `${val}${variant.suffix}`, { mode: 0o400 })
+      chmodSync(filePath, 0o400)
+      let caught: unknown
+      try {
+        new FileHomeAssistantTokenProvider({ filePath })
+      } catch (error: unknown) {
+        caught = error
+      }
+      expect(caught, variant.name).toBeInstanceOf(HomeAssistantConfigurationError)
+      expect((caught as Error).message, variant.name).toContain('control characters')
+      expect((caught as Error).message, variant.name).not.toContain(val)
     }
-    expect(caughtMulti).toBeInstanceOf(HomeAssistantConfigurationError)
-    expect((caughtMulti as Error).message).toContain('control characters')
-    expect((caughtMulti as Error).message).not.toContain(multiLineVal)
 
     // Empty filePath rejected
     expect(() => new FileHomeAssistantTokenProvider({ filePath: '   ' })).toThrow(
@@ -162,13 +191,11 @@ describe('FileHomeAssistantTokenProvider', () => {
     const provider = new FileHomeAssistantTokenProvider({ filePath })
     expect(provider.getAccessToken()).toBe(firstVal)
 
-    // Rotate in place cleanly
     writeFileSync(filePath, `${secondVal}\n`, { mode: 0o600 })
     chmodSync(filePath, 0o400)
     provider.reload()
     expect(provider.getAccessToken()).toBe(secondVal)
 
-    // Compromise file permissions -> reload fails closed AND clears cached credential
     chmodSync(filePath, 0o644)
     let reloadErr: unknown
     try {
@@ -181,7 +208,6 @@ describe('FileHomeAssistantTokenProvider', () => {
     expect((reloadErr as Error).message).not.toContain(secondVal)
     expect(() => provider.getAccessToken()).toThrow(/no validated Home Assistant credential/)
 
-    // Restore 0400 -> reload recovers cleanly
     chmodSync(filePath, 0o400)
     provider.reload()
     expect(provider.getAccessToken()).toBe(secondVal)

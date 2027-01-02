@@ -167,9 +167,12 @@ export class FileHomeAssistantTokenProvider implements HomeAssistantTokenProvide
     }
 
     const openFlags =
-      constants.O_RDONLY | (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0)
+      constants.O_RDONLY |
+      (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0) |
+      (typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0)
 
     let fd: number | undefined
+    let buf: Buffer | undefined
     let rawUtf8: string
     try {
       fd = openSync(this.#filePath, openFlags)
@@ -196,7 +199,7 @@ export class FileHomeAssistantTokenProvider implements HomeAssistantTokenProvide
         ])
       }
 
-      const buf = Buffer.allocUnsafe(this.#maxBytes + 1)
+      buf = Buffer.alloc(this.#maxBytes + 1)
       let totalBytes = 0
       while (totalBytes < buf.length) {
         const bytesRead = readSync(fd, buf, totalBytes, buf.length - totalBytes, null)
@@ -229,6 +232,9 @@ export class FileHomeAssistantTokenProvider implements HomeAssistantTokenProvide
         },
       ])
     } finally {
+      if (buf !== undefined) {
+        buf.fill(0)
+      }
       if (fd !== undefined) {
         try {
           closeSync(fd)

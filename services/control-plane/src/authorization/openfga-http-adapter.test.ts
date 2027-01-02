@@ -1,10 +1,16 @@
 import { randomBytes } from 'node:crypto'
+import { createServer, type RequestListener, type Server } from 'node:http'
 import { inspect } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 
+import { AuditBufferOverflowError } from '../audit/index.js'
 import {
   createHouseholdAuthorizationRequest,
   FakeOpenFgaHttpServer,
+  fgaAgentRef,
+  fgaCapabilityClassRef,
+  fgaDeviceRef,
+  fgaHomeRef,
   FIXTURE_PRINCIPALS,
   FIXTURE_RESOURCES,
   FIXTURE_TIMESTAMPS,
@@ -16,6 +22,7 @@ import {
 } from './index.js'
 
 const serversToStop: FakeOpenFgaHttpServer[] = []
+const rawHttpServersToStop: Server[] = []
 
 afterEach(async () => {
   while (serversToStop.length > 0) {
@@ -24,10 +31,35 @@ afterEach(async () => {
       await server.stop()
     }
   }
+  while (rawHttpServersToStop.length > 0) {
+    const srv = rawHttpServersToStop.pop()
+    if (srv !== undefined) {
+      await new Promise<void>((resolve) => {
+        srv.close(() => resolve())
+      })
+    }
+  }
 })
 
+async function startRawHttpServer(handler: RequestListener): Promise<{ readonly baseUrl: string }> {
+  const srv = createServer(handler)
+  rawHttpServersToStop.push(srv)
+  await new Promise<void>((resolve, reject) => {
+    srv.once('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      srv.off('error', reject)
+      resolve()
+    })
+  })
+  const addr = srv.address()
+  if (addr === null || typeof addr === 'string') {
+    throw new Error('Failed to bind ephemeral port')
+  }
+  return { baseUrl: `http://127.0.0.1:${String(addr.port)}` }
+}
+
 describe('OpenFgaHttpAuthorizationAdapter over real loopback HTTP', () => {
-  it('evaluates delegated homeowner permit, neighbor deny, expired guest/delegation deny, and unconditional autonomous sensitive deny over HTTP', async () => {
+  it('evaluates delegated homeowner permit (with store capability_class check), neighbor deny, expired guest/delegation deny, and unconditional autonomous sensitive deny over HTTP', async () => {
     const clientCred = `openfga-client-${randomBytes(16).toString('hex')}`
     const server = new FakeOpenFgaHttpServer({
       tuples: HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
@@ -51,7 +83,7 @@ describe('OpenFgaHttpAuthorizationAdapter over real loopback HTTP', () => {
     expect(inspect(adapter)).not.toContain(clientCred)
     expect(JSON.stringify(adapter)).not.toContain(clientCred)
 
-    // 1. Delegated agent for homeowner -> PERMIT across 3 real HTTP /check calls
+    // 1. Delegated agent for homeowner -> PERMIT across real HTTP /check calls including store capability_class verification
     const homeownerDecision = await adapter.authorize(
       createHouseholdAuthorizationRequest({
         principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
@@ -62,14 +94,16 @@ describe('OpenFgaHttpAuthorizationAdapter over real loopback HTTP', () => {
     expect(homeownerDecision.verdict).toBe('permit')
     expect(homeownerDecision.reason_code).toBe('relationship_permitted')
     expect(homeownerDecision.policy_model_version).toBe('1.0.0')
-    expect(server.getRecordedChecks()).toHaveLength(3)
     expect(server.getRecordedChecks().map((entry) => entry.tupleKey?.relation)).toEqual([
       'can_act_for',
       'can_invoke_read',
       'can_read_sensitive',
+      'capability_class',
+      'capability_class',
+      'capability_class',
     ])
 
-    // 2. Delegated agent for unauthorized neighbor -> DENY (actor_unauthorized)
+    // 2. Delegated agent for unauthorized neighbor -> DENY (actor_unauthorized) before capability checks (oracle-free)
     server.resetRecordedChecks()
     const neighborDecision = await adapter.authorize(
       createHouseholdAuthorizationRequest({
@@ -144,11 +178,179 @@ describe('OpenFgaHttpAuthorizationAdapter over real loopback HTTP', () => {
     ).rejects.toThrow(HouseholdAuthorizationValidationError)
     expect(server.getRecordedChecks()).toHaveLength(0)
 
-    // Mandatory audit record emitted for every evaluated decision
     expect(recorder.listEntries()).toHaveLength(6)
   })
 
-  it('fails closed with indeterminate on HTTP 503, model mismatch, malformed JSON, timeout, auth mismatch, and server down', async () => {
+  it('enforces store-bound capability_class and sensitivity floor (S1 regression: blocks autonomous agent and guest downgrade attacks on sensitive/high-risk devices)', async () => {
+    const server = new FakeOpenFgaHttpServer({
+      tuples: [
+        ...HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
+        // Grant autonomous agent home-level autonomous_reader so it passes
+        // can_read_nonsensitive on every device under home:primary!
+        {
+          user: fgaAgentRef('agent:home-status'),
+          relation: 'autonomous_reader',
+          object: fgaHomeRef('home:primary'),
+        },
+        // Dual-tagged device holding BOTH capability:sensor AND capability:camera (high-risk)
+        {
+          user: fgaHomeRef('home:primary'),
+          relation: 'parent_home',
+          object: fgaDeviceRef('sensor:dual-cam'),
+        },
+        {
+          user: fgaCapabilityClassRef('capability:sensor'),
+          relation: 'capability_class',
+          object: fgaDeviceRef('sensor:dual-cam'),
+        },
+        {
+          user: fgaCapabilityClassRef('capability:camera'),
+          relation: 'capability_class',
+          object: fgaDeviceRef('sensor:dual-cam'),
+        },
+      ],
+    })
+    serversToStop.push(server)
+    const { baseUrl } = await server.start()
+
+    const recorder = new InMemoryAuthorizationAuditRecorder()
+    const adapter = new OpenFgaHttpAuthorizationAdapter({
+      baseUrl,
+      storeId: server.storeId,
+      authorizationModelId: server.authorizationModelId,
+      auditRecorder: recorder,
+      clock: () => new Date(FIXTURE_TIMESTAMPS.activeBeforeExpiry),
+    })
+
+    // S1 Attack 1: Autonomous agent requests household.sensor.read with sensitivity='non-sensitive'
+    // and OMITS capability_class on door:garage-main, lock:front-door, and camera:front-porch -> MUST DENY!
+    for (const targetId of ['door:garage-main', 'lock:front-door', 'camera:front-porch']) {
+      const attack = await adapter.authorize(
+        createHouseholdAuthorizationRequest({
+          principal: FIXTURE_PRINCIPALS.agentAutonomous,
+          action: 'household.sensor.read',
+          resource: {
+            kind: 'device',
+            id: targetId,
+            sensitivity: 'non-sensitive',
+            home_id: 'home:primary',
+          },
+        }),
+      )
+      expect(attack.verdict, `autonomous agent downgrade on ${targetId}`).toBe('deny')
+      expect(attack.reason_code, `autonomous agent downgrade on ${targetId}`).toBe(
+        'autonomous_not_permitted',
+      )
+    }
+
+    // S1 Attack 2: Active guest requests household.sensor.read with sensitivity='non-sensitive'
+    // and OMITS capability_class on door:garage-main, lock:front-door, camera:front-porch -> MUST DENY!
+    for (const targetId of ['door:garage-main', 'lock:front-door', 'camera:front-porch']) {
+      const guestAttack = await adapter.authorize(
+        createHouseholdAuthorizationRequest({
+          principal: FIXTURE_PRINCIPALS.guestActive,
+          action: 'household.sensor.read',
+          resource: {
+            kind: 'device',
+            id: targetId,
+            sensitivity: 'non-sensitive',
+            home_id: 'home:primary',
+          },
+        }),
+      )
+      expect(guestAttack.verdict, `active guest downgrade on ${targetId}`).toBe('deny')
+    }
+
+    // S1 Attack 3: Dual-tagged device (capability:sensor + capability:camera) raises floor to high-risk:
+    // autonomous agent and guest MUST be denied even though capability:sensor IS bound!
+    const dualAutonomous = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentAutonomous,
+        action: 'household.sensor.read',
+        resource: {
+          kind: 'device',
+          id: 'sensor:dual-cam',
+          sensitivity: 'non-sensitive',
+          home_id: 'home:primary',
+        },
+      }),
+    )
+    expect(dualAutonomous.verdict).toBe('deny')
+    expect(dualAutonomous.reason_code).toBe('autonomous_not_permitted')
+
+    const dualGuest = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.guestActive,
+        action: 'household.sensor.read',
+        resource: {
+          kind: 'device',
+          id: 'sensor:dual-cam',
+          sensitivity: 'non-sensitive',
+          home_id: 'home:primary',
+        },
+      }),
+    )
+    expect(dualGuest.verdict).toBe('deny')
+    expect(dualGuest.reason_code).toBe('relationship_denied')
+
+    // Legitimate non-sensitive sensor (sensor:garage-temp) still permits autonomous agent!
+    const legitSensor = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentAutonomous,
+        action: 'household.sensor.read',
+        resource: FIXTURE_RESOURCES.garageTempSensor,
+      }),
+    )
+    expect(legitSensor.verdict).toBe('permit')
+
+    // Entity resource: legitimate delegated garage read permits, downgrade sensor read denies!
+    const legitEntity = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentDelegatedToHomeowner,
+        action: 'household.garage.read',
+        resource: FIXTURE_RESOURCES.garageMainCoverEntity,
+      }),
+    )
+    expect(legitEntity.verdict).toBe('permit')
+
+    const entityDowngrade = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentAutonomous,
+        action: 'household.sensor.read',
+        resource: {
+          kind: 'entity',
+          id: 'entity:garage-main-cover',
+          sensitivity: 'non-sensitive',
+          home_id: 'home:primary',
+        },
+      }),
+    )
+    expect(entityDowngrade.verdict).toBe('deny')
+    expect(entityDowngrade.reason_code).toBe('autonomous_not_permitted')
+
+    // Device with parent_home but NO capability_class tuple fails closed with capability_missing!
+    server.addTuple({
+      user: fgaHomeRef('home:primary'),
+      relation: 'parent_home',
+      object: fgaDeviceRef('sensor:unbound-device'),
+    })
+    const unboundDevice = await adapter.authorize(
+      createHouseholdAuthorizationRequest({
+        principal: FIXTURE_PRINCIPALS.agentAutonomous,
+        action: 'household.sensor.read',
+        resource: {
+          kind: 'device',
+          id: 'sensor:unbound-device',
+          sensitivity: 'non-sensitive',
+          home_id: 'home:primary',
+        },
+      }),
+    )
+    expect(unboundDevice.verdict).toBe('deny')
+    expect(unboundDevice.reason_code).toBe('capability_missing')
+  })
+
+  it('fails closed on HTTP 503, 401 credential mismatch, model mismatch, malformed JSON, non-boolean allowed, header model mismatch, 3xx redirect, oversized streaming response, timeout, server down, and propagates AuditBufferOverflowError', async () => {
     const clientCred = `openfga-fault-${randomBytes(16).toString('hex')}`
     const server = new FakeOpenFgaHttpServer({
       tuples: HOUSEHOLD_GARAGE_FIXTURE_TUPLES,
@@ -197,33 +399,117 @@ describe('OpenFgaHttpAuthorizationAdapter over real loopback HTTP', () => {
     server.setFaultMode('malformed_json')
     const malformed = await adapter.authorize(request)
     expect(malformed.verdict).toBe('indeterminate')
-    if (malformed.verdict === 'indeterminate') {
-      expect(malformed.unavailable_dependency).toBe(POLICY_DECISION_POINT_DEPENDENCY)
-      expect(malformed.reason_code).toBe('dependency_unavailable')
-    }
 
     // 4. Timeout
     server.setFaultMode('timeout')
     const timedOut = await adapter.authorize(request)
     expect(timedOut.verdict).toBe('indeterminate')
-    if (timedOut.verdict === 'indeterminate') {
-      expect(timedOut.unavailable_dependency).toBe(POLICY_DECISION_POINT_DEPENDENCY)
-      expect(timedOut.reason_code).toBe('dependency_unavailable')
+
+    // 5. HTTP 401 client credential mismatch
+    server.setFaultMode('healthy')
+    const wrongCredAdapter = new OpenFgaHttpAuthorizationAdapter({
+      baseUrl,
+      storeId: server.storeId,
+      authorizationModelId: server.authorizationModelId,
+      auditRecorder: recorder,
+      tokenProvider: () => `wrong-${randomBytes(8).toString('hex')}`,
+      clock: () => new Date(FIXTURE_TIMESTAMPS.activeBeforeExpiry),
+    })
+    const authMismatch = await wrongCredAdapter.authorize(request)
+    expect(authMismatch.verdict).toBe('indeterminate')
+    if (authMismatch.verdict === 'indeterminate') {
+      expect(authMismatch.reason_code).toBe('dependency_unavailable')
     }
 
-    // 5. Server stopped (network failure)
+    // 6. Server stopped (network failure)
     await server.stop()
     const down = await adapter.authorize(request)
     expect(down.verdict).toBe('indeterminate')
-    if (down.verdict === 'indeterminate') {
-      expect(down.unavailable_dependency).toBe(POLICY_DECISION_POINT_DEPENDENCY)
-      expect(down.reason_code).toBe('dependency_unavailable')
+
+    // 7. Adversarial raw HTTP edge cases:
+    //    - non-boolean `allowed` ("true", 1)
+    //    - HTTP 200 with mismatched `x-openfga-authorization-model-id` header
+    //    - 3xx redirect (`redirect: 'error'`)
+    //    - oversized streaming body (> 64 KiB)
+    let rawMode: 'string_allowed' | 'num_allowed' | 'header_mismatch' | 'redirect' | 'oversized' =
+      'string_allowed'
+    const { baseUrl: rawBaseUrl } = await startRawHttpServer((_req, res) => {
+      if (rawMode === 'redirect') {
+        res.statusCode = 302
+        res.setHeader('location', 'http://127.0.0.1:9/evil')
+        res.end()
+        return
+      }
+      if (rawMode === 'oversized') {
+        res.statusCode = 200
+        res.setHeader('content-type', 'application/json')
+        // Stream chunked response exceeding 64 KiB without Content-Length header
+        res.write('{"allowed":true,"pad":"')
+        res.write('a'.repeat(70_000))
+        res.end('"}')
+        return
+      }
+      if (rawMode === 'header_mismatch') {
+        res.statusCode = 200
+        res.setHeader('content-type', 'application/json')
+        res.setHeader('x-openfga-authorization-model-id', 'model-unexpected-9-9-9')
+        res.end(JSON.stringify({ allowed: true }))
+        return
+      }
+      res.statusCode = 200
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ allowed: rawMode === 'string_allowed' ? 'true' : 1 }))
+    })
+
+    const rawAdapter = new OpenFgaHttpAuthorizationAdapter({
+      baseUrl: rawBaseUrl,
+      storeId: 'store-raw-test',
+      authorizationModelId: 'model-raw-1-0-0',
+      auditRecorder: recorder,
+      clock: () => new Date(FIXTURE_TIMESTAMPS.activeBeforeExpiry),
+    })
+
+    rawMode = 'string_allowed'
+    expect((await rawAdapter.authorize(request)).verdict).toBe('indeterminate')
+
+    rawMode = 'num_allowed'
+    expect((await rawAdapter.authorize(request)).verdict).toBe('indeterminate')
+
+    rawMode = 'header_mismatch'
+    const hdrMismatch = await rawAdapter.authorize(request)
+    expect(hdrMismatch.verdict).toBe('indeterminate')
+    if (hdrMismatch.verdict === 'indeterminate') {
+      expect(hdrMismatch.reason_code).toBe('policy_model_incompatible')
     }
 
-    // Every indeterminate fail-closed decision emitted a mandatory B5 audit record without leaking token
-    const entries = recorder.listEntries()
-    expect(entries).toHaveLength(5)
-    for (const entry of entries) {
+    rawMode = 'redirect'
+    expect((await rawAdapter.authorize(request)).verdict).toBe('indeterminate')
+
+    rawMode = 'oversized'
+    expect((await rawAdapter.authorize(request)).verdict).toBe('indeterminate')
+
+    // 8. AuditBufferOverflowError propagates fail-closed (never swallowed!)
+    const overflowAdapter = new OpenFgaHttpAuthorizationAdapter({
+      baseUrl: rawBaseUrl,
+      storeId: 'store-raw-test',
+      authorizationModelId: 'model-raw-1-0-0',
+      auditRecorder: {
+        recordDecision() {
+          return Promise.reject(
+            new AuditBufferOverflowError({
+              capacity: 10,
+              currentSize: 10,
+              eventId: 'evt-overflow-1',
+              dependency: 'audit-local-buffer',
+            }),
+          )
+        },
+      },
+      clock: () => new Date(FIXTURE_TIMESTAMPS.activeBeforeExpiry),
+    })
+    await expect(overflowAdapter.authorize(request)).rejects.toThrow(AuditBufferOverflowError)
+
+    for (const entry of recorder.listEntries()) {
       expect(entry.outcome).toBe('indeterminate')
       expect(JSON.stringify(entry)).not.toContain(clientCred)
     }

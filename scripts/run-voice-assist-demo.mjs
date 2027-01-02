@@ -492,7 +492,7 @@ export async function runVoiceAssistOfflineDemo() {
         body.tts.status === 'synthesized' &&
         body.tts.audioBytes > 0 &&
         substrateReads > 0 &&
-        openFgaChecks === 3 &&
+        openFgaChecks === 6 &&
         causalChainOk &&
         cpEventTypes.join(',') ===
           'household.authn.succeeded,household.authz.decided,household.state.read' &&
@@ -797,6 +797,7 @@ export async function runVoiceAssistOfflineDemo() {
         body.authenticated === false &&
         body.confirmedClosed === false &&
         body.reasonCode === 'missing_credential' &&
+        body.tts.status === 'skipped' &&
         substrateReads === 0 &&
         openFgaChecks === 0 &&
         newBridgeAudit[0]?.eventType === 'voice_assist.authn.failed',
@@ -814,6 +815,7 @@ export async function runVoiceAssistOfflineDemo() {
         httpStatus === 401 &&
         body.authenticated === false &&
         body.reasonCode === 'spoofed_identity_header' &&
+        body.tts.status === 'skipped' &&
         substrateReads === 0 &&
         openFgaChecks === 0 &&
         newBridgeAudit[0]?.spoofedHeaderNames?.includes('x-actor-sub') === true,

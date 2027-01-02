@@ -246,11 +246,21 @@ export class FakeOpenFgaHttpServer {
   }
 
   #handleRequest(req: IncomingMessage, res: ServerResponse): void {
+    req.on('error', () => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.destroy()
+      }
+    })
+    res.on('error', () => undefined)
+
     const expectedPath = `/stores/${encodeURIComponent(this.storeId)}/check`
     const requestPath = (req.url ?? '').split('?')[0] ?? ''
 
     if (req.method !== 'POST' || requestPath !== expectedPath) {
-      sendJson(res, 404, { code: 'not_found', message: 'Route not found' })
+      res.statusCode = 404
+      res.setHeader('content-type', 'application/json')
+      res.setHeader('connection', 'close')
+      res.end(JSON.stringify({ code: 'not_found', message: 'Route not found' }))
       return
     }
 
@@ -276,10 +286,27 @@ export class FakeOpenFgaHttpServer {
     let oversized = false
 
     req.on('data', (chunk: Buffer) => {
+      if (oversized) {
+        return
+      }
       receivedBytes += chunk.length
       if (receivedBytes > MAX_REQUEST_BODY_BYTES) {
         oversized = true
-        req.destroy()
+        req.pause()
+        res.statusCode = 413
+        res.setHeader('content-type', 'application/json')
+        res.setHeader('connection', 'close')
+        res.end(
+          JSON.stringify({
+            code: 'payload_too_large',
+            message: 'Request body exceeded size limit',
+          }),
+          () => {
+            if (!req.destroyed) {
+              req.destroy()
+            }
+          },
+        )
         return
       }
       chunks.push(chunk)

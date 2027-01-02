@@ -877,6 +877,15 @@ export function resolveHomeStatusIntent(
 
   const rawLower = effectiveQuestion.toLowerCase()
 
+  // 1b. Re-check exact raw substrate entity-ID grammar after wake-word stripping
+  //     so utterances such as "Hey Jarvis, garage.closed" fail closed.
+  if (containsRawSubstrateEntityId(rawLower) || RAW_SUBSTRATE_ENTITY_ID_EXACT_RE.test(rawLower)) {
+    return Object.freeze({
+      kind: 'refused_ungranted' as const,
+      refusalReason: 'raw_substrate_identifier' as const,
+    })
+  }
+
   // 2. Refuse non-garage/non-solar canonical IDs (lock:*, camera:*, battery:*, etc.).
   if (NON_GARAGE_CANONICAL_ID_RE.test(rawLower)) {
     return Object.freeze({

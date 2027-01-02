@@ -68,6 +68,18 @@ const DEFAULT_PERMIT_VALIDITY_MS = 30_000
 const MAX_PERMIT_VALIDITY_MS = 300_000
 const MAX_OPENFGA_RESPONSE_BYTES = 65_536
 
+const HIGH_RISK_CAPABILITY_CLASSES: readonly string[] = Object.freeze([
+  'capability:camera',
+  'capability:access_history',
+])
+
+const HOUSEHOLD_SENSITIVE_CAPABILITY_CLASSES: readonly string[] = Object.freeze([
+  'capability:garage_door',
+  'capability:lock',
+  'capability:alarm',
+  'capability:presence',
+])
+
 export type OpenFgaHttpTokenProvider = () => Promise<string> | string
 
 export type OpenFgaHttpFetchLike = (
@@ -162,6 +174,38 @@ function hasForbiddenPrototypeKey(value: unknown, depth = 0): boolean {
 }
 
 async function readBoundedText(response: Response): Promise<string | undefined> {
+  const contentLengthHeader = response.headers.get('content-length')
+  if (contentLengthHeader !== null) {
+    const declaredLength = Number(contentLengthHeader)
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_OPENFGA_RESPONSE_BYTES) {
+      await response.body?.cancel().catch(() => undefined)
+      return undefined
+    }
+  }
+
+  if (response.body !== null) {
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder('utf-8', { fatal: false })
+    const parts: string[] = []
+    let totalBytes = 0
+    try {
+      let chunk = await reader.read()
+      while (!chunk.done) {
+        totalBytes += chunk.value.byteLength
+        if (totalBytes > MAX_OPENFGA_RESPONSE_BYTES) {
+          await reader.cancel().catch(() => undefined)
+          return undefined
+        }
+        parts.push(decoder.decode(chunk.value, { stream: true }))
+        chunk = await reader.read()
+      }
+      parts.push(decoder.decode())
+      return parts.join('')
+    } finally {
+      reader.releaseLock()
+    }
+  }
+
   const text = await response.text()
   if (Buffer.byteLength(text, 'utf8') > MAX_OPENFGA_RESPONSE_BYTES) {
     return undefined
@@ -399,13 +443,24 @@ export class OpenFgaHttpAuthorizationAdapter implements HouseholdAuthorizationPo
           }
         }
 
-        return { verdict: 'permit', reasonCode: 'relationship_permitted' }
+        return this.#verifyStoreCapabilityAndSensitivityFloor({
+          req,
+          resourceRef,
+          requiredCapabilityRef,
+          operationKind: actionSpec.operationKind,
+          requestEffectiveSensitivity: effectiveSensitivity,
+          subjectRef: agentRef,
+          isAutonomousAgent: true,
+          denialReasonOnElevatedFailure: 'relationship_denied',
+          context,
+        })
       }
 
       // Delegated agent execution (ADR-0004 §5):
       // 1. agent#can_act_for (human actor delegation)
       // 2. capability_class#can_invoke_* (operation-scoped agent capability)
       // 3. resource#<targetRelation> (delegating actor permission)
+      // 4. store-bound capability_class + sensitivity floor verification on device/entity
       const actorSub = principal.acting.sub
       if (actorSub.startsWith('agent:') || actorSub.startsWith('service:')) {
         return {
@@ -460,7 +515,17 @@ export class OpenFgaHttpAuthorizationAdapter implements HouseholdAuthorizationPo
         }
       }
 
-      return { verdict: 'permit', reasonCode: 'relationship_permitted' }
+      return this.#verifyStoreCapabilityAndSensitivityFloor({
+        req,
+        resourceRef,
+        requiredCapabilityRef,
+        operationKind: actionSpec.operationKind,
+        requestEffectiveSensitivity: effectiveSensitivity,
+        subjectRef: actorRef,
+        isAutonomousAgent: false,
+        denialReasonOnElevatedFailure: 'actor_unauthorized',
+        context,
+      })
     }
 
     if (principal.principal_type === 'user') {
@@ -472,12 +537,8 @@ export class OpenFgaHttpAuthorizationAdapter implements HouseholdAuthorizationPo
         }
       }
 
-      const userCheck = await this.#checkTuple(
-        fgaUserRef(principal.sub),
-        targetRelation,
-        resourceRef,
-        context,
-      )
+      const userRef = fgaUserRef(principal.sub)
+      const userCheck = await this.#checkTuple(userRef, targetRelation, resourceRef, context)
       if (!userCheck.ok) {
         return this.#mapCheckFailure(userCheck.kind)
       }
@@ -490,7 +551,17 @@ export class OpenFgaHttpAuthorizationAdapter implements HouseholdAuthorizationPo
         }
       }
 
-      return { verdict: 'permit', reasonCode: 'relationship_permitted' }
+      return this.#verifyStoreCapabilityAndSensitivityFloor({
+        req,
+        resourceRef,
+        requiredCapabilityRef,
+        operationKind: actionSpec.operationKind,
+        requestEffectiveSensitivity: effectiveSensitivity,
+        subjectRef: userRef,
+        isAutonomousAgent: false,
+        denialReasonOnElevatedFailure: 'relationship_denied',
+        context,
+      })
     }
 
     // `service` principal
@@ -531,6 +602,136 @@ export class OpenFgaHttpAuthorizationAdapter implements HouseholdAuthorizationPo
         reasonCode: 'relationship_denied',
         detail:
           'Service principal is not authorized for the requested action on the target resource.',
+      }
+    }
+
+    return this.#verifyStoreCapabilityAndSensitivityFloor({
+      req,
+      resourceRef,
+      requiredCapabilityRef,
+      operationKind: actionSpec.operationKind,
+      requestEffectiveSensitivity: effectiveSensitivity,
+      subjectRef: serviceRef,
+      isAutonomousAgent: false,
+      denialReasonOnElevatedFailure: 'relationship_denied',
+      context,
+    })
+  }
+
+  /**
+   * Enforces parity with `OpenFgaReferenceAuthorizationAdapter`:
+   * 1. Verifies whether the target `device` or `entity` holds any higher-
+   *    sensitivity `capability_class` binding in OpenFGA so callers cannot
+   *    downgrade a `household-sensitive` or `high-risk` resource by requesting
+   *    `non-sensitive` metadata or omitting `capability_class`.
+   * 2. Verifies the target `device` or `entity` is explicitly bound in OpenFGA
+   *    to `actionSpec.requiredCapabilityClass`, failing closed (`capability_missing`)
+   *    when unbound or bound only to a different capability class.
+   */
+  async #verifyStoreCapabilityAndSensitivityFloor(input: {
+    readonly req: AuthorizationDecisionRequestT
+    readonly resourceRef: string
+    readonly requiredCapabilityRef: string
+    readonly operationKind: 'read' | 'actuate_safe' | 'actuate_dangerous'
+    readonly requestEffectiveSensitivity: ResourceSensitivityT
+    readonly subjectRef: string
+    readonly isAutonomousAgent: boolean
+    readonly denialReasonOnElevatedFailure: 'actor_unauthorized' | 'relationship_denied'
+    readonly context: Readonly<Record<string, string>>
+  }): Promise<EvaluationOutcome> {
+    if (input.req.resource.kind !== 'device' && input.req.resource.kind !== 'entity') {
+      return { verdict: 'permit', reasonCode: 'relationship_permitted' }
+    }
+
+    let storeEffectiveSensitivity: ResourceSensitivityT = input.requestEffectiveSensitivity
+
+    if (storeEffectiveSensitivity !== 'high-risk') {
+      const highRiskChecks = await Promise.all(
+        HIGH_RISK_CAPABILITY_CLASSES.map((cls) =>
+          this.#checkTuple(
+            fgaCapabilityClassRef(cls),
+            'capability_class',
+            input.resourceRef,
+            input.context,
+          ),
+        ),
+      )
+      for (const check of highRiskChecks) {
+        if (!check.ok) {
+          return this.#mapCheckFailure(check.kind)
+        }
+        if (check.allowed) {
+          storeEffectiveSensitivity = 'high-risk'
+        }
+      }
+    }
+
+    if (storeEffectiveSensitivity === 'non-sensitive') {
+      const sensitiveChecks = await Promise.all(
+        HOUSEHOLD_SENSITIVE_CAPABILITY_CLASSES.map((cls) =>
+          this.#checkTuple(
+            fgaCapabilityClassRef(cls),
+            'capability_class',
+            input.resourceRef,
+            input.context,
+          ),
+        ),
+      )
+      for (const check of sensitiveChecks) {
+        if (!check.ok) {
+          return this.#mapCheckFailure(check.kind)
+        }
+        if (check.allowed) {
+          storeEffectiveSensitivity = 'household-sensitive'
+        }
+      }
+    }
+
+    if (storeEffectiveSensitivity !== input.requestEffectiveSensitivity) {
+      if (input.isAutonomousAgent) {
+        return {
+          verdict: 'deny',
+          reasonCode: 'autonomous_not_permitted',
+          detail:
+            'Autonomous agents are unconditionally denied household-sensitive, high-risk, and actuation operations (ADR-0004/0008).',
+        }
+      }
+
+      const elevatedRelation = resolveTargetRelation(input.operationKind, storeEffectiveSensitivity)
+      const elevatedCheck = await this.#checkTuple(
+        input.subjectRef,
+        elevatedRelation,
+        input.resourceRef,
+        input.context,
+      )
+      if (!elevatedCheck.ok) {
+        return this.#mapCheckFailure(elevatedCheck.kind)
+      }
+      if (!elevatedCheck.allowed) {
+        return {
+          verdict: 'deny',
+          reasonCode: input.denialReasonOnElevatedFailure,
+          detail:
+            'Principal is not authorized at the effective sensitivity floor bound to the target resource.',
+        }
+      }
+    }
+
+    const requiredBindingCheck = await this.#checkTuple(
+      input.requiredCapabilityRef,
+      'capability_class',
+      input.resourceRef,
+      input.context,
+    )
+    if (!requiredBindingCheck.ok) {
+      return this.#mapCheckFailure(requiredBindingCheck.kind)
+    }
+    if (!requiredBindingCheck.allowed) {
+      return {
+        verdict: 'deny',
+        reasonCode: 'capability_missing',
+        detail:
+          'Target resource is not bound to the capability class required by the requested action.',
       }
     }
 
@@ -594,6 +795,7 @@ export class OpenFgaHttpAuthorizationAdapter implements HouseholdAuthorizationPo
         method: 'POST',
         headers,
         body: payload,
+        redirect: 'error',
         signal: AbortSignal.timeout(this.#timeoutMs),
       })
     } catch {
