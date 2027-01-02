@@ -35,40 +35,48 @@ afterEach(() => {
 })
 
 describe('FileHomeAssistantTokenProvider', () => {
-  it('loads valid 0400 and 0600 files, strips strictly one trailing newline, and keeps values opaque', () => {
+  it('loads valid exact-0400 service-owned files, strips strictly one trailing newline (LF or CRLF), and keeps values opaque', () => {
     const dir = makeTempDir()
-    const val400 = makeSyntheticHaValue('mode400')
-    const file400 = join(dir, 'ha-cred-400')
-    writeFileSync(file400, `${val400}\n`, { mode: 0o400 })
-    chmodSync(file400, 0o400)
+    const valLf = makeSyntheticHaValue('mode400-lf')
+    const fileLf = join(dir, 'ha-cred-400-lf')
+    writeFileSync(fileLf, `${valLf}\n`, { mode: 0o400 })
+    chmodSync(fileLf, 0o400)
 
-    const provider400 = new FileHomeAssistantTokenProvider({ filePath: file400 })
-    expect(provider400.getAccessToken()).toBe(val400)
-    expect(Object.isFrozen(provider400)).toBe(true)
-    expect(String(provider400)).toBe(REDACTED_VALUE)
-    expect(JSON.stringify(provider400)).toBe(JSON.stringify(REDACTED_VALUE))
-    expect(inspect(provider400)).not.toContain(val400)
-    expect(Object.keys(provider400)).toEqual([])
+    const currentUid = typeof process.getuid === 'function' ? process.getuid() : undefined
+    const currentGid = typeof process.getgid === 'function' ? process.getgid() : undefined
+
+    const providerLf = new FileHomeAssistantTokenProvider({
+      filePath: fileLf,
+      ...(currentUid !== undefined ? { expectedUid: currentUid } : {}),
+      ...(currentGid !== undefined ? { expectedGid: currentGid } : {}),
+    })
+    expect(providerLf.getAccessToken()).toBe(valLf)
+    expect(Object.isFrozen(providerLf)).toBe(true)
+    expect(String(providerLf)).toBe(REDACTED_VALUE)
+    expect(JSON.stringify(providerLf)).toBe(JSON.stringify(REDACTED_VALUE))
+    expect(inspect(providerLf)).not.toContain(valLf)
+    expect(Object.keys(providerLf)).toEqual([])
 
     const config = parseReadOnlyHomeAssistantConfig({
       url: 'ws://127.0.0.1:8123/api/websocket',
-      credential: provider400,
+      credential: providerLf,
     })
-    expect(config.credential.getAccessToken()).toBe(val400)
-    expect(inspect(config)).not.toContain(val400)
+    expect(config.credential.getAccessToken()).toBe(valLf)
+    expect(inspect(config)).not.toContain(valLf)
 
-    const val600 = makeSyntheticHaValue('mode600')
-    const file600 = join(dir, 'ha-cred-600')
-    writeFileSync(file600, `${val600}\r\n`, { mode: 0o600 })
-    chmodSync(file600, 0o600)
+    // Supports CRLF single trailing newline on exact 0400 file
+    const valCrlf = makeSyntheticHaValue('mode400-crlf')
+    const fileCrlf = join(dir, 'ha-cred-400-crlf')
+    writeFileSync(fileCrlf, `${valCrlf}\r\n`, { mode: 0o400 })
+    chmodSync(fileCrlf, 0o400)
 
-    const provider600 = new FileHomeAssistantTokenProvider({ filePath: file600 })
-    expect(provider600.getAccessToken()).toBe(val600)
+    const providerCrlf = new FileHomeAssistantTokenProvider({ filePath: fileCrlf })
+    expect(providerCrlf.getAccessToken()).toBe(valCrlf)
   })
 
-  it('rejects group- or world-readable permissions (0644, 0440, 0404) fail-closed without leaking content', () => {
+  it('rejects any mode other than exact 0400 (0600, 0500, 0700, 0440, 0404, 0644) and mismatched owner UID or group GID fail-closed without leaking content', () => {
     const dir = makeTempDir()
-    for (const badMode of [0o644, 0o440, 0o404, 0o640, 0o604]) {
+    for (const badMode of [0o600, 0o500, 0o700, 0o440, 0o404, 0o644, 0o640, 0o604]) {
       const secretVal = makeSyntheticHaValue(`mode-${badMode.toString(8)}`)
       const filePath = join(dir, `cred-${badMode.toString(8)}`)
       writeFileSync(filePath, `${secretVal}\n`, { mode: 0o600 })
@@ -80,10 +88,44 @@ describe('FileHomeAssistantTokenProvider', () => {
       } catch (error: unknown) {
         caught = error
       }
-      expect(caught).toBeInstanceOf(HomeAssistantConfigurationError)
+      expect(caught, `mode 0${badMode.toString(8)}`).toBeInstanceOf(HomeAssistantConfigurationError)
       const message = caught instanceof Error ? caught.message : String(caught)
-      expect(message).toContain('group- or world-accessible')
-      expect(message).not.toContain(secretVal)
+      expect(message, `mode 0${badMode.toString(8)}`).toContain('exact POSIX mode 0400')
+      expect(message, `mode 0${badMode.toString(8)}`).not.toContain(secretVal)
+    }
+
+    // Wrong owner UID and wrong group GID rejected fail-closed (Proposed ADR-0025 §3.1)
+    if (typeof process.getuid === 'function' && typeof process.getgid === 'function') {
+      const ownerSecret = makeSyntheticHaValue('ownership')
+      const ownedFile = join(dir, 'cred-owned-400')
+      writeFileSync(ownedFile, `${ownerSecret}\n`, { mode: 0o400 })
+      chmodSync(ownedFile, 0o400)
+
+      let wrongUidErr: unknown
+      try {
+        new FileHomeAssistantTokenProvider({
+          filePath: ownedFile,
+          expectedUid: process.getuid() + 1,
+        })
+      } catch (error: unknown) {
+        wrongUidErr = error
+      }
+      expect(wrongUidErr).toBeInstanceOf(HomeAssistantConfigurationError)
+      expect((wrongUidErr as Error).message).toContain('owner UID does not match')
+      expect((wrongUidErr as Error).message).not.toContain(ownerSecret)
+
+      let wrongGidErr: unknown
+      try {
+        new FileHomeAssistantTokenProvider({
+          filePath: ownedFile,
+          expectedGid: process.getgid() + 1,
+        })
+      } catch (error: unknown) {
+        wrongGidErr = error
+      }
+      expect(wrongGidErr).toBeInstanceOf(HomeAssistantConfigurationError)
+      expect((wrongGidErr as Error).message).toContain('group GID does not match')
+      expect((wrongGidErr as Error).message).not.toContain(ownerSecret)
     }
   })
 
@@ -179,24 +221,27 @@ describe('FileHomeAssistantTokenProvider', () => {
     )
   })
 
-  it('supports explicit reload() rotation and fails closed if rotated file becomes invalid', () => {
+  it('supports explicit reload() rotation under exact 0400 mode and fails closed if rotated file becomes writable or invalid', () => {
     const dir = makeTempDir()
     const filePath = join(dir, 'rotatable-cred')
     const firstVal = makeSyntheticHaValue('v1')
     const secondVal = makeSyntheticHaValue('v2')
 
-    writeFileSync(filePath, `${firstVal}\n`, { mode: 0o600 })
-    chmodSync(filePath, 0o600)
+    writeFileSync(filePath, `${firstVal}\n`, { mode: 0o400 })
+    chmodSync(filePath, 0o400)
 
     const provider = new FileHomeAssistantTokenProvider({ filePath })
     expect(provider.getAccessToken()).toBe(firstVal)
 
+    // Rotate cleanly: chmod 0600 -> write -> restore exact 0400 -> reload()
+    chmodSync(filePath, 0o600)
     writeFileSync(filePath, `${secondVal}\n`, { mode: 0o600 })
     chmodSync(filePath, 0o400)
     provider.reload()
     expect(provider.getAccessToken()).toBe(secondVal)
 
-    chmodSync(filePath, 0o644)
+    // Leaving file writable (0600) fails closed on reload() AND clears cached credential
+    chmodSync(filePath, 0o600)
     let reloadErr: unknown
     try {
       provider.reload()
@@ -204,10 +249,12 @@ describe('FileHomeAssistantTokenProvider', () => {
       reloadErr = error
     }
     expect(reloadErr).toBeInstanceOf(HomeAssistantConfigurationError)
+    expect((reloadErr as Error).message).toContain('exact POSIX mode 0400')
     expect((reloadErr as Error).message).not.toContain(firstVal)
     expect((reloadErr as Error).message).not.toContain(secondVal)
     expect(() => provider.getAccessToken()).toThrow(/no validated Home Assistant credential/)
 
+    // Restore exact 0400 -> reload recovers cleanly
     chmodSync(filePath, 0o400)
     provider.reload()
     expect(provider.getAccessToken()).toBe(secondVal)

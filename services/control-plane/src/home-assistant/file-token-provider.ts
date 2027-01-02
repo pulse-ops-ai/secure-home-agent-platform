@@ -1,13 +1,20 @@
 /**
- * Opt-in `0400` file-backed Home Assistant credential provider implementing
- * `HomeAssistantTokenProvider` (Stage B voice vertical slice).
+ * Opt-in exact-`0400`, service-owned file-backed Home Assistant credential
+ * provider implementing `HomeAssistantTokenProvider` (aligned with Proposed
+ * ADR-0025 §3.1).
  *
  * Security invariants:
  * - Never reads ambient `process.env`.
- * - Rejects symlinks (`lstatSync` + `O_NOFOLLOW`), non-regular files, and any
- *   file with group or world permission bits (`(mode & 0o077) !== 0`) fail-closed.
+ * - Rejects symlinks (`lstatSync` + `O_NOFOLLOW`), FIFOs (`O_NONBLOCK`), and
+ *   non-regular files fail-closed.
+ * - Enforces exact POSIX mode `0400` (`(mode & 0o7777) === 0o400`) — rejecting
+ *   owner-writable (`0600`), owner-executable (`0500`/`0700`), group/world
+ *   bits (`0440`/`0404`/`0644`), and setuid/setgid/sticky bits.
+ * - Enforces exact expected POSIX service owner UID and group GID (defaulting
+ *   to the current service process `process.getuid()` / `process.getgid()`).
  * - Re-checks `fstatSync(fd)` on the opened file descriptor to close TOCTOU
- *   symlink/permission races.
+ *   symlink/permission/ownership races, reads into zero-initialized `Buffer.alloc`,
+ *   and zeroes the buffer in `finally`.
  * - Strips strictly a single trailing `\r?\n`, validates non-empty and free of
  *   control characters, and caches inside a frozen opaque
  *   `HomeAssistantCredentialBox`.
@@ -29,14 +36,26 @@ const NODE_INSPECT_CUSTOM = Symbol.for('nodejs.util.inspect.custom')
 const DEFAULT_MAX_CREDENTIAL_FILE_BYTES = 4_096
 const MIN_MAX_CREDENTIAL_FILE_BYTES = 64
 const MAX_MAX_CREDENTIAL_FILE_BYTES = 65_536
+const EXACT_REQUIRED_MODE = 0o400
+const POSIX_MODE_MASK = 0o7777
 const PATH_FORBIDDEN_CHAR_RE = /[\0\r\n]/
 const ANY_ASCII_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 
 export interface FileHomeAssistantTokenProviderOptions {
-  /** Absolute or relative path to the owner-only (`0400` / `0600`) credential file. */
+  /** Absolute or relative path to the exact-`0400` service-owned credential file. */
   readonly filePath: string
   /** Optional upper bound on credential file bytes (default: 4096). */
   readonly maxBytes?: number
+  /**
+   * Expected POSIX owner UID of the credential file (Proposed ADR-0025 §3.1).
+   * Defaults to the current process UID (`process.getuid()`) on POSIX hosts.
+   */
+  readonly expectedUid?: number
+  /**
+   * Expected POSIX group GID of the credential file (Proposed ADR-0025 §3.1).
+   * Defaults to the current process GID (`process.getgid()`) on POSIX hosts.
+   */
+  readonly expectedGid?: number
 }
 
 function validateFilePath(rawPath: unknown): string {
@@ -77,6 +96,22 @@ function validateMaxBytes(rawMaxBytes: unknown): number {
   return rawMaxBytes
 }
 
+function validatePosixId(
+  rawValue: unknown,
+  fieldPath: 'expectedUid' | 'expectedGid',
+  fallback: number | undefined,
+): number | undefined {
+  if (rawValue === undefined) {
+    return fallback
+  }
+  if (typeof rawValue !== 'number' || !Number.isSafeInteger(rawValue) || rawValue < 0) {
+    throw new HomeAssistantConfigurationError([
+      { path: fieldPath, message: `${fieldPath} must be a non-negative safe integer` },
+    ])
+  }
+  return rawValue
+}
+
 function stripSingleTrailingNewline(raw: string): string {
   if (raw.endsWith('\r\n')) {
     return raw.slice(0, -2)
@@ -88,16 +123,53 @@ function stripSingleTrailingNewline(raw: string): string {
 }
 
 function formatOctalMode(mode: number): string {
-  return `0${(mode & 0o777).toString(8).padStart(3, '0')}`
+  const masked = mode & POSIX_MODE_MASK
+  const digits = masked.toString(8)
+  return digits.length <= 3 ? `0${digits.padStart(3, '0')}` : `0${digits}`
+}
+
+function assertExactModeAndOwnership(
+  stat: { readonly mode: number; readonly uid: number; readonly gid: number },
+  expectedUid: number | undefined,
+  expectedGid: number | undefined,
+): void {
+  const modeBits = stat.mode & POSIX_MODE_MASK
+  if (modeBits !== EXACT_REQUIRED_MODE) {
+    throw new HomeAssistantConfigurationError([
+      {
+        path: 'credentialFile',
+        message: `credential file must have exact POSIX mode 0400 (got ${formatOctalMode(stat.mode)})`,
+      },
+    ])
+  }
+  if (expectedUid !== undefined && stat.uid !== expectedUid) {
+    throw new HomeAssistantConfigurationError([
+      {
+        path: 'credentialFile',
+        message: `credential file owner UID does not match expected service UID (expected ${String(expectedUid)}, got ${String(stat.uid)})`,
+      },
+    ])
+  }
+  if (expectedGid !== undefined && stat.gid !== expectedGid) {
+    throw new HomeAssistantConfigurationError([
+      {
+        path: 'credentialFile',
+        message: `credential file group GID does not match expected service GID (expected ${String(expectedGid)}, got ${String(stat.gid)})`,
+      },
+    ])
+  }
 }
 
 /**
- * Opt-in POSIX file-backed Home Assistant token provider for Stage B secret
- * file mounts (`0400` / `0600`). Never instantiated by default bootstrap.
+ * Opt-in POSIX file-backed Home Assistant token provider enforcing exact `0400`
+ * permissions and expected service UID/GID ownership (Proposed ADR-0025 §3.1).
+ * Never instantiated by default control-plane bootstrap.
  */
 export class FileHomeAssistantTokenProvider implements HomeAssistantTokenProvider {
   readonly #filePath: string
   readonly #maxBytes: number
+  readonly #expectedUid: number | undefined
+  readonly #expectedGid: number | undefined
   #box: HomeAssistantCredentialBox | undefined
 
   public constructor(options: FileHomeAssistantTokenProviderOptions) {
@@ -108,13 +180,17 @@ export class FileHomeAssistantTokenProvider implements HomeAssistantTokenProvide
     }
     this.#filePath = validateFilePath(options.filePath)
     this.#maxBytes = validateMaxBytes(options.maxBytes)
+    const defaultUid = typeof process.getuid === 'function' ? process.getuid() : undefined
+    const defaultGid = typeof process.getgid === 'function' ? process.getgid() : undefined
+    this.#expectedUid = validatePosixId(options.expectedUid, 'expectedUid', defaultUid)
+    this.#expectedGid = validatePosixId(options.expectedGid, 'expectedGid', defaultGid)
     this.reload()
     Object.freeze(this)
   }
 
   /**
    * Reloads the credential from disk, re-verifying non-symlink regular file
-   * status and owner-only (`(mode & 0o077) === 0`) POSIX permissions.
+   * status, exact `0400` POSIX mode, and exact expected service UID/GID.
    *
    * Fails closed on any error by clearing the cached credential box before
    * throwing a sanitized `HomeAssistantConfigurationError` with zero token bytes.
@@ -149,14 +225,7 @@ export class FileHomeAssistantTokenProvider implements HomeAssistantTokenProvide
         { path: 'credentialFile', message: 'credential file must be a regular file' },
       ])
     }
-    if ((preStat.mode & 0o077) !== 0) {
-      throw new HomeAssistantConfigurationError([
-        {
-          path: 'credentialFile',
-          message: `credential file must not be group- or world-accessible (expected mode 0400 or 0600, got ${formatOctalMode(preStat.mode)})`,
-        },
-      ])
-    }
+    assertExactModeAndOwnership(preStat, this.#expectedUid, this.#expectedGid)
     if (preStat.size <= 0 || preStat.size > this.#maxBytes) {
       throw new HomeAssistantConfigurationError([
         {
@@ -182,14 +251,7 @@ export class FileHomeAssistantTokenProvider implements HomeAssistantTokenProvide
           { path: 'credentialFile', message: 'opened credential descriptor is not a regular file' },
         ])
       }
-      if ((fdStat.mode & 0o077) !== 0) {
-        throw new HomeAssistantConfigurationError([
-          {
-            path: 'credentialFile',
-            message: `credential file must not be group- or world-accessible (got ${formatOctalMode(fdStat.mode)})`,
-          },
-        ])
-      }
+      assertExactModeAndOwnership(fdStat, this.#expectedUid, this.#expectedGid)
       if (fdStat.size <= 0 || fdStat.size > this.#maxBytes) {
         throw new HomeAssistantConfigurationError([
           {

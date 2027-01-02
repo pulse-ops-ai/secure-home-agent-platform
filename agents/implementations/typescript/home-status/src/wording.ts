@@ -951,8 +951,10 @@ function appendSpokenAuditBufferedNotice(
 }
 
 /**
- * Renders a concise, natural, leak-free spoken English response suitable for
- * local Wyoming Piper TTS across every `HomeStatusAgentResult` outcome.
+ * Renders concise, natural, leak-free spoken English text suitable for
+ * downstream local TTS (such as Wyoming Piper) across every
+ * `HomeStatusAgentResult` outcome. This helper performs pure deterministic
+ * text formatting only — it performs no audio synthesis.
  *
  * Truth & privacy invariants:
  * - Confirms closed STRICTLY AND ONLY when `result.kind === 'fresh_closed'`.

@@ -1,6 +1,12 @@
 /**
- * Real Wyoming TCP JSONL protocol client for local Piper TTS (`WyomingPiperClient`)
- * and disposable loopback server fixture (`FakeWyomingPiperServer`).
+ * Real Wyoming TCP JSONL protocol client (`WyomingPiperClient`) and disposable
+ * offline loopback fixture server (`FakeWyomingPiperServer`).
+ *
+ * Evidence boundary:
+ * - `WyomingPiperClient` speaks real Wyoming JSONL + binary PCM TCP framing.
+ * - `FakeWyomingPiperServer` is a disposable offline test fixture emitting
+ *   deterministic synthetic PCM bytes — NOT genuine neural Piper TTS speech
+ *   synthesis.
  *
  * Wire protocol (Home Assistant / Wyoming):
  *   1. UTF-8 JSON header line terminated by `\n`:
@@ -593,9 +599,10 @@ function synthesizeDeterministicPcm(text: string, format: WyomingAudioFormat): B
 }
 
 /**
- * Disposable loopback TCP server implementing the Wyoming Piper TTS protocol
- * (`synthesize` -> `audio-start` / `audio-chunk` / `audio-stop`) for offline
- * end-to-end voice vertical-slice qualification and demonstrations.
+ * Disposable loopback TCP fixture implementing Wyoming JSONL framing
+ * (`synthesize` -> `audio-start` / `audio-chunk` / `audio-stop`) with
+ * deterministic synthetic PCM payloads (NOT neural Piper TTS synthesis) for
+ * offline vertical-slice testing and demonstrations.
  */
 export class FakeWyomingPiperServer {
   readonly #format: WyomingAudioFormat

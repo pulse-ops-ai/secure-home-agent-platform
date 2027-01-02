@@ -1,19 +1,23 @@
 /**
- * Supported Home Assistant Assist Conversation Agent HTTP boundary
- * (`VoiceAssistBridge` + loopback HTTP server `POST /v1/assist/conversation`).
+ * Offline/loopback Assist-shaped HTTP bridge (`VoiceAssistBridge` + loopback
+ * HTTP server `POST /v1/assist/conversation`) exercising the governed
+ * `HomeStatusAgent` -> `@secure-home/agent-sdk` -> control-plane HTTP path and
+ * Wyoming TCP TTS client framing.
+ *
+ * Evidence boundary:
+ * - Exercises real loopback HTTP and real Wyoming JSONL TCP protocol framing.
+ * - Does NOT exercise an actual Home Assistant `ConversationEntity` integration
+ *   (tracked separately in Track 5), neural Piper TTS synthesis, or physical
+ *   Home Assistant Voice PE hardware acceptance.
  *
  * Architectural & security invariants:
  * - Lives in `@secure-home/web` (Workspace Layer 99 -> Layers 5 & 4 ONLY) with
  *   ZERO `@secure-home/control-plane`, Home Assistant, or OpenFGA coupling.
- * - Reaches household state strictly through `HomeStatusAgent` (`v1.1.0`) ->
- *   `@secure-home/agent-sdk` (`FetchAgentSdkTransport`) -> real HTTP
- *   `GET /v1/garage/doors/{doorId}/state`.
+ * - Enforces spoofing checks, Bearer extraction, and `sessionResolver` at the
+ *   HTTP boundary BEFORE buffering untrusted request bodies or calling
+ *   `JSON.parse()`.
  * - Wake word, microphone, satellite ID, area hint, and spoken utterance NEVER
- *   grant identity, authentication, or authorization. Missing/invalid Bearer
- *   credentials and client-supplied spoofed identity headers fail closed with
- *   HTTP 401 and ZERO control-plane/HA reads.
- * - Synthesizes concise, truth-preserving, leak-free spoken responses through
- *   local `WyomingPiperClient` over real loopback TCP.
+ *   grant identity, authentication, or authorization.
  */
 import { randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
@@ -242,6 +246,24 @@ export interface HandleAssistConversationResult {
   readonly status: number
   readonly body: AssistConversationResponse
 }
+
+export type VoiceAssistAuthPreflightSuccess = {
+  readonly ok: true
+  readonly seq: number
+  readonly correlationId: string
+  readonly requestId: string
+  readonly inboundCredential: string
+  readonly session: Extract<VoiceCallerSessionResolution, { readonly authenticated: true }>
+}
+
+export type VoiceAssistAuthPreflightFailure = {
+  readonly ok: false
+  readonly status: 401
+  readonly body: AssistConversationResponse
+}
+
+export type VoiceAssistAuthPreflightResult =
+  VoiceAssistAuthPreflightSuccess | VoiceAssistAuthPreflightFailure
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -491,9 +513,10 @@ function sanitizeSpokenText(text: string, secretsToScrub: readonly string[] = []
 }
 
 /**
- * Supported Home Assistant Assist Conversation Agent bridge translating voice
- * utterances into governed `HomeStatusAgent` (`v1.1.0`) -> `@secure-home/agent-sdk`
- * control-plane requests and local Wyoming Piper TTS responses.
+ * Assist-shaped loopback HTTP conversation bridge translating voice utterances
+ * into governed `HomeStatusAgent` (`v1.1.0`) -> `@secure-home/agent-sdk`
+ * control-plane requests and Wyoming TCP TTS requests (offline loopback harness;
+ * NOT a Home Assistant `ConversationEntity` custom component).
  */
 export class VoiceAssistBridge {
   readonly #controlPlaneBaseUrl: string
@@ -541,14 +564,19 @@ export class VoiceAssistBridge {
     return this.#profileDigest
   }
 
-  public async handleConversation(
-    input: HandleAssistConversationInput,
-  ): Promise<HandleAssistConversationResult> {
+  /**
+   * Executes caller authentication preflight strictly from HTTP headers
+   * (spoofing guard -> single Bearer extraction -> `sessionResolver`) BEFORE
+   * buffering or parsing untrusted request body bytes or invoking Piper TTS.
+   */
+  public async authenticateRequest(
+    headers: AssistHeaderMap,
+  ): Promise<VoiceAssistAuthPreflightResult> {
     this.#sequence += 1
     const seq = this.#sequence
 
-    const headerCorr = readSingleHeaderValue(input.headers, 'x-correlation-id')
-    const headerReq = readSingleHeaderValue(input.headers, 'x-request-id')
+    const headerCorr = readSingleHeaderValue(headers, 'x-correlation-id')
+    const headerReq = readSingleHeaderValue(headers, 'x-request-id')
     const correlationId =
       headerCorr !== undefined && SAFE_CORRELATION_ID_RE.test(headerCorr)
         ? headerCorr
@@ -559,8 +587,8 @@ export class VoiceAssistBridge {
         : this.#nextSafeId('req', seq)
 
     // 1. Reject client-supplied spoofed identity headers fail-closed BEFORE any
-    //    body inspection, session lookup, TTS call, or control-plane call.
-    const spoofedHeaders = detectAssistSpoofedHeaders(input.headers)
+    //    body buffering/parsing, session lookup, TTS call, or control-plane call.
+    const spoofedHeaders = detectAssistSpoofedHeaders(headers)
     if (spoofedHeaders.length > 0) {
       this.#emitAudit({
         eventType: 'voice_assist.authn.failed',
@@ -577,7 +605,8 @@ export class VoiceAssistBridge {
         ttsAudioBytes: 0,
       })
       return Object.freeze({
-        status: 401,
+        ok: false as const,
+        status: 401 as const,
         body: Object.freeze({
           conversationId: 'unknown',
           correlationId,
@@ -593,10 +622,10 @@ export class VoiceAssistBridge {
       })
     }
 
-    // 2. Enforce strict Bearer authentication BEFORE body validation or TTS —
+    // 2. Enforce strict Bearer authentication BEFORE body reading/parsing or TTS —
     //    wake word, satelliteId, areaHint, and spoken utterance NEVER grant
     //    identity or authority, and unauthenticated callers cannot trigger TTS.
-    const extractedBearer = extractAssistBearerCredential(input.headers)
+    const extractedBearer = extractAssistBearerCredential(headers)
     if (!extractedBearer.ok) {
       this.#emitAudit({
         eventType: 'voice_assist.authn.failed',
@@ -612,7 +641,8 @@ export class VoiceAssistBridge {
         ttsAudioBytes: 0,
       })
       return Object.freeze({
-        status: 401,
+        ok: false as const,
+        status: 401 as const,
         body: Object.freeze({
           conversationId: 'unknown',
           correlationId,
@@ -629,7 +659,7 @@ export class VoiceAssistBridge {
     }
 
     // 3. Resolve verified caller session strictly from the Bearer credential
-    //    BEFORE parsing or validating the untrusted request body.
+    //    BEFORE buffering or parsing the untrusted request body.
     let session: VoiceCallerSessionResolution
     try {
       session = await this.#sessionResolver({
@@ -659,7 +689,8 @@ export class VoiceAssistBridge {
         ttsAudioBytes: 0,
       })
       return Object.freeze({
-        status: 401,
+        ok: false as const,
+        status: 401 as const,
         body: Object.freeze({
           conversationId: 'unknown',
           correlationId,
@@ -675,9 +706,30 @@ export class VoiceAssistBridge {
       })
     }
 
-    // 4. Strictly validate the supported Home Assistant Assist request payload
-    //    only AFTER caller authentication succeeds.
-    const parsedRequest = validateAssistConversationRequest(input.body)
+    return Object.freeze({
+      ok: true as const,
+      seq,
+      correlationId,
+      requestId,
+      inboundCredential: extractedBearer.credential,
+      session,
+    })
+  }
+
+  /**
+   * Completes an already-authenticated Assist conversation turn: validates the
+   * parsed request payload, runs `HomeStatusAgent` (`v1.1.0`) ->
+   * `@secure-home/agent-sdk` -> control plane, scrubs credentials, and sends
+   * concise spoken text to the configured Wyoming Piper TCP client.
+   */
+  public async completeAuthenticatedConversation(
+    auth: VoiceAssistAuthPreflightSuccess,
+    body: unknown,
+  ): Promise<HandleAssistConversationResult> {
+    const { seq, correlationId, requestId, inboundCredential, session } = auth
+
+    // 4. Strictly validate the Assist request payload AFTER caller authentication.
+    const parsedRequest = validateAssistConversationRequest(body)
     if (!parsedRequest.ok) {
       this.#emitAudit({
         eventType: 'voice_assist.request.rejected',
@@ -746,9 +798,9 @@ export class VoiceAssistBridge {
     const agentResult = await agent.ask(assistRequest.utterance, runContext)
 
     // 6. Render concise, truth-preserving, leak-free spoken response (scrubbing
-    //    BOTH inbound and forwarded bearer credentials) and synthesize via Piper.
+    //    BOTH inbound and forwarded bearer credentials) and synthesize via Wyoming TCP.
     const spokenText = sanitizeSpokenText(renderSpokenHomeStatusResponse(agentResult), [
-      extractedBearer.credential,
+      inboundCredential,
       requestBearer,
     ])
     const tts = await this.#synthesizeSafely(spokenText)
@@ -856,6 +908,19 @@ export class VoiceAssistBridge {
     })
   }
 
+  public async handleConversation(
+    input: HandleAssistConversationInput,
+  ): Promise<HandleAssistConversationResult> {
+    const auth = await this.authenticateRequest(input.headers)
+    if (!auth.ok) {
+      return Object.freeze({
+        status: auth.status,
+        body: auth.body,
+      })
+    }
+    return this.completeAuthenticatedConversation(auth, input.body)
+  }
+
   #mapResultHttpStatus(result: HomeStatusAgentResult): number {
     if (result.kind === 'unauthorized') {
       return result.status
@@ -929,14 +994,36 @@ function sendJsonResponse(res: ServerResponse, status: number, body: unknown): v
 }
 
 /**
- * Starts the loopback HTTP server exposing `POST /v1/assist/conversation` for
- * Home Assistant Assist Conversation Agent voice turns on `127.0.0.1:0`.
+ * Starts the loopback HTTP server exposing `POST /v1/assist/conversation` on
+ * `127.0.0.1:0` for offline/loopback voice vertical-slice testing.
+ *
+ * Security ordering: authenticates headers (`bridge.authenticateRequest`)
+ * BEFORE reading/buffering any request body bytes or calling `JSON.parse()`.
  */
 export async function startVoiceAssistHttpServer(
   options: VoiceAssistBridgeOptions,
 ): Promise<RunningVoiceAssistHttpServer> {
   const bridge = createVoiceAssistBridge(options)
   const activeSockets = new Set<Socket>()
+
+  const closeWithJson = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    status: number,
+    payload: unknown,
+  ): void => {
+    if (res.writableEnded || res.destroyed) {
+      return
+    }
+    res.statusCode = status
+    res.setHeader('content-type', 'application/json')
+    res.setHeader('connection', 'close')
+    res.end(JSON.stringify(payload), () => {
+      if (!req.destroyed) {
+        req.destroy()
+      }
+    })
+  }
 
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
     req.on('error', () => {
@@ -948,81 +1035,91 @@ export async function startVoiceAssistHttpServer(
 
     const requestPath = (req.url ?? '').split('?')[0] ?? ''
     if (requestPath !== '/v1/assist/conversation') {
-      res.statusCode = 404
-      res.setHeader('content-type', 'application/json')
-      res.setHeader('connection', 'close')
-      res.end(JSON.stringify({ error: 'not_found' }), () => {
-        if (!req.destroyed) {
-          req.destroy()
-        }
-      })
+      closeWithJson(req, res, 404, { error: 'not_found' })
       return
     }
     if (req.method !== 'POST') {
-      res.statusCode = 405
-      res.setHeader('content-type', 'application/json')
-      res.setHeader('connection', 'close')
-      res.end(JSON.stringify({ error: 'method_not_allowed' }), () => {
-        if (!req.destroyed) {
-          req.destroy()
-        }
-      })
+      closeWithJson(req, res, 405, { error: 'method_not_allowed' })
       return
     }
 
-    const chunks: Buffer[] = []
-    let receivedBytes = 0
-    let oversized = false
+    // Pause request stream immediately so ZERO untrusted body bytes are
+    // buffered or parsed before header authentication completes.
+    req.pause()
+    const headers = buildHeaderMapFromRawHeaders(req.rawHeaders)
 
-    req.on('data', (chunk: Buffer) => {
-      if (oversized) {
-        return
-      }
-      receivedBytes += chunk.length
-      if (receivedBytes > MAX_ASSIST_BODY_BYTES) {
-        oversized = true
-        req.pause()
-        res.statusCode = 413
-        res.setHeader('content-type', 'application/json')
-        res.setHeader('connection', 'close')
-        res.end(JSON.stringify({ error: 'payload_too_large' }), () => {
-          if (!req.destroyed) {
-            req.destroy()
+    void bridge
+      .authenticateRequest(headers)
+      .then((auth) => {
+        if (req.destroyed || res.destroyed) {
+          return
+        }
+        if (!auth.ok) {
+          closeWithJson(req, res, auth.status, auth.body)
+          return
+        }
+
+        // Pre-check declared Content-Length after authentication succeeds.
+        const rawContentLength = readSingleHeaderValue(headers, 'content-length')
+        if (rawContentLength !== undefined) {
+          const declaredBytes = Number(rawContentLength)
+          if (Number.isFinite(declaredBytes) && declaredBytes > MAX_ASSIST_BODY_BYTES) {
+            closeWithJson(req, res, 413, { error: 'payload_too_large' })
+            return
           }
-        })
-        return
-      }
-      chunks.push(chunk)
-    })
+        }
 
-    req.on('end', () => {
-      if (oversized) {
-        return
-      }
-      const rawText = Buffer.concat(chunks).toString('utf8')
-      let parsedBody: unknown
-      try {
-        parsedBody = JSON.parse(rawText)
-      } catch {
-        parsedBody = undefined
-      }
+        const chunks: Buffer[] = []
+        let receivedBytes = 0
+        let oversized = false
 
-      const headers = buildHeaderMapFromRawHeaders(req.rawHeaders)
-      void bridge
-        .handleConversation({
-          headers,
-          body: parsedBody,
+        req.on('data', (chunk: Buffer) => {
+          if (oversized) {
+            return
+          }
+          receivedBytes += chunk.length
+          if (receivedBytes > MAX_ASSIST_BODY_BYTES) {
+            oversized = true
+            req.pause()
+            closeWithJson(req, res, 413, { error: 'payload_too_large' })
+            return
+          }
+          chunks.push(chunk)
         })
-        .then((result) => {
-          sendJsonResponse(res, result.status, result.body)
+
+        req.on('end', () => {
+          if (oversized) {
+            return
+          }
+          const rawText = Buffer.concat(chunks).toString('utf8')
+          let parsedBody: unknown
+          try {
+            parsedBody = JSON.parse(rawText)
+          } catch {
+            parsedBody = undefined
+          }
+
+          void bridge
+            .completeAuthenticatedConversation(auth, parsedBody)
+            .then((result) => {
+              sendJsonResponse(res, result.status, result.body)
+            })
+            .catch(() => {
+              sendJsonResponse(res, 500, {
+                error: 'internal_error',
+                spokenText: SAFE_INVALID_REQUEST_SPOKEN_TEXT,
+              })
+            })
         })
-        .catch(() => {
-          sendJsonResponse(res, 500, {
-            error: 'internal_error',
-            spokenText: SAFE_INVALID_REQUEST_SPOKEN_TEXT,
-          })
+
+        req.resume()
+      })
+      .catch(() => {
+        closeWithJson(req, res, 500, {
+          error: 'internal_error',
+          spokenText: SAFE_INVALID_REQUEST_SPOKEN_TEXT,
         })
-    })
+      })
   })
 
   server.on('connection', (socket: Socket) => {

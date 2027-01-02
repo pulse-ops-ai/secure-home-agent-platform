@@ -1,21 +1,23 @@
 /**
- * Comprehensive End-to-End Stage B Voice Vertical Slice Qualification Suite.
+ * Offline Stage B Voice Assist Vertical Slice Qualification Suite (Tier 1 Offline).
  *
- * Exercises ALL 11 required behaviors across REAL OS process separation and
- * REAL loopback wire protocols on every scenario:
- *   Voice PE HTTP request
- *   -> Process A (`@secure-home/web`): `VoiceAssistHttpServer` (`POST /v1/assist/conversation`)
- *      -> `HomeStatusAgent` (`profiles/household/home-status/v1.1.0.json`)
- *      -> `@secure-home/agent-sdk` (`FetchAgentSdkTransport`, real HTTP `GET`)
- *      -> `renderSpokenHomeStatusResponse` -> `WyomingPiperClient` over real TCP
- *      -> `FakeWyomingPiperServer`
- *   -> Process B (`@secure-home/control-plane`):
- *      -> NestJS/Fastify `startGovernedControlPlane` (B3 Ed25519 `VerifiedIdentityBoundary`)
- *      -> `OpenFgaHttpAuthorizationAdapter` over real HTTP -> `FakeOpenFgaHttpServer`
- *      -> `FileHomeAssistantTokenProvider` (`0400` disposable token file)
- *         + `ReadOnlyHomeAssistantClient` over real WS -> `FakeHomeAssistantServer`
- *      -> `CountingGarageDoorSubstrateReader` + `GarageDoorStateService`
- *      -> `BufferedHouseholdAuditSink` (`HouseholdAuditEvent` causal chain)
+ * Evidence Boundary (truthful scope):
+ * 1. Real loopback HTTP and TCP transport across OS process separation:
+ *    - Real loopback Assist-shaped HTTP (`POST /v1/assist/conversation`),
+ *    - Real loopback NestJS/Fastify HTTP (`GET /v1/garage/doors/{doorId}/state`),
+ *    - Real loopback OpenFGA HTTP JSON framing (`POST /stores/{storeId}/check`),
+ *    - Real loopback RFC 6455 Home Assistant WebSocket framing,
+ *    - Real loopback Wyoming JSONL + binary PCM TCP framing.
+ * 2. Simulated upstream services:
+ *    - Disposable `FakeOpenFgaHttpServer` (canonical `household-model.fga` `1.0.0`),
+ *    - Disposable `FakeHomeAssistantServer`.
+ * 3. Simulated Wyoming Piper audio:
+ *    - Disposable `FakeWyomingPiperServer` returning deterministic synthetic PCM
+ *      frames (NOT neural Piper TTS speech synthesis).
+ * 4. Not exercised here — actual Home Assistant `ConversationEntity` integration
+ *    (tracked separately in Track 5).
+ * 5. Not exercised here — physical Voice PE hardware acceptance (future live
+ *    household milestone).
  */
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
@@ -1297,6 +1299,10 @@ describe('Stage B Voice Assist End-to-End Qualification Suite', () => {
       encoding: 'utf8',
     })
     expect(humanOut).toContain('Status: PASS')
+    expect(humanOut).toContain('Evidence Boundary:')
+    expect(humanOut).toContain('NOT neural Piper TTS synthesis')
+    expect(humanOut).toContain('ConversationEntity')
+    expect(humanOut).toContain('Physical Voice PE')
     expect(humanOut).toContain('ZeroActuationHA=true')
     expect(humanOut).toContain('ZeroSubstrateLeakage=true')
     expect(humanOut).toContain('ZeroSecretLeakage=true')
@@ -1312,6 +1318,13 @@ describe('Stage B Voice Assist End-to-End Qualification Suite', () => {
       readonly zeroActuationCommands: boolean
       readonly zeroSubstrateLeakage: boolean
       readonly zeroSecretLeakage: boolean
+      readonly evidenceBoundary?: {
+        readonly realLoopbackTransports?: readonly string[]
+        readonly simulatedUpstreamServices?: readonly string[]
+        readonly simulatedWyomingPiperAudio?: string
+        readonly notExercisedHomeAssistantConversationEntity?: string
+        readonly notExercisedPhysicalVoicePe?: string
+      }
     }
     expect(parsed.allPassed).toBe(true)
     expect(parsed.passedScenarios).toBe(parsed.totalScenarios)
@@ -1319,5 +1332,12 @@ describe('Stage B Voice Assist End-to-End Qualification Suite', () => {
     expect(parsed.zeroActuationCommands).toBe(true)
     expect(parsed.zeroSubstrateLeakage).toBe(true)
     expect(parsed.zeroSecretLeakage).toBe(true)
+    expect(parsed.evidenceBoundary?.realLoopbackTransports?.length).toBeGreaterThanOrEqual(4)
+    expect(parsed.evidenceBoundary?.simulatedUpstreamServices?.length).toBe(2)
+    expect(parsed.evidenceBoundary?.simulatedWyomingPiperAudio).toContain('NOT neural Piper')
+    expect(parsed.evidenceBoundary?.notExercisedHomeAssistantConversationEntity).toContain(
+      'ConversationEntity',
+    )
+    expect(parsed.evidenceBoundary?.notExercisedPhysicalVoicePe).toContain('Physical Voice PE')
   }, 30_000)
 })

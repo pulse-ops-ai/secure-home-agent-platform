@@ -214,6 +214,7 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
     const piperClient = new WyomingPiperClient({ host, port })
 
     const validSessionCred = `voice-session-${randomBytes(16).toString('hex')}`
+    const expiredSessionCred = `voice-expired-${randomBytes(16).toString('hex')}`
     const throwingSessionCred = `voice-throw-${randomBytes(16).toString('hex')}`
     const badActorSessionCred = `voice-bad-actor-${randomBytes(16).toString('hex')}`
     const cpCred = `cp-forwarded-${randomBytes(16).toString('hex')}`
@@ -258,6 +259,9 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
       piperClient,
       transport: syntheticTransport,
       sessionResolver: ({ bearerCredential }) => {
+        if (bearerCredential === expiredSessionCred) {
+          return { authenticated: false, reasonCode: 'expired_credential' }
+        }
         if (bearerCredential === throwingSessionCred) {
           throw new Error('Synthetic session store outage')
         }
@@ -304,14 +308,92 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
     expect(piper.getSynthesizedRequests()).toHaveLength(0)
     expect(syntheticTransport.getCallCount()).toBe(0)
 
-    // 2. Unauthenticated malformed JSON & prototype-key body -> 401 BEFORE body validation, audited, ZERO Piper calls!
+    // 2. Unauthenticated malformed JSON (`"{not-json"`) -> HTTP 401 (NOT 400!), audited, ZERO Piper/control-plane calls!
+    const beforeMalformedAudit = auditEvents.length
     const unauthMalformed = await fetch(assist.conversationUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: '{"__proto__":{"polluted":true',
+      body: '{not-json',
     })
     expect(unauthMalformed.status).toBe(401)
+    const unauthMalformedBody = (await unauthMalformed.json()) as AssistConversationResponse
+    expect(unauthMalformedBody.authenticated).toBe(false)
+    expect(unauthMalformedBody.reasonCode).toBe('missing_credential')
+    expect(unauthMalformedBody.tts.status).toBe('skipped')
+    expect(auditEvents[beforeMalformedAudit]?.eventType).toBe('voice_assist.authn.failed')
     expect(piper.getSynthesizedRequests()).toHaveLength(0)
+    expect(syntheticTransport.getCallCount()).toBe(0)
+
+    // 2b. Expired Bearer token + malformed JSON AND valid JSON -> HTTP 401, audited, ZERO Piper/control-plane calls!
+    const beforeExpiredAudit = auditEvents.length
+    const expMalformedRes = await fetch(assist.conversationUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${expiredSessionCred}`,
+      },
+      body: '{not-json',
+    })
+    expect(expMalformedRes.status).toBe(401)
+    expect(((await expMalformedRes.json()) as AssistConversationResponse).reasonCode).toBe(
+      'expired_credential',
+    )
+
+    const expValidJsonRes = await fetch(assist.conversationUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${expiredSessionCred}`,
+      },
+      body: JSON.stringify({
+        conversationId: 'conv-expired-valid',
+        utterance: 'Hey Jarvis, is my garage closed?',
+        language: 'en',
+      }),
+    })
+    expect(expValidJsonRes.status).toBe(401)
+    expect(((await expValidJsonRes.json()) as AssistConversationResponse).reasonCode).toBe(
+      'expired_credential',
+    )
+    expect(auditEvents[beforeExpiredAudit]?.eventType).toBe('voice_assist.authn.failed')
+    expect(auditEvents[beforeExpiredAudit + 1]?.eventType).toBe('voice_assist.authn.failed')
+    expect(piper.getSynthesizedRequests()).toHaveLength(0)
+    expect(syntheticTransport.getCallCount()).toBe(0)
+
+    // 2c. Invalid Bearer token + oversized >16 KiB body -> HTTP 401 BEFORE body buffering (NOT 413!), ZERO Piper/control-plane calls!
+    const invalidHugeRes = await fetch(assist.conversationUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer invalid-unrecognized-${randomBytes(8).toString('hex')}`,
+      },
+      body: 'x'.repeat(20_000),
+    })
+    expect(invalidHugeRes.status).toBe(401)
+    expect(((await invalidHugeRes.json()) as AssistConversationResponse).reasonCode).toBe(
+      'invalid_credential',
+    )
+    expect(piper.getSynthesizedRequests()).toHaveLength(0)
+    expect(syntheticTransport.getCallCount()).toBe(0)
+
+    // 2d. Valid authenticated request + malformed JSON -> HTTP 400, voice_assist.request.rejected audited, ZERO Piper/control-plane calls!
+    const beforeAuthBadJson = auditEvents.length
+    const authMalformedRes = await fetch(assist.conversationUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${validSessionCred}`,
+      },
+      body: '{not-json',
+    })
+    expect(authMalformedRes.status).toBe(400)
+    const authMalformedBody = (await authMalformedRes.json()) as AssistConversationResponse
+    expect(authMalformedBody.authenticated).toBe(true)
+    expect(authMalformedBody.outcomeKind).toBe('invalid_request')
+    expect(authMalformedBody.tts.status).toBe('skipped')
+    expect(auditEvents[beforeAuthBadJson]?.eventType).toBe('voice_assist.request.rejected')
+    expect(piper.getSynthesizedRequests()).toHaveLength(0)
+    expect(syntheticTransport.getCallCount()).toBe(0)
 
     // 3. Spoofed x-actor-sub header EVEN alongside valid Bearer -> 401, ZERO Piper calls, ZERO control-plane calls!
     const spoofedRes = await fetch(assist.conversationUrl, {
@@ -404,6 +486,8 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
     })
     expect(hugeRes.status).toBe(413)
     expect(await hugeRes.json()).toEqual({ error: 'payload_too_large' })
+    expect(piper.getSynthesizedRequests()).toHaveLength(0)
+    expect(syntheticTransport.getCallCount()).toBe(0)
 
     // 8. profile_denied -> HTTP 403 (not 200!)
     const profileDeniedRes = await fetch(assist.conversationUrl, {

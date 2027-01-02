@@ -2,19 +2,29 @@
 /**
  * Self-contained executable offline Stage B Voice Vertical Slice Demonstration.
  *
- * Proves the complete local voice request path over real loopback protocols
+ * Exercises the governed local voice request path over real loopback protocols
  * with zero external dependencies, zero live devices, and zero secret leaks:
- *   Voice PE utterance + satellite metadata
- *   -> Home Assistant Assist Bridge HTTP (`POST /v1/assist/conversation`)
+ *   Simulated Voice PE request payload + satellite metadata
+ *   -> Assist-shaped loopback HTTP Bridge (`POST /v1/assist/conversation`)
  *   -> Governed `HomeStatusAgent` (`profiles/household/home-status/v1.1.0.json`)
  *   -> `@secure-home/agent-sdk` (`FetchAgentSdkTransport`, real HTTP `GET`)
  *   -> NestJS/Fastify Control Plane (`startGovernedControlPlane`, B3 Ed25519)
  *   -> `OpenFgaHttpAuthorizationAdapter` over real loopback HTTP -> `FakeOpenFgaHttpServer`
- *   -> `FileHomeAssistantTokenProvider` (`0400` disposable file) + `ReadOnlyHomeAssistantClient`
- *      over real loopback RFC 6455 WS -> `FakeHomeAssistantServer`
+ *   -> `FileHomeAssistantTokenProvider` (`0400` disposable file, matching UID/GID) +
+ *      `ReadOnlyHomeAssistantClient` over real loopback RFC 6455 WS -> `FakeHomeAssistantServer`
  *   -> `GarageDoorStateService` + `BufferedHouseholdAuditSink` (correlated audit chain)
  *   -> `renderSpokenHomeStatusResponse` -> `WyomingPiperClient` over real loopback TCP
- *      -> `FakeWyomingPiperServer`
+ *      -> `FakeWyomingPiperServer` (deterministic synthetic PCM)
+ *
+ * Evidence boundary (explicitly truthful):
+ *   1. Real loopback HTTP and TCP transport: NestJS/Fastify HTTP, Assist-shaped loopback HTTP,
+ *      OpenFGA HTTP JSON framing, Home Assistant WebSocket framing, and Wyoming JSONL TCP framing.
+ *   2. Simulated upstream services: disposable `FakeOpenFgaHttpServer` and `FakeHomeAssistantServer`.
+ *   3. Simulated Wyoming Piper audio: disposable `FakeWyomingPiperServer` returning deterministic
+ *      synthetic PCM frames (NOT neural Piper TTS synthesis).
+ *   4. Not exercised here — actual Home Assistant `ConversationEntity` integration (tracked
+ *      separately in Track 5).
+ *   5. Not exercised here — physical Voice PE hardware acceptance (future live household milestone).
  *
  * Usage:
  *   pnpm run demo:voice-assist
@@ -981,11 +991,32 @@ export async function runVoiceAssistOfflineDemo() {
       zeroSubstrateLeakage &&
       zeroSecretLeakage
 
+    const evidenceBoundary = Object.freeze({
+      realLoopbackTransports: Object.freeze([
+        'Assist-shaped loopback HTTP bridge (POST /v1/assist/conversation)',
+        'NestJS/Fastify control-plane HTTP API (GET /v1/garage/doors/{doorId}/state)',
+        'OpenFGA HTTP JSON check framing (POST /stores/{storeId}/check)',
+        'Home Assistant RFC 6455 WebSocket framing (read-only allowlist)',
+        'Wyoming Piper JSONL TCP protocol framing (synthesize -> audio-start/chunk/stop)',
+      ]),
+      simulatedUpstreamServices: Object.freeze([
+        'FakeOpenFgaHttpServer (disposable loopback HTTP server backed by canonical household-model.fga 1.0.0)',
+        'FakeHomeAssistantServer (disposable loopback WS server with read-only command verification)',
+      ]),
+      simulatedWyomingPiperAudio:
+        'FakeWyomingPiperServer returns deterministic synthetic PCM frames over Wyoming JSONL TCP (NOT neural Piper TTS synthesis).',
+      notExercisedHomeAssistantConversationEntity:
+        'Actual Home Assistant ConversationEntity custom component / Assist runtime integration is NOT exercised here (tracked separately in Track 5).',
+      notExercisedPhysicalVoicePe:
+        'Physical Voice PE wake-word detection, microphone audio capture, and speaker playback are NOT exercised here (future live household acceptance milestone).',
+    })
+
     return Object.freeze({
-      title: 'Stage B Offline Voice Assist Vertical Slice Demonstration',
+      title: 'Stage B Offline Voice Assist Vertical Slice Demonstration (Loopback Harness)',
       executedAtIso: now().toISOString(),
       profile: `${profileV1_1.identity.name}@${profileV1_1.identity.version}`,
       profileDigest: profileV1_1Digest,
+      evidenceBoundary,
       totalScenarios: scenarioRecords.length,
       passedScenarios: passedCount,
       allPassed,
@@ -1024,16 +1055,24 @@ function formatHumanReport(report) {
   const lines = [
     `=== ${report.title} ===`,
     `Profile: ${report.profile} (${report.profileDigest})`,
-    `Status: ${report.allPassed ? 'PASS' : 'FAIL'} | Scenarios=${String(report.passedScenarios)}/${String(report.totalScenarios)} | PiperSyntheses=${String(report.totalPiperSyntheses)} | ControlPlaneAuditEvents=${String(report.totalControlPlaneAuditEvents)}`,
+    `Status: ${report.allPassed ? 'PASS' : 'FAIL'} | Scenarios=${String(report.passedScenarios)}/${String(report.totalScenarios)} | FakeWyomingPiperFrames=${String(report.totalPiperSyntheses)} | ControlPlaneAuditEvents=${String(report.totalControlPlaneAuditEvents)}`,
     `Invariants: ZeroActuationHA=${String(report.zeroActuationCommands)} | ZeroSubstrateLeakage=${String(report.zeroSubstrateLeakage)} | ZeroSecretLeakage=${String(report.zeroSecretLeakage)}`,
     `Observed HA WS commands (read-only allowlist): [${report.receivedHaCommandTypes.join(', ')}]`,
+    'Evidence Boundary:',
+    '  1. Real loopback HTTP & TCP transports: Assist-shaped loopback HTTP, NestJS/Fastify control plane HTTP, OpenFGA HTTP JSON, HA WebSocket, Wyoming JSONL TCP.',
+    '  2. Simulated upstream services: FakeOpenFgaHttpServer and FakeHomeAssistantServer (disposable loopback fixtures).',
+    '  3. Simulated Wyoming Piper audio: FakeWyomingPiperServer deterministic synthetic PCM frames (NOT neural Piper TTS synthesis).',
+    '  4. Not exercised here: actual Home Assistant ConversationEntity integration (tracked separately in Track 5).',
+    '  5. Not exercised here: Physical Voice PE hardware acceptance (future live household milestone).',
     '',
   ]
 
   for (const s of report.scenarios) {
     lines.push(`[${s.passed ? 'PASS' : 'FAIL'}] ${s.id} — ${s.title}`)
     lines.push(`  Utterance: "${s.utterance}"`)
-    lines.push(`  Spoken (Piper ${String(s.piperAudioBytes)} B PCM): "${s.spokenText}"`)
+    lines.push(
+      `  Spoken (FakeWyomingPiper ${String(s.piperAudioBytes)} B synthetic PCM): "${s.spokenText}"`,
+    )
     lines.push(
       `  HTTP=${String(s.httpStatus)} | Outcome=${s.outcomeKind} | confirmedClosed=${String(s.confirmedClosed)} | reads=${String(s.substrateReads)} | openfgaChecks=${String(s.openFgaChecks)}`,
     )
