@@ -18,6 +18,7 @@ export {
 export {
   GARAGE_DOOR_API_RUNTIME_ERROR_CODES,
   GarageDoorApiService,
+  type GarageApiAgentProvenanceResolver,
   type HandleGetGarageDoorStateInput,
   type HandleGetGarageDoorStateResult,
 } from './garage-door-api.service.js'

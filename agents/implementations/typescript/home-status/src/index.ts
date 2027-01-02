@@ -13,9 +13,11 @@ export {
   HomeStatusAgentConfigurationError,
   MAX_HOME_STATUS_QUESTION_LENGTH,
   resolveHomeStatusIntent,
+  stripLeadingWakeWordPrefix,
   validateDoorCatalog,
   validateSolarMeterCatalog,
 } from './intent.js'
+export { renderSpokenHomeStatusResponse } from './wording.js'
 export {
   computeExecutionProfileDigest,
   HOME_STATUS_EXECUTION_PROFILE_RAW_JSON,

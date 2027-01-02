@@ -37,6 +37,7 @@ export const GARAGE_API_TOKENS = Object.freeze({
   traceRegistry: Symbol('CONTROL_PLANE_GARAGE_API_AUDIT_TRACE_REGISTRY'),
   auditEventFactory: Symbol('CONTROL_PLANE_GARAGE_API_AUDIT_EVENT_FACTORY'),
   clock: Symbol('CONTROL_PLANE_GARAGE_API_CLOCK'),
+  agentProvenanceResolver: Symbol('CONTROL_PLANE_GARAGE_API_AGENT_PROVENANCE_RESOLVER'),
 })
 
 /**

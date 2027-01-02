@@ -103,6 +103,18 @@ export {
   type ParsedFgaRef,
 } from './model.js'
 export {
+  FakeOpenFgaHttpServer,
+  type FakeOpenFgaFaultMode,
+  type FakeOpenFgaHttpServerOptions,
+  type FakeOpenFgaRecordedCheck,
+} from './fake-openfga-http-server.js'
+export {
+  OpenFgaHttpAuthorizationAdapter,
+  type OpenFgaHttpAuthorizationAdapterOptions,
+  type OpenFgaHttpFetchLike,
+  type OpenFgaHttpTokenProvider,
+} from './openfga-http-adapter.js'
+export {
   OpenFgaReferenceAuthorizationAdapter,
   type FgaConditionValue,
   type FgaRelationshipTuple,

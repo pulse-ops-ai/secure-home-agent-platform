@@ -39,6 +39,10 @@ export {
   type ReadOnlyHomeAssistantConfigInput,
 } from './credential.js'
 export {
+  FileHomeAssistantTokenProvider,
+  type FileHomeAssistantTokenProviderOptions,
+} from './file-token-provider.js'
+export {
   buildProblemDetailsForGarageDoorOutcome,
   buildWarningsForGarageDoorOutcome,
   computeStateFreshnessStatus,
