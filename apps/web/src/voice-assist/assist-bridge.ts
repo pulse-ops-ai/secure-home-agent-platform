@@ -229,7 +229,13 @@ export interface VoiceAssistBridgeOptions {
     | readonly HomeStatusSolarMeterCatalogEntry[]
     | (() => readonly HomeStatusSolarMeterCatalogEntry[])
   readonly sessionResolver: VoiceCallerSessionResolver
-  readonly piperClient: WyomingPiperClient
+  /**
+   * Optional Wyoming Piper TCP client. Omit (`undefined`) in native Home
+   * Assistant `ConversationEntity` mode where HA's `assist_pipeline` already
+   * executes single-pass Wyoming Whisper STT before and Wyoming Piper TTS
+   * after `SecureHomeConversationEntity`, preventing duplicate synthesis.
+   */
+  readonly piperClient?: WyomingPiperClient
   readonly transport?: AgentSdkTransport
   readonly defaultTimeoutMs?: number
   readonly clock?: () => Date
@@ -523,7 +529,7 @@ export class VoiceAssistBridge {
   readonly #getDoorCatalog: () => readonly HomeStatusDoorCatalogEntry[]
   readonly #getSolarMeterCatalog: () => readonly HomeStatusSolarMeterCatalogEntry[]
   readonly #sessionResolver: VoiceCallerSessionResolver
-  readonly #piperClient: WyomingPiperClient
+  readonly #piperClient: WyomingPiperClient | undefined
   readonly #transport: AgentSdkTransport
   readonly #defaultTimeoutMs: number | undefined
   readonly #clock: () => Date
@@ -719,8 +725,10 @@ export class VoiceAssistBridge {
   /**
    * Completes an already-authenticated Assist conversation turn: validates the
    * parsed request payload, runs `HomeStatusAgent` (`v1.1.0`) ->
-   * `@secure-home/agent-sdk` -> control plane, scrubs credentials, and sends
-   * concise spoken text to the configured Wyoming Piper TCP client.
+   * `@secure-home/agent-sdk` -> control plane, scrubs credentials, and
+   * optionally synthesizes concise spoken text via the configured Wyoming Piper
+   * TCP client (returning `tts.status === 'skipped'` when `piperClient` is
+   * omitted so HA's native Assist pipeline owns TTS without duplication).
    */
   public async completeAuthenticatedConversation(
     auth: VoiceAssistAuthPreflightSuccess,
@@ -935,6 +943,9 @@ export class VoiceAssistBridge {
   }
 
   async #synthesizeSafely(spokenText: string): Promise<AssistTtsSummary> {
+    if (this.#piperClient === undefined) {
+      return SKIPPED_TTS_SUMMARY
+    }
     try {
       const synth = await this.#piperClient.synthesize(spokenText)
       return Object.freeze({

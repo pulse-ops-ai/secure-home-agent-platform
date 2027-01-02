@@ -1,0 +1,12 @@
+{
+  "domain": "secure_home_assist",
+  "name": "Secure Home Assist",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["conversation"],
+  "documentation": "https://github.com/pulse-ops-ai/secure-home-agent-platform",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "requirements": [],
+  "version": "0.1.0"
+}
