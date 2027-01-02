@@ -626,7 +626,7 @@ def build_bridge_request(
             spoken_fallback=SPOKEN_INVALID_RESPONSE,
         )
 
-    language = turn.language.strip() if isinstance(turn.language, str) else ""
+    language = turn.language.strip().replace("_", "-") if isinstance(turn.language, str) else ""
     if not language or not LANGUAGE_TAG_RE.fullmatch(language):
         language = "en"
 
@@ -861,7 +861,9 @@ def parse_and_validate_bridge_response(
         else conversation_id
     )
 
-    raw_outcome = parsed.get("outcome")
+    raw_outcome = parsed.get("outcomeKind")
+    if raw_outcome is None:
+        raw_outcome = parsed.get("outcome")
     bridge_outcome = (
         raw_outcome.strip()
         if isinstance(raw_outcome, str)

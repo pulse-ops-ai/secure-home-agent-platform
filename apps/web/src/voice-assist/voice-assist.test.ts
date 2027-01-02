@@ -1,5 +1,10 @@
+import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { type HomeStatusDoorCatalogEntry } from '@secure-home/agent-home-status'
 import {
   createSyntheticAgentSdkTransport,
@@ -556,5 +561,344 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
     expect(ttsOutageBody.spokenText).toBe('Yes, the Main Garage Door is closed.')
     expect(ttsOutageBody.tts.status).toBe('unavailable')
     expect(ttsOutageBody.tts.audioBytes).toBe(0)
+  })
+
+  it('skips bridge-side Piper synthesis cleanly when piperClient is omitted (native HA Assist mode)', async () => {
+    const validSessionCred = `voice-ha-mode-${randomBytes(16).toString('hex')}`
+    const cpCred = `cp-ha-mode-${randomBytes(16).toString('hex')}`
+    const auditEvents: VoiceAssistAuditEvent[] = []
+
+    const syntheticTransport = createSyntheticAgentSdkTransport(
+      ({ doorId, correlationId, requestId }) =>
+        createSyntheticJsonResponse(200, {
+          kind: 'resource',
+          data: {
+            outcome: 'known',
+            resource: {
+              kind: 'device',
+              id: doorId ?? 'door:garage-main',
+              sensitivity: 'household-sensitive',
+              home_id: 'home:primary',
+              area_id: 'area:garage',
+              capability_class: 'capability:garage_door',
+            },
+            value: { position: 'closed' },
+            freshness: {
+              status: 'fresh',
+              observed_at: '2026-08-06T12:00:00.000Z',
+              received_at: '2026-08-06T12:00:01.000Z',
+              max_age_seconds: 60,
+            },
+          },
+          meta: {
+            operation_id: GARAGE_DOOR_STATE_TOOL_DECLARATION.operationId,
+            request_id: requestId ?? 'req-ha-mode',
+            correlation_id: correlationId ?? 'corr-ha-mode',
+            generated_at: '2026-08-06T12:00:05.000Z',
+            schema_version: '2.0.0',
+            warnings: [],
+          },
+        }),
+    )
+
+    const assist = await startVoiceAssistHttpServer({
+      controlPlaneBaseUrl: 'http://127.0.0.1:49999',
+      doorCatalog: SINGLE_DOOR,
+      transport: syntheticTransport,
+      sessionResolver: ({ bearerCredential }) =>
+        bearerCredential === validSessionCred
+          ? {
+              authenticated: true,
+              delegatedActorSub: 'user:homeowner',
+              controlPlaneBearerToken: cpCred,
+            }
+          : { authenticated: false, reasonCode: 'invalid_credential' },
+      onAuditEvent: (event) => auditEvents.push(event),
+    })
+    assistServers.push(assist)
+
+    // (a) Authenticated request returns 200, truthful spokenText, and skipped TTS summary.
+    const okRes = await fetch(assist.conversationUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${validSessionCred}`,
+        'x-correlation-id': 'corr-ha-native-001',
+      },
+      body: JSON.stringify({
+        conversationId: 'conv-ha-native-001',
+        utterance: 'Hey Jarvis, is my garage closed?',
+        language: 'en-US',
+        satelliteId: 'assist_satellite.kitchen_voice_pe',
+      }),
+    })
+    expect(okRes.status).toBe(200)
+    const okBody = (await okRes.json()) as AssistConversationResponse
+    expect(okBody.authenticated).toBe(true)
+    expect(okBody.outcomeKind).toBe('fresh_closed')
+    expect(okBody.confirmedClosed).toBe(true)
+    expect(okBody.spokenText).toBe('Yes, the Main Garage Door is closed.')
+    expect(okBody.tts).toEqual({
+      status: 'skipped',
+      protocol: 'wyoming-piper',
+      audioBytes: 0,
+      chunkCount: 0,
+    })
+    expect(syntheticTransport.getCallCount()).toBe(1)
+    expect(auditEvents[0]?.eventType).toBe('voice_assist.conversation.completed')
+    expect(auditEvents[0]?.ttsStatus).toBe('skipped')
+    expect(auditEvents[0]?.ttsAudioBytes).toBe(0)
+
+    // (b) Unauthenticated and spoofed-header requests still fail closed 401 before body parsing.
+    const unauthRes = await fetch(assist.conversationUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{not-json',
+    })
+    expect(unauthRes.status).toBe(401)
+    const unauthBody = (await unauthRes.json()) as AssistConversationResponse
+    expect(unauthBody.reasonCode).toBe('missing_credential')
+    expect(unauthBody.tts.status).toBe('skipped')
+
+    const spoofRes = await fetch(assist.conversationUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${validSessionCred}`,
+        'x-actor-sub': 'user:homeowner',
+      },
+      body: '{not-json',
+    })
+    expect(spoofRes.status).toBe(401)
+    const spoofBody = (await spoofRes.json()) as AssistConversationResponse
+    expect(spoofBody.reasonCode).toBe('spoofed_identity_header')
+    expect(spoofBody.tts.status).toBe('skipped')
+    expect(syntheticTransport.getCallCount()).toBe(1)
+  })
+
+  it('completes real cross-language Python core.py -> Node VoiceAssistHttpServer loopback wire turns without duplicate TTS', async () => {
+    const validSessionCred = `sat-wire-${randomBytes(16).toString('hex')}`
+    const revokedSessionCred = `sat-revoked-${randomBytes(16).toString('hex')}`
+    const cpCred = `cp-wire-${randomBytes(16).toString('hex')}`
+    const auditEvents: VoiceAssistAuditEvent[] = []
+
+    const syntheticTransport = createSyntheticAgentSdkTransport(
+      ({ doorId, correlationId, requestId }) =>
+        createSyntheticJsonResponse(200, {
+          kind: 'resource',
+          data: {
+            outcome: 'known',
+            resource: {
+              kind: 'device',
+              id: doorId ?? 'door:garage-main',
+              sensitivity: 'household-sensitive',
+              home_id: 'home:primary',
+              area_id: 'area:garage',
+              capability_class: 'capability:garage_door',
+            },
+            value: { position: 'closed' },
+            freshness: {
+              status: 'fresh',
+              observed_at: '2026-08-06T12:00:00.000Z',
+              received_at: '2026-08-06T12:00:01.000Z',
+              max_age_seconds: 60,
+            },
+          },
+          meta: {
+            operation_id: GARAGE_DOOR_STATE_TOOL_DECLARATION.operationId,
+            request_id: requestId ?? 'req-wire-xlang',
+            correlation_id: correlationId ?? 'corr-wire-xlang',
+            generated_at: '2026-08-06T12:00:05.000Z',
+            schema_version: '2.0.0',
+            warnings: [],
+          },
+        }),
+    )
+
+    const assist = await startVoiceAssistHttpServer({
+      controlPlaneBaseUrl: 'http://127.0.0.1:49999',
+      doorCatalog: SINGLE_DOOR,
+      transport: syntheticTransport,
+      sessionResolver: ({ bearerCredential }) =>
+        bearerCredential === validSessionCred
+          ? {
+              authenticated: true,
+              delegatedActorSub: 'user:homeowner',
+              controlPlaneBearerToken: cpCred,
+            }
+          : { authenticated: false, reasonCode: 'invalid_credential' },
+      onAuditEvent: (event) => auditEvents.push(event),
+    })
+    assistServers.push(assist)
+
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')
+    const componentDir = join(
+      repoRoot,
+      'integrations',
+      'home-assistant',
+      'custom_components',
+      'secure_home_assist',
+    )
+    const workDir = mkdtempSync(join(tmpdir(), 'secure-home-ha-wire-'))
+    const credPath = join(workDir, 'ha_voice_bridge_credential')
+
+    try {
+      writeFileSync(credPath, `${validSessionCred}\n`, { encoding: 'utf8', mode: 0o600 })
+      chmodSync(credPath, 0o400)
+
+      const pythonDriver = [
+        'import importlib.util, json, os, sys, types',
+        'from pathlib import Path',
+        'comp_dir = Path(sys.argv[1])',
+        'bridge_url = sys.argv[2]',
+        'cred_path = Path(sys.argv[3])',
+        'revoked_val = sys.argv[4]',
+        'pkg_name = "_xlang_ha_pkg"',
+        'pkg = types.ModuleType(pkg_name)',
+        'pkg.__path__ = [str(comp_dir)]',
+        'sys.modules[pkg_name] = pkg',
+        'def load_mod(name):',
+        '    full = f"{pkg_name}.{name}"',
+        '    spec = importlib.util.spec_from_file_location(full, comp_dir / f"{name}.py")',
+        '    mod = importlib.util.module_from_spec(spec)',
+        '    sys.modules[full] = mod',
+        '    spec.loader.exec_module(mod)',
+        '    return mod',
+        'load_mod("const")',
+        'core = load_mod("core")',
+        'client = core.SecureHomeBridgeClient(core.BridgeClientConfig(',
+        '    bridge_url=bridge_url,',
+        '    token_file_path=str(cred_path),',
+        '    allowed_satellite_ids=("assist_satellite.kitchen_voice_pe",),',
+        '    timeout_seconds=5.0,',
+        '))',
+        'r1 = client.send_turn(core.ConversationTurnInput(',
+        '    utterance="Hey Jarvis, is my garage closed?",',
+        '    language="en_US",',
+        '    conversation_id="conv-xlang-001",',
+        '    satellite_id="assist_satellite.kitchen_voice_pe",',
+        '    device_id="voice-pe-kitchen",',
+        '    ha_context_user_id=None,',
+        '    correlation_id="corr-xlang-001",',
+        '))',
+        'cred_path.chmod(0o600)',
+        'cred_path.write_text(revoked_val + "\\n", encoding="utf-8")',
+        'cred_path.chmod(0o400)',
+        'r2 = client.send_turn(core.ConversationTurnInput(',
+        '    utterance="Is my garage closed?",',
+        '    language="en",',
+        '    conversation_id="conv-xlang-002",',
+        '    satellite_id="assist_satellite.kitchen_voice_pe",',
+        '    ha_context_user_id=None,',
+        '    correlation_id="corr-xlang-002",',
+        '))',
+        'r3 = client.send_turn(core.ConversationTurnInput(',
+        '    utterance="Is my garage closed?",',
+        '    language="en",',
+        '    conversation_id="conv-xlang-003",',
+        '    satellite_id="assist_satellite.unrecognized_pe",',
+        '    ha_context_user_id=None,',
+        '    correlation_id="corr-xlang-003",',
+        '))',
+        'print(json.dumps({',
+        '    "okTurn": {',
+        '        "ok": r1.ok,',
+        '        "statusCode": r1.status_code,',
+        '        "spokenText": r1.spoken_text,',
+        '        "reasonCode": r1.reason_code,',
+        '        "bridgeOutcome": r1.bridge_outcome,',
+        '        "provenance": r1.provenance.classification,',
+        '        "assertsHuman": r1.provenance.asserts_authenticated_human,',
+        '    },',
+        '    "revokedTurn": {',
+        '        "ok": r2.ok,',
+        '        "statusCode": r2.status_code,',
+        '        "spokenText": r2.spoken_text,',
+        '        "reasonCode": r2.reason_code,',
+        '    },',
+        '    "disallowedSatTurn": {',
+        '        "ok": r3.ok,',
+        '        "statusCode": r3.status_code,',
+        '        "reasonCode": r3.reason_code,',
+        '    },',
+        '}))',
+      ].join('\n')
+
+      const stdout = await new Promise<string>((resolvePromise, rejectPromise) => {
+        execFile(
+          'python3',
+          ['-c', pythonDriver, componentDir, assist.conversationUrl, credPath, revokedSessionCred],
+          { encoding: 'utf8', timeout: 15_000 },
+          (error, out, errText) => {
+            if (error !== null) {
+              rejectPromise(new Error(`Python wire test failed: ${error.message}\n${errText}`))
+              return
+            }
+            resolvePromise(out)
+          },
+        )
+      })
+
+      interface PythonWireOutput {
+        readonly okTurn: {
+          readonly ok: boolean
+          readonly statusCode: number | null
+          readonly spokenText: string
+          readonly reasonCode: string
+          readonly bridgeOutcome: string | null
+          readonly provenance: string
+          readonly assertsHuman: boolean
+        }
+        readonly revokedTurn: {
+          readonly ok: boolean
+          readonly statusCode: number | null
+          readonly spokenText: string
+          readonly reasonCode: string
+        }
+        readonly disallowedSatTurn: {
+          readonly ok: boolean
+          readonly statusCode: number | null
+          readonly reasonCode: string
+        }
+      }
+
+      const parsed = JSON.parse(stdout) as PythonWireOutput
+      expect(parsed.okTurn).toEqual({
+        ok: true,
+        statusCode: 200,
+        spokenText: 'Yes, the Main Garage Door is closed.',
+        reasonCode: 'ok',
+        bridgeOutcome: 'fresh_closed',
+        provenance: 'shared_voice_satellite',
+        assertsHuman: false,
+      })
+
+      expect(parsed.revokedTurn.ok).toBe(false)
+      expect(parsed.revokedTurn.statusCode).toBe(401)
+      expect(parsed.revokedTurn.reasonCode).toBe('http_401_unauthorized')
+      expect(parsed.revokedTurn.spokenText).not.toContain(validSessionCred)
+      expect(parsed.revokedTurn.spokenText).not.toContain(revokedSessionCred)
+
+      expect(parsed.disallowedSatTurn).toEqual({
+        ok: false,
+        statusCode: null,
+        reasonCode: 'satellite_not_allowed',
+      })
+
+      // Exactly 2 HTTP turns reached the Node bridge (okTurn + revokedTurn); disallowed satellite
+      // failed closed inside Python before touching the network!
+      expect(auditEvents).toHaveLength(2)
+      expect(auditEvents[0]?.eventType).toBe('voice_assist.conversation.completed')
+      expect(auditEvents[0]?.correlationId).toBe('corr-xlang-001')
+      expect(auditEvents[0]?.satelliteId).toBe('assist_satellite.kitchen_voice_pe')
+      expect(auditEvents[0]?.ttsStatus).toBe('skipped')
+      expect(auditEvents[0]?.ttsAudioBytes).toBe(0)
+      expect(auditEvents[1]?.eventType).toBe('voice_assist.authn.failed')
+      expect(auditEvents[1]?.correlationId).toBe('corr-xlang-002')
+      expect(auditEvents[1]?.reasonCode).toBe('invalid_credential')
+      expect(syntheticTransport.getCallCount()).toBe(1)
+    } finally {
+      rmSync(workDir, { recursive: true, force: true })
+    }
   })
 })

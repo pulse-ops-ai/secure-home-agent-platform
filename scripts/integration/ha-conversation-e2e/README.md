@@ -79,8 +79,12 @@ The operator run verifies five stages:
    built-in HA intents with **zero** calls to the loopback Secure Home bridge.
 4. **(d) Governed garage routing without duplicate speech:**
    `"Is my garage closed?"` routes once through `SecureHomeConversationEntity`
-   to the loopback Voice Assist bridge with only `Authorization`,
-   `Content-Type`, and `X-Correlation-Id` headers and returns clean speech.
+   to the loopback Voice Assist bridge (`POST /v1/assist/conversation`) with
+   only `Authorization`, `Content-Type`, and `X-Correlation-Id` headers and
+   returns clean speech with `tts.status: "skipped"` (matching production
+   `VoiceAssistBridge` with `piperClient: undefined` so Home Assistant's native
+   `assist_pipeline` owns single-pass Whisper STT and Piper TTS without
+   duplicate speech synthesis).
 5. **(e) Fail-closed revocation:** Revoking the satellite bridge credential
    causes `"Is my garage closed?"` to fail closed with a safe spoken denial and
    zero credential or entity-ID leakage.

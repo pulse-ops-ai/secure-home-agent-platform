@@ -253,7 +253,7 @@ def run_bridge_fixture_server(
             self.wfile.write(encoded)
 
         def do_POST(self) -> None:
-            if self.path != "/v1/voice-assist/turn":
+            if self.path != "/v1/assist/conversation":
                 self._send_json(404, {"error": "not_found"})
                 return
 
@@ -314,18 +314,24 @@ def run_bridge_fixture_server(
             utterance_text = str(parsed.get("utterance", "")).lower()
             if "garage" in utterance_text:
                 spoken = "The garage door is closed."
-                outcome = "ok"
+                outcome = "fresh_closed"
             else:
                 spoken = "Secure Home can currently report garage door status only."
-                outcome = "unsupported"
+                outcome = "unsupported_intent"
 
             self._send_json(
                 200,
                 {
                     "conversationId": str(parsed.get("conversationId", "")),
                     "spokenText": spoken,
-                    "outcome": outcome,
+                    "outcomeKind": outcome,
                     "correlationId": lowered_headers.get("x-correlation-id", ""),
+                    "tts": {
+                        "status": "skipped",
+                        "protocol": "wyoming-piper",
+                        "audioBytes": 0,
+                        "chunkCount": 0,
+                    },
                 },
             )
 
@@ -634,7 +640,7 @@ def run_e2e_verification(args: argparse.Namespace) -> dict[str, Any]:
         headers=ha_headers,
         body=json.dumps(
             {
-                "bridge_url": "http://127.0.0.1:8787/v1/voice-assist/turn",
+                "bridge_url": "http://127.0.0.1:8787/v1/assist/conversation",
                 "token_file_path": "/run/secure-home/secrets/ha_voice_bridge_credential",
                 "allowed_satellite_ids": "",
                 "timeout_seconds": 5.0,

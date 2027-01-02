@@ -176,7 +176,7 @@ def _loopback_http_server(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{port}/v1/voice-assist/turn", recorded
+        yield f"http://127.0.0.1:{port}/v1/assist/conversation", recorded
     finally:
         server.shutdown()
         server.server_close()
@@ -281,21 +281,108 @@ def test_component_ast_enforces_readonly_stateless_and_zero_ha_imports_in_core()
 # ---------------------------------------------------------------------------
 
 
+def test_static_wire_contract_parity_with_typescript_voice_assist_bridge() -> None:
+    """Guarantee Python integration constants stay locked to apps/web VoiceAssistBridge."""
+    const, core = _load_component_core_modules()
+    ts_bridge = (
+        REPO_ROOT / "apps" / "web" / "src" / "voice-assist" / "assist-bridge.ts"
+    ).read_text(encoding="utf-8")
+
+    # 1. Exact route path parity
+    assert "requestPath !== '/v1/assist/conversation'" in ts_bridge
+    assert urlsplit(const.DEFAULT_BRIDGE_URL).path == "/v1/assist/conversation"
+
+    # 2. Exact allowed JSON request key set parity
+    keys_block = re.search(
+        r"ALLOWED_ASSIST_REQUEST_KEYS:\s*ReadonlySet<string>\s*=\s*new Set\(\[([\s\S]*?)\]\)",
+        ts_bridge,
+    )
+    assert keys_block is not None
+    ts_allowed_keys = set(re.findall(r"'([A-Za-z0-9_]+)'", keys_block.group(1)))
+    py_payload = core.BridgeRequestPayload(
+        conversation_id="conv-parity",
+        utterance="Is my garage closed?",
+        language="en-US",
+        satellite_id="assist_satellite.kitchen_voice_pe",
+        wake_word="hey_jarvis",
+        area_hint="kitchen",
+    )
+    assert set(py_payload.to_wire_dict().keys()) == ts_allowed_keys
+
+    # 3. Native HA mode omits bridge-side Piper synthesis cleanly
+    assert "readonly piperClient?: WyomingPiperClient" in ts_bridge
+    assert "if (this.#piperClient === undefined)" in ts_bridge
+    assert "return SKIPPED_TTS_SUMMARY" in ts_bridge
+
+    # 4. Utterance max length parity against HomeStatusAgent MAX_HOME_STATUS_QUESTION_LENGTH
+    ts_intent = (
+        REPO_ROOT
+        / "agents"
+        / "implementations"
+        / "typescript"
+        / "home-status"
+        / "src"
+        / "intent.ts"
+    ).read_text(encoding="utf-8")
+    max_len_match = re.search(r"export const MAX_HOME_STATUS_QUESTION_LENGTH = (\d+)", ts_intent)
+    assert max_len_match is not None
+    assert int(max_len_match.group(1)) == const.MAX_UTTERANCE_CHARS
+
+    # 5. Underscore HA locale normalizes to hyphen BCP-47 for assist-bridge SAFE_LANGUAGE_RE
+    prepared = core.build_bridge_request(
+        core.ConversationTurnInput(
+            utterance="Is my garage closed?",
+            language="en_US",
+            conversation_id="conv-lang-norm",
+        )
+    )
+    assert prepared.payload.language == "en-US"
+
+    # 6. assist-bridge `outcomeKind` maps cleanly to `bridge_outcome`
+    resp = core.parse_and_validate_bridge_response(
+        core.RawBridgeHttpResponse(
+            status_code=200,
+            body=json.dumps(
+                {
+                    "conversationId": "conv-lang-norm",
+                    "outcomeKind": "fresh_closed",
+                    "spokenText": "Yes, the Main Garage Door is closed.",
+                    "tts": {
+                        "status": "skipped",
+                        "protocol": "wyoming-piper",
+                        "audioBytes": 0,
+                        "chunkCount": 0,
+                    },
+                }
+            ).encode("utf-8"),
+        ),
+        conversation_id="conv-lang-norm",
+        correlation_id="corr-parity-001",
+        provenance=prepared.provenance,
+    )
+    assert resp.ok is True
+    assert resp.bridge_outcome == "fresh_closed"
+    assert resp.spoken_text == "Yes, the Main Garage Door is closed."
+
+
 @pytest.mark.parametrize(
     ("raw_url", "expected"),
     [
         (
-            "http://127.0.0.1:8787/v1/voice-assist/turn",
-            "http://127.0.0.1:8787/v1/voice-assist/turn",
-        ),
-        ("http://[::1]:8787/v1/voice-assist/turn", "http://[::1]:8787/v1/voice-assist/turn"),
-        (
-            "https://bridge.internal.example/v1/voice-assist/turn",
-            "https://bridge.internal.example/v1/voice-assist/turn",
+            "http://127.0.0.1:8787/v1/assist/conversation",
+            "http://127.0.0.1:8787/v1/assist/conversation",
         ),
         (
-            "https://BRIDGE.INTERNAL.EXAMPLE:8443/v1/voice-assist/turn",
-            "https://bridge.internal.example:8443/v1/voice-assist/turn",
+            "http://[::1]:8787/v1/assist/conversation",
+            "http://[::1]:8787/v1/assist/conversation",
+        ),
+        (
+            "https://bridge.internal.example/v1/assist/conversation",
+            "https://bridge.internal.example/v1/assist/conversation",
+        ),
+        (
+            "https://BRIDGE.INTERNAL.EXAMPLE:8443/v1/assist/conversation",
+            "https://bridge.internal.example:8443/v1/assist/conversation",
         ),
     ],
 )

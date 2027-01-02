@@ -18,7 +18,7 @@ CONF_TOKEN_FILE_PATH = "token_file_path"  # noqa: S105
 CONF_ALLOWED_SATELLITE_IDS = "allowed_satellite_ids"
 CONF_TIMEOUT_SECONDS = "timeout_seconds"
 
-DEFAULT_BRIDGE_URL = "http://127.0.0.1:8787/v1/voice-assist/turn"
+DEFAULT_BRIDGE_URL = "http://127.0.0.1:8787/v1/assist/conversation"
 DEFAULT_TOKEN_FILE_PATH = "/run/secure-home/secrets/ha_voice_bridge_credential"  # noqa: S105
 DEFAULT_TIMEOUT_SECONDS = 5.0
 
@@ -27,7 +27,7 @@ MAX_TIMEOUT_SECONDS = 15.0
 
 MAX_TOKEN_FILE_BYTES = 4096
 MAX_RESPONSE_BYTES = 65536
-MAX_UTTERANCE_CHARS = 1024
+MAX_UTTERANCE_CHARS = 512
 MAX_SPOKEN_TEXT_CHARS = 512
 MAX_SATELLITE_ID_CHARS = 128
 
@@ -124,4 +124,4 @@ PEM_LEAK_RE: re.Pattern[str] = re.compile(r"-----BEG" + r"IN [A-Z ]*PRIVATE KEY-
 
 CORRELATION_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
 SATELLITE_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-LANGUAGE_TAG_RE: re.Pattern[str] = re.compile(r"^[A-Za-z]{2,8}(?:[-_][A-Za-z0-9]{2,8})*$")
+LANGUAGE_TAG_RE: re.Pattern[str] = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")

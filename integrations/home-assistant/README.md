@@ -57,9 +57,13 @@ Empirical behavior verified against Home Assistant Core `2026.12.4`
    HTTP calls** to Secure Home.
 3. **Zero duplicate speech processing:** Home Assistant's pipeline runs Wyoming
    Whisper once before `_async_handle_message` and runs Wyoming Piper once on
-   the speech string returned inside `ConversationResult`. Secure Home receives
-   text and returns plain spoken text — it never runs a second Whisper or Piper
-   pass.
+   the speech string returned inside `ConversationResult`. Secure Home's
+   `VoiceAssistBridge` (`POST /v1/assist/conversation` in
+   [`apps/web/src/voice-assist/assist-bridge.ts`](../../apps/web/src/voice-assist/assist-bridge.ts))
+   supports omitting `piperClient` (`piperClient: undefined`) in native Home
+   Assistant `ConversationEntity` mode, skipping bridge-side Piper synthesis
+   cleanly (`tts.status === "skipped"`, `audioBytes: 0`, `chunkCount: 0`) so
+   only Home Assistant's Assist pipeline synthesizes TTS.
 4. **Modern `ConversationEntity` API:** `SecureHomeConversationEntity`
    subclasses `ConversationEntity` (never the deprecated `async_set_agent`
    registration path), implements `supported_languages` and
@@ -152,7 +156,7 @@ Security invariants enforced by `core.py` and `conversation.py`:
 
 | Verification tier | Command / artifact | Executed by | Proves | Does NOT prove |
 |---|---|---|---|---|
-| **Offline unit & loopback HTTP suite** | `uv run --offline pytest tests/test_ha_conversation_integration.py` | Coding agents & CI | Pure `core.py` invariants, `0400`/`O_NOFOLLOW` credential hygiene, URL/redirect/size/leak defenses, exact wire contract, HA `2026.12.4` `ConversationEntity` & `prefer_local_intents` simulation, and E2E script host-guardrail / `--dry-run` safety | Real Home Assistant container boot, real Wyoming audio round-trip, or physical hardware audio |
+| **Offline unit, loopback HTTP & cross-language wire suites** | `uv run --offline pytest tests/test_ha_conversation_integration.py` and `pnpm --filter @secure-home/web test` | Coding agents & CI | Pure `core.py` invariants, `0400`/`O_NOFOLLOW` credential hygiene, URL/redirect/size/leak defenses, exact wire contract (`POST /v1/assist/conversation`), live Python `core.py` → Node `VoiceAssistHttpServer` (`piperClient: undefined`) loopback wire turns, HA `2026.12.4` `ConversationEntity` & `prefer_local_intents` simulation, and E2E script host-guardrail / `--dry-run` safety | Real Home Assistant container boot, real Wyoming audio round-trip, or physical hardware audio |
 | **Operator-run disposable Docker HA + Wyoming E2E** | [`scripts/integration/ha-conversation-e2e/run-disposable-ha-voice-e2e.sh`](../../scripts/integration/ha-conversation-e2e/README.md) | Human operator on an engineering workstation (NEVER coding agents; NEVER `home-agent-pi`) | Real HA `2026.12.4` loads `secure_home_assist`, real Wyoming Whisper `3.13.0` + Piper `2.5.7` round-trip, local `"What time is it?"` bypasses bridge, `"Is my garage closed?"` routes once through bridge, revoked satellite fails closed | Live `home-agent-pi` deployment or physical Voice PE ESPHome audio |
 | **Physical Voice PE acceptance on `home-agent-pi`** | Future operator-authorized Stage B deployment procedure | Human owner / operator only | Live Voice PE microphone + wake word + Stage B Pi control plane + real household garage sensor | Not deployed or activated by this integration |
 
