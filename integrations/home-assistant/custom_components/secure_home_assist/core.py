@@ -18,6 +18,7 @@ Design invariants:
 from __future__ import annotations
 
 import asyncio
+import functools
 import http.client
 import ipaddress
 import json
@@ -27,11 +28,11 @@ import socket
 import ssl
 import stat
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from .const import (
     ALLOWED_OUTBOUND_HEADERS,
@@ -41,11 +42,13 @@ from .const import (
     CONF_BRIDGE_URL,
     CONF_TIMEOUT_SECONDS,
     CONF_TOKEN_FILE_PATH,
+    CONVERSATION_ID_RE,
     CORRELATION_ID_RE,
     DEFAULT_TIMEOUT_SECONDS,
     FORBIDDEN_CONFIG_KEYS,
     FORBIDDEN_OUTBOUND_HEADERS,
     HA_ENTITY_ID_RE,
+    HOSTNAME_LABEL_RE,
     JWT_LEAK_RE,
     LANGUAGE_TAG_RE,
     MAX_RESPONSE_BYTES,
@@ -152,20 +155,52 @@ def _contains_control_chars(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
+def _is_valid_dns_hostname(hostname: str) -> bool:
+    if not hostname or len(hostname) > 253 or hostname.startswith(".") or hostname.endswith("."):
+        return False
+    labels = hostname.split(".")
+    return all(bool(HOSTNAME_LABEL_RE.fullmatch(label)) for label in labels)
+
+
+def _has_unsafe_path_components(path: str) -> bool:
+    candidate = path
+    for _ in range(3):
+        if "\\" in candidate or _contains_control_chars(candidate):
+            return True
+        if any(ch.isspace() for ch in candidate):
+            return True
+        if any(segment in {".", ".."} for segment in candidate.split("/")):
+            return True
+        decoded = unquote(candidate)
+        if decoded == candidate:
+            break
+        candidate = decoded
+    return (
+        "\\" in candidate
+        or _contains_control_chars(candidate)
+        or any(ch.isspace() for ch in candidate)
+        or any(segment in {".", ".."} for segment in candidate.split("/"))
+    )
+
+
 def validate_bridge_url(raw_url: str) -> str:
     """Validate and normalize the Voice Assist bridge URL.
 
     Allows ONLY:
     - Plaintext ``http://`` strictly to numeric loopback (``127.0.0.1`` / ``127.0.0.0/8`` / ``::1``)
-    - TLS ``https://`` to a non-unspecified host/IP
+    - TLS ``https://`` to a valid non-unspecified host/IP
 
-    Rejects embedded credentials, query strings, fragments, ``..`` path segments,
-    control characters, non-loopback plaintext HTTP, and unspecified hosts.
+    Rejects embedded credentials, query strings, fragments, whitespace,
+    backslashes, raw or percent-encoded dot-segments (``..`` / ``.``),
+    control characters, invalid hostnames, non-loopback plaintext HTTP,
+    and unspecified hosts.
     """
     if not isinstance(raw_url, str) or not raw_url:
         raise InvalidBridgeUrlError("Bridge URL must be a non-empty string")
-    if raw_url != raw_url.strip() or _contains_control_chars(raw_url):
-        raise InvalidBridgeUrlError("Bridge URL must not contain leading/trailing/control chars")
+    if _contains_control_chars(raw_url) or any(ch.isspace() for ch in raw_url) or "\\" in raw_url:
+        raise InvalidBridgeUrlError(
+            "Bridge URL must not contain whitespace, backslashes, or control chars"
+        )
 
     parsed = urlsplit(raw_url)
     scheme = parsed.scheme.lower()
@@ -201,14 +236,23 @@ def validate_bridge_url(raw_url: str) -> str:
     path = parsed.path
     if not path or not path.startswith("/"):
         raise InvalidBridgeUrlError("Bridge URL must include an absolute route path")
-    if ".." in path.split("/"):
-        raise InvalidBridgeUrlError("Bridge URL path must not contain '..' segments")
+    if _has_unsafe_path_components(path):
+        raise InvalidBridgeUrlError(
+            "Bridge URL path contains forbidden traversal, backslash, or encoded unsafe characters",
+            reason_code="bridge_url_unsafe_path",
+        )
 
     ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None
     try:
         ip_obj = ipaddress.ip_address(hostname)
     except ValueError:
         ip_obj = None
+
+    if ip_obj is None and not _is_valid_dns_hostname(hostname):
+        raise InvalidBridgeUrlError(
+            "Bridge URL host is not a valid IP address or DNS hostname",
+            reason_code="bridge_url_invalid_host",
+        )
 
     if ip_obj is not None and ip_obj.is_unspecified:
         raise InvalidBridgeUrlError(
@@ -597,6 +641,13 @@ def _clean_optional_short_text(value: str | None, max_len: int) -> str | None:
     return cleaned
 
 
+def _normalize_conversation_id(raw: str | None) -> str:
+    candidate = raw.strip() if isinstance(raw, str) else ""
+    if candidate and candidate.lower() != "unknown" and CONVERSATION_ID_RE.fullmatch(candidate):
+        return candidate
+    return f"ha-{uuid.uuid4().hex}"
+
+
 def build_bridge_request(
     turn: ConversationTurnInput,
     *,
@@ -630,11 +681,7 @@ def build_bridge_request(
     if not language or not LANGUAGE_TAG_RE.fullmatch(language):
         language = "en"
 
-    raw_conv_id = turn.conversation_id.strip() if isinstance(turn.conversation_id, str) else ""
-    if raw_conv_id and len(raw_conv_id) <= 128 and not _contains_control_chars(raw_conv_id):
-        conversation_id = raw_conv_id
-    else:
-        conversation_id = f"ha-{uuid.uuid4().hex}"
+    conversation_id = _normalize_conversation_id(turn.conversation_id)
 
     raw_corr = turn.correlation_id.strip() if isinstance(turn.correlation_id, str) else ""
     if raw_corr:
@@ -692,11 +739,16 @@ def build_outbound_headers(bearer_value: str, correlation_id: str) -> dict[str, 
     return headers
 
 
-def validate_spoken_text_safety(raw_text: object) -> tuple[str, str | None]:
+def validate_spoken_text_safety(
+    raw_text: object,
+    *,
+    forbidden_secrets: Sequence[str] = (),
+) -> tuple[str, str | None]:
     """Validate and sanitize spoken text returned by the Voice Assist bridge.
 
     Returns ``(safe_text, violation_reason_or_none)``.
-    Blocks raw Home Assistant entity IDs and credential-shaped strings fail-closed.
+    Blocks raw Home Assistant entity IDs, verbatim active credentials, and
+    credential-shaped strings fail-closed.
     """
     if not isinstance(raw_text, str):
         return (SPOKEN_INVALID_RESPONSE, "spoken_text_not_string")
@@ -710,6 +762,10 @@ def validate_spoken_text_safety(raw_text: object) -> tuple[str, str | None]:
 
     if len(normalized) > MAX_SPOKEN_TEXT_CHARS:
         return (SPOKEN_INVALID_RESPONSE, "spoken_text_too_long")
+
+    for secret in forbidden_secrets:
+        if secret and (secret in raw_text or secret in normalized):
+            return (SPOKEN_INVALID_RESPONSE, "credential_leak_blocked")
 
     if HA_ENTITY_ID_RE.search(normalized):
         return (SPOKEN_INVALID_RESPONSE, "entity_id_leak_blocked")
@@ -732,6 +788,7 @@ def parse_and_validate_bridge_response(
     correlation_id: str,
     provenance: CallerProvenance,
     max_bytes: int = MAX_RESPONSE_BYTES,
+    forbidden_secrets: Sequence[str] = (),
 ) -> BridgeTurnResult:
     """Validate HTTP status, bounded JSON payload, and spoken-text safety."""
     status = response.status_code
@@ -839,7 +896,10 @@ def parse_and_validate_bridge_response(
             status_code=status,
         )
 
-    safe_speech, violation = validate_spoken_text_safety(raw_spoken)
+    safe_speech, violation = validate_spoken_text_safety(
+        raw_spoken,
+        forbidden_secrets=forbidden_secrets,
+    )
     if violation is not None:
         return BridgeTurnResult(
             ok=False,
@@ -996,6 +1056,9 @@ class AsyncStdlibBridgeTransport:
         )
 
 
+ExecutorRunner = Callable[[Callable[[], str]], Awaitable[str]]
+
+
 class SecureHomeBridgeClient:
     """Stateless, fail-closed client for Secure Home's Voice Assist HTTP bridge."""
 
@@ -1005,39 +1068,29 @@ class SecureHomeBridgeClient:
         *,
         sync_transport: SyncBridgeTransport | None = None,
         async_transport: AsyncBridgeTransport | None = None,
+        executor: ExecutorRunner | None = None,
     ) -> None:
         self._config = config
         self._sync_transport = sync_transport or StdlibBridgeTransport()
         self._async_transport = async_transport or AsyncStdlibBridgeTransport(self._sync_transport)
+        self._executor: ExecutorRunner = executor or asyncio.to_thread
 
     @property
     def config(self) -> BridgeClientConfig:
         """Return immutable validated client configuration."""
         return self._config
 
-    def _prepare_and_read_headers(
-        self, turn: ConversationTurnInput
-    ) -> tuple[PreparedBridgeRequest, dict[str, str]]:
-        prepared = build_bridge_request(
-            turn,
-            allowed_satellite_ids=self._config.allowed_satellite_ids,
-        )
-        bearer_value = read_bridge_bearer_token(
+    def _read_credential_sync(self) -> str:
+        return read_bridge_bearer_token(
             self._config.token_file_path,
             expected_uid=self._config.expected_token_uid,
             expected_gid=self._config.expected_token_gid,
         )
-        headers = build_outbound_headers(bearer_value, prepared.correlation_id)
-        return prepared, headers
 
     def send_turn(self, turn: ConversationTurnInput) -> BridgeTurnResult:
         """Synchronously send a conversation turn and fail closed on any error."""
         fallback_provenance = classify_caller_provenance(turn)
-        fallback_conv = (
-            turn.conversation_id.strip()
-            if isinstance(turn.conversation_id, str) and turn.conversation_id.strip()
-            else f"ha-{uuid.uuid4().hex}"
-        )
+        fallback_conv = _normalize_conversation_id(turn.conversation_id)
         fallback_corr = (
             turn.correlation_id.strip()
             if isinstance(turn.correlation_id, str)
@@ -1046,7 +1099,12 @@ class SecureHomeBridgeClient:
         )
 
         try:
-            prepared, headers = self._prepare_and_read_headers(turn)
+            prepared = build_bridge_request(
+                turn,
+                allowed_satellite_ids=self._config.allowed_satellite_ids,
+            )
+            bearer_value = self._read_credential_sync()
+            headers = build_outbound_headers(bearer_value, prepared.correlation_id)
             raw_response = self._sync_transport.post(
                 self._config.bridge_url,
                 headers=headers,
@@ -1060,6 +1118,7 @@ class SecureHomeBridgeClient:
                 correlation_id=prepared.correlation_id,
                 provenance=prepared.provenance,
                 max_bytes=self._config.max_response_bytes,
+                forbidden_secrets=(bearer_value,),
             )
         except SecureHomeAssistError as err:
             return BridgeTurnResult(
@@ -1072,13 +1131,9 @@ class SecureHomeBridgeClient:
             )
 
     async def async_send_turn(self, turn: ConversationTurnInput) -> BridgeTurnResult:
-        """Asynchronously send a conversation turn and fail closed on any error."""
+        """Asynchronously send a conversation turn without blocking the event loop."""
         fallback_provenance = classify_caller_provenance(turn)
-        fallback_conv = (
-            turn.conversation_id.strip()
-            if isinstance(turn.conversation_id, str) and turn.conversation_id.strip()
-            else f"ha-{uuid.uuid4().hex}"
-        )
+        fallback_conv = _normalize_conversation_id(turn.conversation_id)
         fallback_corr = (
             turn.correlation_id.strip()
             if isinstance(turn.correlation_id, str)
@@ -1087,7 +1142,19 @@ class SecureHomeBridgeClient:
         )
 
         try:
-            prepared, headers = self._prepare_and_read_headers(turn)
+            prepared = build_bridge_request(
+                turn,
+                allowed_satellite_ids=self._config.allowed_satellite_ids,
+            )
+            bearer_value = await self._executor(
+                functools.partial(
+                    read_bridge_bearer_token,
+                    self._config.token_file_path,
+                    expected_uid=self._config.expected_token_uid,
+                    expected_gid=self._config.expected_token_gid,
+                )
+            )
+            headers = build_outbound_headers(bearer_value, prepared.correlation_id)
             raw_response = await self._async_transport.post(
                 self._config.bridge_url,
                 headers=headers,
@@ -1101,6 +1168,7 @@ class SecureHomeBridgeClient:
                 correlation_id=prepared.correlation_id,
                 provenance=prepared.provenance,
                 max_bytes=self._config.max_response_bytes,
+                forbidden_secrets=(bearer_value,),
             )
         except SecureHomeAssistError as err:
             return BridgeTurnResult(

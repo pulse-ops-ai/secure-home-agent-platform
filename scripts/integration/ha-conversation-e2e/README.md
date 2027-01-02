@@ -31,20 +31,24 @@ Home Assistant and Wyoming releases as `home-agent-pi`:
 
 ## Safety guardrails
 
-- **Multi-source production-host refusal:** Checks `hostname -s`, `hostname`,
-  `uname -n`, and `/etc/hostname`. If ANY source resolves to `home-agent-pi`
-  (case-insensitive, with or without domain suffix) or if hostname detection is
-  broken/incomplete, the script refuses fail closed before invoking `docker`.
-- **No override in execution mode:** `--test-hostname` is strictly rejected
-  unless paired with `--dry-run`.
+- **Multi-source production-host refusal:** Checks four distinct OS sources —
+  `hostname`, `uname -n`, `/etc/hostname`, and `/proc/sys/kernel/hostname` —
+  using fixed OS binary paths (`/usr/bin/...` or `/bin/...`, never mutable
+  `$PATH`) in live mode. If ANY source resolves to `home-agent-pi`
+  (case-insensitive, with or without domain suffix) or fewer than two distinct
+  sources succeed, the script refuses fail closed before invoking `docker`.
+- **No override in execution mode:** `--test-hostname` and test override
+  environment variables (`HOSTNAME_BIN`, `UNAME_BIN`, `ETC_HOSTNAME_PATH`,
+  `PROC_HOSTNAME_PATH`) are strictly rejected unless paired with `--dry-run`.
 - **Zero live host mounts:** Mounts ONLY
   `integrations/home-assistant/custom_components/secure_home_assist` read-only
   and a disposable `mktemp -d` configuration directory. Never touches
   `/var/lib/home-assistant/`, `/var/lib/secure-home/`, `/run/secure-home/`, or
   `/var/run/docker.sock`.
-- **Loopback-only ephemeral ports & cleanup trap:** Binds strictly to
-  `127.0.0.1` on ephemeral ports and removes all disposable containers,
-  networks, and temporary files via `trap cleanup EXIT INT TERM`.
+- **Loopback-only ephemeral ports & single-shot cleanup trap:** Binds strictly
+  to `127.0.0.1` on ephemeral ports and removes all disposable containers,
+  networks, and temporary files once via `trap cleanup EXIT` (`INT` → `130`,
+  `TERM` → `143`).
 
 ## Usage
 
@@ -77,14 +81,15 @@ The operator run verifies five stages:
    and keeps `cover.disposable_garage_door` unexposed to Assist.
 3. **(c) Local intent preservation:** `"What time is it?"` resolves locally via
    built-in HA intents with **zero** calls to the loopback Secure Home bridge.
-4. **(d) Governed garage routing without duplicate speech:**
-   `"Is my garage closed?"` routes once through `SecureHomeConversationEntity`
-   to the loopback Voice Assist bridge (`POST /v1/assist/conversation`) with
-   only `Authorization`, `Content-Type`, and `X-Correlation-Id` headers and
-   returns clean speech with `tts.status: "skipped"` (matching production
-   `VoiceAssistBridge` with `piperClient: undefined` so Home Assistant's native
-   `assist_pipeline` owns single-pass Whisper STT and Piper TTS without
-   duplicate speech synthesis).
+4. **(d) Governed garage routing via HA intent stage (bridge TTS skipped):**
+   Executes Home Assistant's intent stage (`start_stage: "intent"`,
+   `end_stage: "intent"`) for `"Is my garage closed?"` and verifies it routes
+   once through `SecureHomeConversationEntity` to the loopback Voice Assist
+   bridge (`POST /v1/assist/conversation`) with only `Authorization`,
+   `Content-Type`, and `X-Correlation-Id` headers and returns clean speech with
+   `tts.status: "skipped"` (matching production `VoiceAssistBridge` with
+   `piperClient: undefined` while Stage (a) verifies live Wyoming Piper +
+   Whisper TCP services).
 5. **(e) Fail-closed revocation:** Revoking the satellite bridge credential
    causes `"Is my garage closed?"` to fail closed with a safe spoken denial and
    zero credential or entity-ID leakage.

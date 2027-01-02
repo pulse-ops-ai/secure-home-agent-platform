@@ -199,7 +199,8 @@ def test_manifest_strings_and_readmes_conform() -> None:
     assert manifest["requirements"] == []
     assert re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
 
-    strings = json.loads((COMPONENT_DIR / "strings.json").read_text(encoding="utf-8"))
+    strings_raw = (COMPONENT_DIR / "strings.json").read_text(encoding="utf-8")
+    strings = json.loads(strings_raw)
     user_data = strings["config"]["step"]["user"]["data"]
     assert set(user_data.keys()) == {
         "bridge_url",
@@ -208,6 +209,13 @@ def test_manifest_strings_and_readmes_conform() -> None:
         "timeout_seconds",
     }
     assert "already_configured" in strings["config"]["abort"]
+
+    # HA does not auto-compile strings.json for custom_components; translations/en.json must match.
+    en_translation_path = COMPONENT_DIR / "translations" / "en.json"
+    assert en_translation_path.is_file(), "missing translations/en.json"
+    en_translation_raw = en_translation_path.read_text(encoding="utf-8")
+    assert en_translation_raw == strings_raw
+    assert json.loads(en_translation_raw) == strings
 
     required_readmes = (
         INTEGRATIONS_DIR / "README.md",
@@ -364,6 +372,21 @@ def test_static_wire_contract_parity_with_typescript_voice_assist_bridge() -> No
     assert resp.bridge_outcome == "fresh_closed"
     assert resp.spoken_text == "Yes, the Main Garage Door is closed."
 
+    # 7. Every HA domain blocked by intent.ts RAW_HA_DOMAIN_IN_TEXT_RE is blocked by HA_ENTITY_ID_RE
+    ts_domain_match = re.search(
+        r"RAW_HA_DOMAIN_IN_TEXT_RE\s*=\s*\n?\s*/\\b\(\?:([^)]+)\)\\\.",
+        ts_intent,
+    )
+    assert ts_domain_match is not None
+    ts_domains = ts_domain_match.group(1).split("|")
+    assert len(ts_domains) >= 20
+    for domain in ts_domains:
+        safe_text, violation = core.validate_spoken_text_safety(
+            f"State of {domain}.sample_device is active."
+        )
+        assert violation == "entity_id_leak_blocked", f"domain {domain!r} was not blocked"
+        assert safe_text == const.SPOKEN_INVALID_RESPONSE
+
 
 @pytest.mark.parametrize(
     ("raw_url", "expected"),
@@ -407,6 +430,13 @@ def test_validate_bridge_url_accepts_safe_endpoints(raw_url: str, expected: str)
         "http://127.0.0.1:8787/v1/voice-assist/turn?debug=1",
         "http://127.0.0.1:8787/v1/voice-assist/turn#frag",
         "http://127.0.0.1:8787/v1/../admin",
+        "http://127.0.0.1:8787/v1/%2e%2e/admin",
+        "http://127.0.0.1:8787/v1/%252e%252e/admin",
+        "http://127.0.0.1:8787/v1/assist/conversation\\..\\admin",
+        "http://127.0.0.1:8787/v1/assist%5c..%5cadmin",
+        "http://127.0.0.1:8787/v1/assist/conv HTTP/1.1",
+        "https://bridge.internal.example /v1/assist/conversation",
+        "https://bad_host.example/v1/assist/conversation",
         "http://127.0.0.1:8787",
         "ftp://127.0.0.1:8787/v1/voice-assist/turn",
         "file:///etc/passwd",
@@ -601,6 +631,18 @@ def test_honest_provenance_and_satellite_allowlist() -> None:
             ui_turn,
             allowed_satellite_ids=("assist_satellite.kitchen_voice_pe",),
         )
+
+    # Invalid or "unknown" conversation IDs normalize to safe `ha-<uuid>` fallback
+    for invalid_conv_id in ("conv/with/slash", "conv with space", "unknown", "UNKNOWN"):
+        sanitized = core.build_bridge_request(
+            core.ConversationTurnInput(
+                utterance="Is my garage closed?",
+                language="en",
+                conversation_id=invalid_conv_id,
+            )
+        )
+        assert sanitized.payload.conversation_id.startswith("ha-")
+        assert sanitized.payload.conversation_id != invalid_conv_id
 
 
 # ---------------------------------------------------------------------------
@@ -804,12 +846,18 @@ def test_loopback_http_bridge_fail_closed_statuses_and_safety_filters(tmp_path: 
             assert not res.ok and res.reason_code == expected_reason
             assert res.spoken_text == const.SPOKEN_INVALID_RESPONSE
 
-        # Entity-ID leakage blocked fail-closed
+        # Entity-ID leakage blocked fail-closed (including intent.ts domains)
         for leaking_speech in (
             "The cover.main_garage_door is closed.",
             "Sensor binary_sensor.garage_door_contact reports open.",
             "lock.front_door is locked.",
             "switch.garage_relay is off.",
+            "button.garage_trigger pressed.",
+            "siren.house_alarm is off.",
+            "zone.home is occupied.",
+            "remote.living_room is on.",
+            "notify.mobile_app sent.",
+            "energy.grid_meter is 2kW.",
         ):
             next_response.update(
                 status=200,
@@ -822,9 +870,10 @@ def test_loopback_http_bridge_fail_closed_statuses_and_safety_filters(tmp_path: 
             assert "cover." not in res.spoken_text
             assert "binary_sensor." not in res.spoken_text
 
-        # Credential leakage blocked fail-closed
+        # Credential leakage blocked fail-closed (including verbatim active bearer echo!)
         fake_jwt = "ey" + "JhbGciOiJIUzI1NiJ9." + "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0." + "sig1234567"
         for cred_leak in (
+            f"The garage door is closed ({cred}).",
             f"Auth failed for Bearer {cred}",
             f"Debug {fake_jwt}",
             "-----BEG" + "IN PRIVATE KEY-----",
@@ -844,6 +893,60 @@ def test_loopback_http_bridge_fail_closed_statuses_and_safety_filters(tmp_path: 
         r_timeout = client.send_turn(turn)
         assert not r_timeout.ok and r_timeout.reason_code == "bridge_timeout"
         assert r_timeout.spoken_text == const.SPOKEN_TIMEOUT
+
+
+def test_async_send_turn_offloads_credential_file_read_to_worker_thread(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify read_bridge_bearer_token executes off the asyncio event-loop thread."""
+    _, core = _load_component_core_modules()
+    sample = _make_sample_cred("workerthread")
+    cred_path = _write_cred_file(tmp_path / "async.cred", f"{sample}\n", mode=0o400)
+    real_reader = core.read_bridge_bearer_token
+    observed_tids: list[int] = []
+
+    def _recording_reader(*args: Any, **kwargs: Any) -> str:
+        observed_tids.append(threading.get_ident())
+        return str(real_reader(*args, **kwargs))
+
+    monkeypatch.setattr(core, "read_bridge_bearer_token", _recording_reader)
+
+    def handle(req: RecordedRequest) -> tuple[int, dict[str, str], bytes]:
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps(
+                {
+                    "conversationId": json.loads(req.body.decode("utf-8"))["conversationId"],
+                    "spokenText": "The garage door is closed.",
+                    "outcomeKind": "fresh_closed",
+                }
+            ).encode("utf-8"),
+        )
+
+    with _loopback_http_server(handle) as (url, _):
+        client = core.SecureHomeBridgeClient(
+            core.BridgeClientConfig(
+                bridge_url=url,
+                token_file_path=str(cred_path),
+                timeout_seconds=3.0,
+            )
+        )
+
+        async def _run() -> None:
+            loop_tid = threading.get_ident()
+            result = await client.async_send_turn(
+                core.ConversationTurnInput(
+                    utterance="Is my garage closed?",
+                    language="en",
+                    conversation_id="conv-worker-thread",
+                )
+            )
+            assert result.ok is True
+            assert len(observed_tids) == 1
+            assert observed_tids[0] != loop_tid
+
+        asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------
@@ -986,6 +1089,11 @@ def _install_fake_ha_2026_12_4(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any
         def __init__(self) -> None:
             self.config_entries = _ConfigEntriesManager()
             self.session = _ClientSession()
+            self.executor_job_calls = 0
+
+        async def async_add_executor_job(self, target: Callable[..., Any], *args: Any) -> Any:
+            self.executor_job_calls += 1
+            return await asyncio.to_thread(target, *args)
 
     ha_core.HomeAssistant = _HomeAssistant  # type: ignore[attr-defined]
     ha_core.Context = _Context  # type: ignore[attr-defined]
@@ -1353,6 +1461,7 @@ def test_ha_2026_12_4_prefer_local_intents_pipeline_and_single_tts(
             )
             assert t2 == "The garage door is closed."
             assert len(recorded) == 1
+            assert hass.executor_job_calls == 1
             assert len(whisper_stt_calls) == 2
             assert len(piper_tts_calls) == 2
             assert hass.session.allow_redirects_seen == [False]
@@ -1515,7 +1624,9 @@ def test_disposable_e2e_script_refuses_test_hostname_without_dry_run(tmp_path: P
     assert not docker_marker.exists()
 
 
-def test_disposable_e2e_script_multi_source_guardrail_and_broken_detection(tmp_path: Path) -> None:
+def test_disposable_e2e_script_multi_source_guardrail_and_live_override_refusal(
+    tmp_path: Path,
+) -> None:
     bin_dir, docker_marker = _make_sentinel_docker(tmp_path)
     ok_host = _make_stub_script(tmp_path / "ok_hostname", "echo precision-workstation")
     ok_uname = _make_stub_script(tmp_path / "ok_uname", "echo precision-workstation")
@@ -1526,20 +1637,44 @@ def test_disposable_e2e_script_multi_source_guardrail_and_broken_detection(tmp_p
     pi_etc.write_text("home-agent-pi\n", encoding="utf-8")
     ok_etc = tmp_path / "etc_hostname_ok"
     ok_etc.write_text("precision-workstation\n", encoding="utf-8")
+    ok_proc = tmp_path / "proc_hostname_ok"
+    ok_proc.write_text("precision-workstation\n", encoding="utf-8")
+    missing_path = tmp_path / "missing_hostname_file"
 
     base_env = dict(os.environ)
     base_env["PATH"] = f"{bin_dir}:{base_env.get('PATH', '')}"
     base_env["DOCKER_BIN"] = str(bin_dir / "docker")
 
-    # Case 1: /etc/hostname reports home-agent-pi while hostname & uname say workstation
+    # Case 0: Live mode (no --dry-run) MUST refuse ANY override env var with exit 2!
+    for var_name, var_val in (
+        ("HOSTNAME_BIN", str(ok_host)),
+        ("UNAME_BIN", str(ok_uname)),
+        ("ETC_HOSTNAME_PATH", str(ok_etc)),
+        ("PROC_HOSTNAME_PATH", str(ok_proc)),
+    ):
+        live_env = {**base_env, var_name: var_val}
+        live_res = subprocess.run(
+            ["bash", str(E2E_SCRIPT)],
+            cwd=REPO_ROOT,
+            env=live_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert live_res.returncode == 2, f"{var_name} override was not rejected in live mode"
+        assert "--dry-run" in live_res.stderr
+        assert not docker_marker.exists()
+
+    # Case 1 (--dry-run): /etc/hostname reports home-agent-pi while other sources say workstation
     env1 = {
         **base_env,
         "HOSTNAME_BIN": str(ok_host),
         "UNAME_BIN": str(ok_uname),
         "ETC_HOSTNAME_PATH": str(pi_etc),
+        "PROC_HOSTNAME_PATH": str(ok_proc),
     }
     res1 = subprocess.run(
-        ["bash", str(E2E_SCRIPT)],
+        ["bash", str(E2E_SCRIPT), "--dry-run"],
         cwd=REPO_ROOT,
         env=env1,
         capture_output=True,
@@ -1549,15 +1684,16 @@ def test_disposable_e2e_script_multi_source_guardrail_and_broken_detection(tmp_p
     assert res1.returncode != 0
     assert not docker_marker.exists()
 
-    # Case 2: hostname binary reports home-agent-pi while uname & /etc/hostname say workstation
+    # Case 2 (--dry-run): hostname binary reports home-agent-pi while other sources say workstation
     env2 = {
         **base_env,
         "HOSTNAME_BIN": str(pi_host),
         "UNAME_BIN": str(ok_uname),
         "ETC_HOSTNAME_PATH": str(ok_etc),
+        "PROC_HOSTNAME_PATH": str(ok_proc),
     }
     res2 = subprocess.run(
-        ["bash", str(E2E_SCRIPT)],
+        ["bash", str(E2E_SCRIPT), "--dry-run"],
         cwd=REPO_ROOT,
         env=env2,
         capture_output=True,
@@ -1567,15 +1703,17 @@ def test_disposable_e2e_script_multi_source_guardrail_and_broken_detection(tmp_p
     assert res2.returncode != 0
     assert not docker_marker.exists()
 
-    # Case 3: Broken hostname detection fails closed before touching docker
+    # Case 3 (--dry-run): Single distinct source (hostname only; uname/etc/proc all broken/absent)
+    # MUST fail closed instead of double-counting `hostname -s` + `hostname` as 2 sources!
     env3 = {
         **base_env,
-        "HOSTNAME_BIN": str(broken_cmd),
+        "HOSTNAME_BIN": str(ok_host),
         "UNAME_BIN": str(broken_cmd),
-        "ETC_HOSTNAME_PATH": str(tmp_path / "missing_etc_hostname"),
+        "ETC_HOSTNAME_PATH": str(missing_path),
+        "PROC_HOSTNAME_PATH": str(missing_path),
     }
     res3 = subprocess.run(
-        ["bash", str(E2E_SCRIPT)],
+        ["bash", str(E2E_SCRIPT), "--dry-run"],
         cwd=REPO_ROOT,
         env=env3,
         capture_output=True,
@@ -1585,6 +1723,61 @@ def test_disposable_e2e_script_multi_source_guardrail_and_broken_detection(tmp_p
     assert res3.returncode != 0
     assert "failing closed" in res3.stderr.lower()
     assert not docker_marker.exists()
+
+    # Case 4 (--dry-run): All sources broken/missing fails closed before touching docker
+    env4 = {
+        **base_env,
+        "HOSTNAME_BIN": str(broken_cmd),
+        "UNAME_BIN": str(broken_cmd),
+        "ETC_HOSTNAME_PATH": str(missing_path),
+        "PROC_HOSTNAME_PATH": str(missing_path),
+    }
+    res4 = subprocess.run(
+        ["bash", str(E2E_SCRIPT), "--dry-run"],
+        cwd=REPO_ROOT,
+        env=env4,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res4.returncode != 0
+    assert "failing closed" in res4.stderr.lower()
+    assert not docker_marker.exists()
+
+
+def test_harness_ws_call_skips_interleaved_event_frames() -> None:
+    harness = _load_harness_module()
+
+    class _FakeWs:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, Any]] = []
+            self._queue: list[dict[str, Any]] = [
+                {"type": "event", "id": 99, "event": {"type": "state_changed"}},
+                {"type": "pong", "id": 100},
+                {"id": 7, "type": "result", "success": True, "result": {"id": "pipe-1"}},
+            ]
+
+        def send_json(self, payload: dict[str, Any]) -> None:
+            self.sent.append(payload)
+
+        def recv_json(self) -> dict[str, Any]:
+            return self._queue.pop(0)
+
+    ws = _FakeWs()
+    reply = harness._ws_call(ws, 7, {"type": "assist_pipeline/pipeline/create"})
+    assert reply["id"] == 7
+    assert reply["success"] is True
+    assert ws.sent == [{"id": 7, "type": "assist_pipeline/pipeline/create"}]
+
+
+def test_e2e_script_uses_single_shot_exit_trap_and_frontend_config_components() -> None:
+    script_text = E2E_SCRIPT.read_text(encoding="utf-8")
+    assert "trap cleanup EXIT" in script_text
+    assert "trap 'exit 130' INT" in script_text
+    assert "trap 'exit 143' TERM" in script_text
+    assert "trap cleanup EXIT INT TERM" not in script_text
+    assert "\nfrontend:\n" in script_text
+    assert "\nconfig:\n" in script_text
 
 
 def test_harness_check_syntax_and_wyoming_framing_offline() -> None:

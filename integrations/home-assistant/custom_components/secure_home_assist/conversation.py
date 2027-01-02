@@ -104,7 +104,11 @@ async def async_setup_entry(
     """Set up the Secure Home Assist ConversationEntity from a config entry."""
     config = BridgeClientConfig.from_mapping(config_entry.data)
     transport = AiohttpBridgeTransport(async_get_clientsession(hass))
-    client = SecureHomeBridgeClient(config, async_transport=transport)
+    client = SecureHomeBridgeClient(
+        config,
+        async_transport=transport,
+        executor=hass.async_add_executor_job,
+    )
     async_add_entities([SecureHomeConversationEntity(config_entry, client)])
 
 

@@ -1,0 +1,26 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Secure Home Assist",
+        "description": "Connect Home Assistant Assist to the local Secure Home Voice Assist HTTP bridge as a read-only conversation client. Store only the host file path to the 0400 bridge caller credential; never store raw secrets in Home Assistant.",
+        "data": {
+          "bridge_url": "Voice Assist bridge URL (loopback HTTP or HTTPS)",
+          "token_file_path": "Bridge caller credential file path (mode 0400)",
+          "allowed_satellite_ids": "Allowed satellite entity IDs (optional, comma-separated)",
+          "timeout_seconds": "Request timeout (seconds)"
+        }
+      }
+    },
+    "error": {
+      "invalid_bridge_url": "Bridge URL must be loopback http://127.0.0.1 or https:// with no credentials, query, or fragment.",
+      "invalid_token_file_path": "Credential file path must be an absolute path without parent traversal.",
+      "invalid_satellite_ids": "Allowed satellite IDs must be valid comma-separated identifiers.",
+      "invalid_timeout": "Timeout must be between 0.5 and 15.0 seconds.",
+      "secret_key_forbidden": "Raw credentials must not be submitted in Home Assistant config entries."
+    },
+    "abort": {
+      "already_configured": "Secure Home Assist is already configured."
+    }
+  }
+}

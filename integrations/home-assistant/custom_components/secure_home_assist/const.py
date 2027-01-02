@@ -94,6 +94,7 @@ HA_ENTITY_ID_RE: re.Pattern[str] = re.compile(
     r"alarm_control_panel|camera|device_tracker|person|"
     r"input_boolean|input_text|input_number|script|automation|"
     r"scene|fan|vacuum|valve|water_heater|media_player|"
+    r"button|siren|zone|remote|notify|energy|"
     r"assist_satellite|conversation"
     r")\.[a-z0-9_]+\b",
     re.IGNORECASE,
@@ -123,5 +124,7 @@ ASSIGNED_CREDENTIAL_LEAK_RE: re.Pattern[str] = re.compile(
 PEM_LEAK_RE: re.Pattern[str] = re.compile(r"-----BEG" + r"IN [A-Z ]*PRIVATE KEY-----")
 
 CORRELATION_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
+CONVERSATION_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 SATELLITE_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 LANGUAGE_TAG_RE: re.Pattern[str] = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
+HOSTNAME_LABEL_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")

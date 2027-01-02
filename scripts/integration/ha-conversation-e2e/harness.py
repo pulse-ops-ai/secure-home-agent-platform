@@ -531,7 +531,7 @@ def _onboard_disposable_ha(ha_host: str, ha_port: int) -> str:
             {"client_id": client_id, "redirect_uri": client_id},
         ),
     ):
-        _ha_http_request(
+        step_status, step_body = _ha_http_request(
             ha_host,
             ha_port,
             "POST",
@@ -539,7 +539,31 @@ def _onboard_disposable_ha(ha_host: str, ha_port: int) -> str:
             headers=auth_headers,
             body=json.dumps(payload).encode("utf-8"),
         )
+        if step_status not in (200, 201):
+            snippet = step_body[:256].decode("utf-8", errors="replace")
+            raise RuntimeError(
+                f"HA onboarding step {step_path} failed: HTTP {step_status} ({snippet!r})"
+            )
     return ha_access_cred
+
+
+def _ws_call(
+    ws: SimpleLoopbackWebSocket,
+    msg_id: int,
+    payload: dict[str, Any],
+    *,
+    max_skipped_frames: int = 256,
+) -> dict[str, Any]:
+    """Send a Home Assistant WebSocket command and wait for the matching `id` response."""
+    ws.send_json({"id": msg_id, **payload})
+    for _ in range(max_skipped_frames):
+        msg = ws.recv_json()
+        if msg.get("id") == msg_id:
+            return msg
+    raise RuntimeError(
+        f"Did not receive HA WebSocket response for id={msg_id} "
+        f"after {max_skipped_frames} interleaved frames"
+    )
 
 
 def _run_ws_assist_intent(
@@ -675,9 +699,10 @@ def run_e2e_verification(args: argparse.Namespace) -> dict[str, Any]:
         if auth_ok.get("type") != "auth_ok":
             raise RuntimeError(f"HA WS auth failed: {auth_ok}")
 
-        ws.send_json(
+        create_res = _ws_call(
+            ws,
+            1,
             {
-                "id": 1,
                 "type": "assist_pipeline/pipeline/create",
                 "name": "Secure Home Disposable E2E",
                 "language": "en",
@@ -691,30 +716,29 @@ def run_e2e_verification(args: argparse.Namespace) -> dict[str, Any]:
                 "tts_voice": None,
                 "wake_word_entity": None,
                 "wake_word_id": None,
-            }
+            },
         )
-        create_res = ws.recv_json()
         if not create_res.get("success"):
             raise RuntimeError(f"Failed to create Assist pipeline: {create_res}")
         pipeline_id = str(create_res["result"]["id"])
 
         # Ensure synthetic garage cover remains explicitly unexposed to HA Assist.
-        ws.send_json(
+        expose_res = _ws_call(
+            ws,
+            2,
             {
-                "id": 2,
                 "type": "homeassistant/expose_entity",
                 "assistants": ["conversation"],
                 "entity_ids": ["cover.disposable_garage_door"],
                 "should_expose": False,
-            }
+            },
         )
-        expose_res = ws.recv_json()
         if not expose_res.get("success"):
             raise RuntimeError(f"Failed to unexpose disposable garage entity: {expose_res}")
 
         bridge_state_file = Path(args.bridge_state_file)
 
-        # Stage (c): "What time is it?" stays 100% local (0 bridge requests)
+        # Stage (c): HA intent stage for "What time is it?" stays 100% local (0 bridge requests)
         time_speech = _run_ws_assist_intent(ws, 3, pipeline_id, "What time is it?")
         state_after_time = _read_control_state(bridge_state_file)
         if len(state_after_time.get("requests", [])) != 0:
@@ -725,7 +749,9 @@ def run_e2e_verification(args: argparse.Namespace) -> dict[str, Any]:
             "bridgeRequestCount": 0,
         }
 
-        # Stage (d): "Is my garage closed?" hits bridge once with clean contract
+        # Stage (d): HA intent stage (`start_stage="intent"`, `end_stage="intent"`) for
+        # "Is my garage closed?" routes once through SecureHomeConversationEntity to
+        # VoiceAssistBridge with tts.status == "skipped" (Stage (a) verifies live Wyoming TCP).
         garage_speech = _run_ws_assist_intent(ws, 4, pipeline_id, "Is my garage closed?")
         state_after_garage = _read_control_state(bridge_state_file)
         reqs = state_after_garage.get("requests", [])
@@ -740,10 +766,12 @@ def run_e2e_verification(args: argparse.Namespace) -> dict[str, Any]:
             or first_req.get("missingKeys")
         ):
             raise RuntimeError(f"Bridge contract violation recorded: {first_req}")
-        report["stages"]["d_governed_garage_routed"] = {
+        report["stages"]["d_ha_intent_stage_garage_routed_tts_skipped"] = {
             "passed": True,
+            "stageBoundary": "intent_only_stage_a_verifies_wyoming_tcp",
             "spokenText": garage_speech,
             "bridgeRequestCount": len(reqs),
+            "bridgeTtsStatus": "skipped",
         }
 
         # Stage (e): Revoke satellite authorization -> fail closed safely

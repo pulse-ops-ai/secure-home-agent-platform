@@ -14,6 +14,7 @@ unmatched Assist turns to Secure Home's local Voice Assist HTTP Bridge.
 | `conversation.py` | HA `2026.12.4` `ConversationEntity` subclass (`SecureHomeConversationEntity`) with `supported_features = 0` (no `CONTROL`), `aiohttp` no-redirect bounded transport, and `ChatLog` / `ConversationResult` wiring |
 | `config_flow.py` | Non-secret HA UI `ConfigFlow` storing only `bridge_url`, `token_file_path`, optional `allowed_satellite_ids`, and `timeout_seconds` |
 | `strings.json` | Config flow UI labels and validation error messages |
+| `translations/en.json` | Pre-compiled English translation mirror of `strings.json` required by Home Assistant custom components |
 | `__init__.py` | `async_setup_entry` / `async_unload_entry` validating config fail-closed and forwarding to `Platform.CONVERSATION` |
 
 ## Non-negotiable invariants

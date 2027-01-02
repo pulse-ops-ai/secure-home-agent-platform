@@ -8,14 +8,17 @@
 #   - Coding agents MUST NEVER run Docker execution mode (AGENTS.md / deploy/AGENTS.md).
 #     Use `--dry-run` for offline plan verification and guardrail tests.
 #   - Multi-source production-host guardrail refuses `home-agent-pi` fail-closed
-#     across `hostname -s`, `hostname`, `uname -n`, and `/etc/hostname`.
-#   - `--test-hostname` is strictly restricted to `--dry-run`; passing it without
-#     `--dry-run` fails closed immediately without invoking `docker`.
+#     across distinct OS sources (`hostname`, `uname -n`, `/etc/hostname`, and
+#     `/proc/sys/kernel/hostname`), using fixed OS binary paths in live mode.
+#   - `--test-hostname` and override env vars (`HOSTNAME_BIN`, `UNAME_BIN`,
+#     `ETC_HOSTNAME_PATH`, `PROC_HOSTNAME_PATH`) are strictly restricted to
+#     `--dry-run`; passing any of them without `--dry-run` fails closed (exit 2)
+#     immediately without invoking `docker`.
 #   - Pins exact parent multi-arch OCI digests matching deploy/home-assistant/docker-compose.yml.
 #   - Mounts ONLY `integrations/home-assistant/custom_components/secure_home_assist`
 #     read-only and disposable temp files; ZERO live host mounts.
-#   - Binds strictly to 127.0.0.1 ephemeral ports and always tears down containers,
-#     network, and temp directory via `trap cleanup EXIT INT TERM`.
+#   - Binds strictly to 127.0.0.1 ephemeral ports and tears down containers,
+#     network, and temp directory once via `trap cleanup EXIT` with signal exits.
 
 set -euo pipefail
 
@@ -75,15 +78,35 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-# Fail closed: --test-hostname is strictly forbidden outside --dry-run.
-if [ -n "$TEST_HOSTNAME" ] && [ "$DRY_RUN" -ne 1 ]; then
-  printf 'ERROR: --test-hostname is strictly restricted to --dry-run mode (refusing execution)\n' >&2
-  exit 2
+# Fail closed: --test-hostname and test override env vars are strictly forbidden outside --dry-run.
+if [ "$DRY_RUN" -ne 1 ]; then
+  if [ -n "$TEST_HOSTNAME" ]; then
+    printf 'ERROR: --test-hostname is strictly restricted to --dry-run mode (refusing execution)\n' >&2
+    exit 2
+  fi
+  for _override_var in HOSTNAME_BIN UNAME_BIN ETC_HOSTNAME_PATH PROC_HOSTNAME_PATH; do
+    if [ -n "${!_override_var:-}" ]; then
+      printf 'ERROR: %s override is strictly restricted to --dry-run mode (refusing execution)\n' "$_override_var" >&2
+      exit 2
+    fi
+  done
 fi
 
 # ---------------------------------------------------------------------------
 # Multi-source production-host guardrail (fail closed, zero bypass in execution)
 # ---------------------------------------------------------------------------
+
+resolve_fixed_os_binary() {
+  local name="$1"
+  local candidate
+  for candidate in "/usr/bin/${name}" "/bin/${name}"; do
+    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
 
 normalize_hostname() {
   local raw="$1"
@@ -112,34 +135,47 @@ is_forbidden_hostname() {
 OBSERVED_HOSTNAMES=()
 
 check_production_host_guardrail() {
-  local hostname_bin="${HOSTNAME_BIN:-hostname}"
-  local uname_bin="${UNAME_BIN:-uname}"
-  local etc_hostname="${ETC_HOSTNAME_PATH:-/etc/hostname}"
+  local hostname_bin=""
+  local uname_bin=""
+  local etc_hostname="/etc/hostname"
+  local proc_hostname="/proc/sys/kernel/hostname"
 
-  if [ "$DRY_RUN" -eq 1 ] && [ -n "$TEST_HOSTNAME" ]; then
-    local norm
-    norm="$(normalize_hostname "$TEST_HOSTNAME")"
-    if [ -z "$norm" ] || [[ "$norm" =~ [[:space:]] ]]; then
-      printf 'ERROR: invalid simulated hostname for --dry-run: %q\n' "$TEST_HOSTNAME" >&2
-      exit 3
+  if [ "$DRY_RUN" -eq 1 ]; then
+    if [ -n "$TEST_HOSTNAME" ]; then
+      local norm
+      norm="$(normalize_hostname "$TEST_HOSTNAME")"
+      if [ -z "$norm" ] || [[ "$norm" =~ [[:space:]] ]]; then
+        printf 'ERROR: invalid simulated hostname for --dry-run: %q\n' "$TEST_HOSTNAME" >&2
+        exit 3
+      fi
+      if is_forbidden_hostname "$norm"; then
+        printf 'ERROR: refusing to run disposable E2E harness on forbidden production host (%s)\n' "$norm" >&2
+        exit 3
+      fi
+      OBSERVED_HOSTNAMES=("$norm")
+      return 0
     fi
-    if is_forbidden_hostname "$norm"; then
-      printf 'ERROR: refusing to run disposable E2E harness on forbidden production host (%s)\n' "$norm" >&2
-      exit 3
-    fi
-    OBSERVED_HOSTNAMES=("$norm")
-    return 0
+    hostname_bin="${HOSTNAME_BIN:-$(resolve_fixed_os_binary hostname || true)}"
+    uname_bin="${UNAME_BIN:-$(resolve_fixed_os_binary uname || true)}"
+    etc_hostname="${ETC_HOSTNAME_PATH:-/etc/hostname}"
+    proc_hostname="${PROC_HOSTNAME_PATH:-/proc/sys/kernel/hostname}"
+  else
+    # Live mode NEVER consults mutable $PATH or env overrides for host identity.
+    hostname_bin="$(resolve_fixed_os_binary hostname || true)"
+    uname_bin="$(resolve_fixed_os_binary uname || true)"
   fi
 
   local valid_sources=0
   local candidate=""
   local norm=""
 
-  if command -v "$hostname_bin" >/dev/null 2>&1; then
+  # Distinct source 1: OS hostname binary (check both -s and default; count at most once).
+  if [ -n "$hostname_bin" ] && [ -x "$hostname_bin" ]; then
+    local hostname_source_valid=0
     if candidate="$("$hostname_bin" -s 2>/dev/null)"; then
       norm="$(normalize_hostname "$candidate")"
       if [ -n "$norm" ] && ! [[ "$norm" =~ [[:space:]] ]]; then
-        valid_sources=$((valid_sources + 1))
+        hostname_source_valid=1
         OBSERVED_HOSTNAMES+=("$norm")
         if is_forbidden_hostname "$norm"; then
           printf 'ERROR: refusing to run on forbidden production host detected via hostname -s (%s)\n' "$norm" >&2
@@ -150,7 +186,7 @@ check_production_host_guardrail() {
     if candidate="$("$hostname_bin" 2>/dev/null)"; then
       norm="$(normalize_hostname "$candidate")"
       if [ -n "$norm" ] && ! [[ "$norm" =~ [[:space:]] ]]; then
-        valid_sources=$((valid_sources + 1))
+        hostname_source_valid=1
         OBSERVED_HOSTNAMES+=("$norm")
         if is_forbidden_hostname "$norm"; then
           printf 'ERROR: refusing to run on forbidden production host detected via hostname (%s)\n' "$norm" >&2
@@ -158,9 +194,13 @@ check_production_host_guardrail() {
         fi
       fi
     fi
+    if [ "$hostname_source_valid" -eq 1 ]; then
+      valid_sources=$((valid_sources + 1))
+    fi
   fi
 
-  if command -v "$uname_bin" >/dev/null 2>&1; then
+  # Distinct source 2: OS uname -n.
+  if [ -n "$uname_bin" ] && [ -x "$uname_bin" ]; then
     if candidate="$("$uname_bin" -n 2>/dev/null)"; then
       norm="$(normalize_hostname "$candidate")"
       if [ -n "$norm" ] && ! [[ "$norm" =~ [[:space:]] ]]; then
@@ -174,6 +214,7 @@ check_production_host_guardrail() {
     fi
   fi
 
+  # Distinct source 3: /etc/hostname.
   if [ -r "$etc_hostname" ] && [ -f "$etc_hostname" ]; then
     if candidate="$(head -n 1 "$etc_hostname" 2>/dev/null)"; then
       norm="$(normalize_hostname "$candidate")"
@@ -188,8 +229,23 @@ check_production_host_guardrail() {
     fi
   fi
 
+  # Distinct source 4: /proc/sys/kernel/hostname.
+  if [ -r "$proc_hostname" ] && [ -f "$proc_hostname" ]; then
+    if candidate="$(head -n 1 "$proc_hostname" 2>/dev/null)"; then
+      norm="$(normalize_hostname "$candidate")"
+      if [ -n "$norm" ] && ! [[ "$norm" =~ [[:space:]] ]]; then
+        valid_sources=$((valid_sources + 1))
+        OBSERVED_HOSTNAMES+=("$norm")
+        if is_forbidden_hostname "$norm"; then
+          printf 'ERROR: refusing to run on forbidden production host detected via %s (%s)\n' "$proc_hostname" "$norm" >&2
+          exit 3
+        fi
+      fi
+    fi
+  fi
+
   if [ "$valid_sources" -lt 2 ]; then
-    printf 'ERROR: hostname detection failed or incomplete (%d valid sources); failing closed\n' "$valid_sources" >&2
+    printf 'ERROR: hostname detection failed or incomplete (%d distinct valid sources); failing closed\n' "$valid_sources" >&2
     exit 3
   fi
 }
@@ -218,7 +274,13 @@ plan = {
     "dockerInvoked": False,
     "hostGuardrail": {
         "forbiddenHosts": ["home-agent-pi"],
-        "sourcesChecked": ["hostname -s", "hostname", "uname -n", "/etc/hostname"],
+        "sourcesChecked": [
+            "hostname",
+            "uname -n",
+            "/etc/hostname",
+            "/proc/sys/kernel/hostname",
+        ],
+        "distinctSourcesRequired": 2,
         "observedHostnames": observed,
         "allowed": True,
     },
@@ -249,7 +311,7 @@ plan = {
         "liveHostStateMounted": False,
     },
     "cleanup": {
-        "trap": "EXIT INT TERM",
+        "trap": "EXIT (INT->130, TERM->143)",
         "removesContainers": True,
         "removesNetwork": True,
         "removesTempDir": True,
@@ -258,7 +320,7 @@ plan = {
         "a_wyoming_describe_and_piper_whisper_roundtrip",
         "b_ha_loads_secure_home_assist_conversation_entity",
         "c_what_time_is_it_resolves_locally_zero_bridge_calls",
-        "d_is_my_garage_closed_routes_once_to_bridge_no_duplicate_tts",
+        "d_ha_intent_stage_is_my_garage_closed_routes_once_to_bridge_tts_skipped",
         "e_revoked_satellite_fails_closed",
     ],
 }
@@ -297,12 +359,15 @@ cleanup() {
   if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
     rm -f "$WORK_DIR/secrets/ha_voice_bridge_credential" >/dev/null 2>&1 || true
     if [ "$KEEP_TEMP" -eq 0 ]; then
+      chmod -R u+w "$WORK_DIR" >/dev/null 2>&1 || true
       rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
     fi
   fi
   return "$rc"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 allocate_loopback_port() {
   python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
@@ -337,6 +402,8 @@ homeassistant:
   unit_system: metric
 
 api:
+config:
+frontend:
 http:
 conversation:
 assist_pipeline:
