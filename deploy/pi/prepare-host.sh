@@ -35,6 +35,22 @@
 
 set -euo pipefail
 
+PREPARE_HOST_CHANGED_TRACK_FILE=""
+PREPARE_HOST_PLAN_REMOTE_FILE=""
+
+cleanup_temp_files() {
+  local rc=$?
+  if [ -n "${PREPARE_HOST_CHANGED_TRACK_FILE:-}" ]; then
+    rm -f -- "$PREPARE_HOST_CHANGED_TRACK_FILE" || true
+    PREPARE_HOST_CHANGED_TRACK_FILE=""
+  fi
+  if [ -n "${PREPARE_HOST_PLAN_REMOTE_FILE:-}" ]; then
+    rm -f -- "$PREPARE_HOST_PLAN_REMOTE_FILE" || true
+    PREPARE_HOST_PLAN_REMOTE_FILE=""
+  fi
+  return "$rc"
+}
+
 log_info() { printf '  [INFO]    %s\n' "$1"; }
 log_warn() { printf '  [WARN]    %s\n' "$1"; }
 log_err()  { printf '  [ERROR]   %s\n' "$1" >&2; }
@@ -2055,19 +2071,18 @@ PY
   # (so rollback snapshot + timer are armed STRICTLY BEFORE any mutation!)
   # -------------------------------------------------------------------------
 
-  local git_commit changed_track_file plan_remote_file
+  local git_commit
   git_commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || echo "unknown")"
-  changed_track_file="$(mktemp)"
-  plan_remote_file="$(mktemp)"
+  PREPARE_HOST_CHANGED_TRACK_FILE=""
+  PREPARE_HOST_PLAN_REMOTE_FILE=""
+  trap cleanup_temp_files EXIT
+  PREPARE_HOST_CHANGED_TRACK_FILE="$(mktemp)"
+  PREPARE_HOST_PLAN_REMOTE_FILE="$(mktemp)"
 
   local rollback_dir=""
   local rollback_script=""
   local remote_mutation_active=0
   local rollback_timer_armed=0
-
-  cleanup_temp_files() {
-    rm -f "$changed_track_file" "$plan_remote_file"
-  }
 
   on_apply_abort() {
     local abort_rc="${1:-$?}"
@@ -2076,23 +2091,21 @@ PY
     if [ -z "$abort_rc" ] || [ "$abort_rc" -eq 0 ]; then
       abort_rc=1
     fi
-    if [ "$rollback_timer_armed" -eq 1 ]; then
+    if [ "${rollback_timer_armed:-0}" -eq 1 ]; then
       disarm_remote_rollback_timer
       rollback_timer_armed=0
     fi
-    if [ "$remote_mutation_active" -eq 1 ] && [ -n "$rollback_script" ] && [ -x "$rollback_script" ]; then
+    if [ "${remote_mutation_active:-0}" -eq 1 ] && [ -n "${rollback_script:-}" ] && [ -x "$rollback_script" ]; then
       log_warn "Interrupted or failed during remote-access apply (${abort_source}, rc=${abort_rc}); invoking rollback: ${rollback_script}"
       local rb_rc=0
       "$rollback_script" || rb_rc=$?
-      write_incomplete_provenance_marker "$target_root" "$staging_mode" "apply_aborted_${abort_source}_rc_${abort_rc}" "$rollback_dir" "$rb_rc"
-    elif [ "$mode" = "apply" ]; then
-      write_incomplete_provenance_marker "$target_root" "$staging_mode" "apply_aborted_${abort_source}_rc_${abort_rc}" "none" "0" "FAILED_INCOMPLETE"
+      write_incomplete_provenance_marker "${target_root:-/}" "${staging_mode:-0}" "apply_aborted_${abort_source}_rc_${abort_rc}" "${rollback_dir:-none}" "$rb_rc" || true
+    elif [ "${mode:-}" = "apply" ]; then
+      write_incomplete_provenance_marker "${target_root:-/}" "${staging_mode:-0}" "apply_aborted_${abort_source}_rc_${abort_rc}" "none" "0" "FAILED_INCOMPLETE" || true
     fi
-    cleanup_temp_files
+    cleanup_temp_files || true
     exit "$abort_rc"
   }
-
-  trap cleanup_temp_files EXIT
 
   # Plan remote-access mutations AND validate EVERY rooted path for symlinked
   # ancestors read-only first (BEFORE creating rollback snapshots or writing a byte!).
@@ -2110,7 +2123,7 @@ PY
     "$resolved_gid" \
     "$harden_ssh" \
     "$disable_autologin" \
-    "$plan_remote_file" <<'PY'
+    "$PREPARE_HOST_PLAN_REMOTE_FILE" <<'PY'
 import hashlib, json, os, re, sys
 from pathlib import Path
 
@@ -2306,7 +2319,7 @@ plan_out.write_text("\n".join(remote_changes) + ("\n" if remote_changes else "")
 PY
 
   local need_remote_rollback=0
-  if [ -s "$plan_remote_file" ]; then
+  if [ -s "$PREPARE_HOST_PLAN_REMOTE_FILE" ]; then
     need_remote_rollback=1
   elif [ "$staging_mode" -eq 0 ] && command -v nft >/dev/null 2>&1; then
     if ! nft list table inet secure_home_host >/dev/null 2>&1; then
@@ -2364,7 +2377,7 @@ PY
     "$harden_ssh" \
     "$disable_autologin" \
     "$git_commit" \
-    "$changed_track_file" <<'PY'
+    "$PREPARE_HOST_CHANGED_TRACK_FILE" <<'PY'
 import datetime
 import errno
 import grp
@@ -2787,10 +2800,12 @@ if is_apply and is_staging:
     if os.environ.get("SECURE_HOME_TEST_FAIL_AFTER_REMOTE") == "1":
         print("  [TEST]      Simulated mid-apply error after remote-access mutation", file=sys.stderr)
         sys.exit(99)
-    if os.environ.get("SECURE_HOME_TEST_SIGNAL_AFTER_REMOTE") == "TERM":
+    sig_inject = os.environ.get("SECURE_HOME_TEST_SIGNAL_AFTER_REMOTE", "")
+    if sig_inject in ("TERM", "INT"):
         import signal
-        print("  [TEST]      Simulated mid-apply SIGTERM after remote-access mutation", file=sys.stderr)
-        os.kill(os.getppid(), signal.SIGTERM)
+        sig_num = signal.SIGTERM if sig_inject == "TERM" else signal.SIGINT
+        print(f"  [TEST]      Simulated mid-apply SIG{sig_inject} after remote-access mutation", file=sys.stderr)
+        os.kill(os.getppid(), sig_num)
         sys.exit(0)
 
 # 6. Non-secret provenance manifest (/opt/secure-home/provenance.json)
@@ -2856,149 +2871,147 @@ PY
 
   # -------------------------------------------------------------------------
   # Live-host service/daemon reloads & post-disable verification
-  # (NEVER executed in --root staging or --check)
+  # (NEVER executed in --root staging or --check; all success paths return
+  # cleanly past the end of main() so the top-level EXIT trap exercises the
+  # exact same cleanup lifecycle on staging and live hosts.)
   # -------------------------------------------------------------------------
 
   if [ "$staging_mode" -eq 1 ]; then
     remote_mutation_active=0
     trap - ERR INT TERM
     log_info "Staging run complete (${mode}). Live systemd/sshd/nft/docker actions skipped by design."
-    exit 0
-  fi
-
-  if [ "$mode" = "check" ]; then
+  elif [ "$mode" = "check" ]; then
     trap - ERR INT TERM
     log_info "Dry-run complete (--check). Zero files written and zero services modified."
-    exit 0
-  fi
+  else
+    # Live --apply steps below (only reached when staging_mode=0 and mode=apply and uid=0)
 
-  # Live --apply steps below (only reached when staging_mode=0 and mode=apply and uid=0)
+    file_changed() {
+      grep -qxF "$1" "$PREPARE_HOST_CHANGED_TRACK_FILE" 2>/dev/null
+    }
 
-  file_changed() {
-    grep -qxF "$1" "$changed_track_file" 2>/dev/null
-  }
+    log_info "Evaluating selective reloads for systemd units, journald, docker, nftables, and opt-in sshd..."
 
-  log_info "Evaluating selective reloads for systemd units, journald, docker, nftables, and opt-in sshd..."
-
-  if [ "$stage" = "full" ] && command -v systemd-tmpfiles >/dev/null 2>&1; then
-    if file_changed "tmpfiles-secure-home" || [ ! -d /run/secure-home/secrets ]; then
-      systemd-tmpfiles --create /etc/tmpfiles.d/secure-home.conf
+    if [ "$stage" = "full" ] && command -v systemd-tmpfiles >/dev/null 2>&1; then
+      if file_changed "tmpfiles-secure-home" || [ ! -d /run/secure-home/secrets ]; then
+        systemd-tmpfiles --create /etc/tmpfiles.d/secure-home.conf
+      fi
     fi
-  fi
 
-  if command -v systemctl >/dev/null 2>&1; then
-    local need_daemon_reload=0
-    if file_changed "nftables-table-scoped-dropin" || file_changed "autologin-disabled"; then
-      need_daemon_reload=1
-    fi
-    if [ "$stage" = "full" ]; then
-      if file_changed "systemd-secrets-mount" || ! systemctl is-active --quiet 'run-secure\x2dhome-secrets.mount' 2>/dev/null; then
+    if command -v systemctl >/dev/null 2>&1; then
+      local need_daemon_reload=0
+      if file_changed "nftables-table-scoped-dropin" || file_changed "autologin-disabled"; then
         need_daemon_reload=1
       fi
-    fi
-    if [ "$need_daemon_reload" -eq 1 ]; then
-      systemctl daemon-reload
-    fi
-    if [ "$stage" = "full" ]; then
-      if file_changed "systemd-secrets-mount" || ! systemctl is-active --quiet 'run-secure\x2dhome-secrets.mount' 2>/dev/null; then
-        systemctl enable --now 'run-secure\x2dhome-secrets.mount'
+      if [ "$stage" = "full" ]; then
+        if file_changed "systemd-secrets-mount" || ! systemctl is-active --quiet 'run-secure\x2dhome-secrets.mount' 2>/dev/null; then
+          need_daemon_reload=1
+        fi
+      fi
+      if [ "$need_daemon_reload" -eq 1 ]; then
+        systemctl daemon-reload
+      fi
+      if [ "$stage" = "full" ]; then
+        if file_changed "systemd-secrets-mount" || ! systemctl is-active --quiet 'run-secure\x2dhome-secrets.mount' 2>/dev/null; then
+          systemctl enable --now 'run-secure\x2dhome-secrets.mount'
+        fi
+      fi
+      if file_changed "journald-secure-home" || ! systemctl is-active --quiet systemd-journald 2>/dev/null; then
+        systemctl restart systemd-journald
+      fi
+      if file_changed "docker-daemon" && systemctl list-unit-files docker.service --no-legend 2>/dev/null | grep -q .; then
+        systemctl restart docker
       fi
     fi
-    if file_changed "journald-secure-home" || ! systemctl is-active --quiet systemd-journald 2>/dev/null; then
-      systemctl restart systemd-journald
-    fi
-    if file_changed "docker-daemon" && systemctl list-unit-files docker.service --no-legend 2>/dev/null | grep -q .; then
-      systemctl restart docker
-    fi
-  fi
 
-  # Reload sshd ONLY when explicitly opted in via --harden-ssh AND drop-in changed
-  if [ "$harden_ssh" -eq 1 ] && command -v sshd >/dev/null 2>&1; then
-    if file_changed "sshd-hardening"; then
-      sshd -t
-      systemctl reload ssh 2>/dev/null || systemctl reload sshd
-    fi
-  fi
-
-  # Apply nftables ONLY when nftables.conf changed or table inet secure_home_host is unloaded
-  if command -v nft >/dev/null 2>&1; then
-    local need_nft_reload=0
-    if file_changed "nftables-home-pi"; then
-      need_nft_reload=1
-    elif ! nft list table inet secure_home_host >/dev/null 2>&1; then
-      need_nft_reload=1
+    # Reload sshd ONLY when explicitly opted in via --harden-ssh AND drop-in changed
+    if [ "$harden_ssh" -eq 1 ] && command -v sshd >/dev/null 2>&1; then
+      if file_changed "sshd-hardening"; then
+        sshd -t
+        systemctl reload ssh 2>/dev/null || systemctl reload sshd
+      fi
     fi
 
-    if [ "$need_nft_reload" -eq 1 ]; then
-      nft -c -f /etc/nftables.conf
-      nft -f /etc/nftables.conf
-      systemctl enable --now nftables.service
-    else
-      log_info "nftables.conf unchanged and table inet secure_home_host already loaded (skipping reload)."
-    fi
-  fi
+    # Apply nftables ONLY when nftables.conf changed or table inet secure_home_host is unloaded
+    if command -v nft >/dev/null 2>&1; then
+      local need_nft_reload=0
+      if file_changed "nftables-home-pi"; then
+        need_nft_reload=1
+      elif ! nft list table inet secure_home_host >/dev/null 2>&1; then
+        need_nft_reload=1
+      fi
 
-  # Mandatory disabled units (zero need; port 111 RPC exposure) — verified post-disable!
-  local service_verify_failed=0
-  local unit
-  for unit in rpcbind.socket rpcbind.service nfs-blkmap.service; do
-    if ! disable_and_verify_unit "$unit"; then
-      service_verify_failed=1
+      if [ "$need_nft_reload" -eq 1 ]; then
+        nft -c -f /etc/nftables.conf
+        nft -f /etc/nftables.conf
+        systemctl enable --now nftables.service
+      else
+        log_info "nftables.conf unchanged and table inet secure_home_host already loaded (skipping reload)."
+      fi
     fi
-  done
-  # Verify port 111 is closed AFTER both rpcbind.socket and rpcbind.service are masked.
-  if ! verify_port_111_closed; then
-    service_verify_failed=1
-  fi
 
-  # Recommended opt-in hardening (USB serial dongle safety) — only after confirming zero dependencies
-  if [ "$disable_modem_manager" -eq 1 ]; then
-    if ! disable_and_verify_unit "ModemManager.service"; then
-      service_verify_failed=1
-    fi
-  else
-    log_info "ModemManager.service left unchanged (pass --disable-modem-manager after confirming zero operational dependencies)."
-  fi
-
-  # Owner-gated opt-in units (Bluetooth & Avahi retained by default)
-  if [ "$disable_bluetooth" -eq 1 ]; then
-    log_warn "Owner opted in to disabling bluetooth.service (retained by default for HA Bluetooth integrations)."
-    if ! disable_and_verify_unit "bluetooth.service"; then
-      service_verify_failed=1
-    fi
-  fi
-  if [ "$disable_desktop" -eq 1 ]; then
-    log_warn "Owner opted in to disabling lightdm.service and switching to multi-user.target."
-    if ! disable_and_verify_unit "lightdm.service"; then
-      service_verify_failed=1
-    fi
-    systemctl set-default multi-user.target
-  fi
-  if [ "$disable_printing" -eq 1 ]; then
-    log_warn "Owner opted in to disabling printing (CUPS) units."
-    for unit in cups.socket cups.service cups-browsed.service; do
+    # Mandatory disabled units (zero need; port 111 RPC exposure) — verified post-disable!
+    local service_verify_failed=0
+    local unit
+    for unit in rpcbind.socket rpcbind.service nfs-blkmap.service; do
       if ! disable_and_verify_unit "$unit"; then
         service_verify_failed=1
       fi
     done
-  fi
+    # Verify port 111 is closed AFTER both rpcbind.socket and rpcbind.service are masked.
+    if ! verify_port_111_closed; then
+      service_verify_failed=1
+    fi
 
-  if [ "$service_verify_failed" -ne 0 ]; then
-    log_err "One or more targeted host services failed post-disable verification."
-    trap - ERR INT TERM
-    handle_post_disable_verification_failure "$target_root" "$staging_mode" "$rollback_dir" "$rollback_script" "$rollback_timer_armed"
-    rollback_timer_armed=0
+    # Recommended opt-in hardening (USB serial dongle safety) — only after confirming zero dependencies
+    if [ "$disable_modem_manager" -eq 1 ]; then
+      if ! disable_and_verify_unit "ModemManager.service"; then
+        service_verify_failed=1
+      fi
+    else
+      log_info "ModemManager.service left unchanged (pass --disable-modem-manager after confirming zero operational dependencies)."
+    fi
+
+    # Owner-gated opt-in units (Bluetooth & Avahi retained by default)
+    if [ "$disable_bluetooth" -eq 1 ]; then
+      log_warn "Owner opted in to disabling bluetooth.service (retained by default for HA Bluetooth integrations)."
+      if ! disable_and_verify_unit "bluetooth.service"; then
+        service_verify_failed=1
+      fi
+    fi
+    if [ "$disable_desktop" -eq 1 ]; then
+      log_warn "Owner opted in to disabling lightdm.service and switching to multi-user.target."
+      if ! disable_and_verify_unit "lightdm.service"; then
+        service_verify_failed=1
+      fi
+      systemctl set-default multi-user.target
+    fi
+    if [ "$disable_printing" -eq 1 ]; then
+      log_warn "Owner opted in to disabling printing (CUPS) units."
+      for unit in cups.socket cups.service cups-browsed.service; do
+        if ! disable_and_verify_unit "$unit"; then
+          service_verify_failed=1
+        fi
+      done
+    fi
+
+    if [ "$service_verify_failed" -ne 0 ]; then
+      log_err "One or more targeted host services failed post-disable verification."
+      trap - ERR INT TERM
+      handle_post_disable_verification_failure "$target_root" "$staging_mode" "$rollback_dir" "$rollback_script" "$rollback_timer_armed"
+      rollback_timer_armed=0
+      remote_mutation_active=0
+      exit 1
+    fi
+
     remote_mutation_active=0
-    exit 1
+    trap - ERR INT TERM
+    log_info "Host baseline applied and verified cleanly. Run 'sudo bash deploy/pi/verify-host-readiness.sh' and 'sudo bash deploy/pi/check-drift.sh' next."
+    if [ -n "$rollback_dir" ] && [ "$no_nft_rollback" -eq 0 ]; then
+      log_warn "Remember to verify a second SSH session and cancel the 120s rollback timer: sudo systemctl stop secure-home-remote-rollback.timer"
+    fi
+    log_info "Reminder: NO containers were started and NO secrets were written."
   fi
-
-  remote_mutation_active=0
-  trap - ERR INT TERM
-  log_info "Host baseline applied and verified cleanly. Run 'sudo bash deploy/pi/verify-host-readiness.sh' and 'sudo bash deploy/pi/check-drift.sh' next."
-  if [ -n "$rollback_dir" ] && [ "$no_nft_rollback" -eq 0 ]; then
-    log_warn "Remember to verify a second SSH session and cancel the 120s rollback timer: sudo systemctl stop secure-home-remote-rollback.timer"
-  fi
-  log_info "Reminder: NO containers were started and NO secrets were written."
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

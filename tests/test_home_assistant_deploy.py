@@ -22,11 +22,19 @@ Satisfies ADR-0028 obligation ``HA-O2`` (Task 2.3):
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import fcntl
+import io
 import json
 import os
+import pty
 import re
+import select
 import shutil
 import subprocess
+import sys
+import termios
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -113,8 +121,12 @@ EXPECTED_ENV_KEYS = (
     "WYOMING_WHISPER_LANGUAGE",
     "WYOMING_WHISPER_COMPUTE_TYPE",
     "WYOMING_WHISPER_BEAM_SIZE",
+    "WYOMING_WHISPER_OFFLINE",
     "WYOMING_PIPER_VOICE",
 )
+
+EXPECTED_WHISPER_ENV_KEYS = frozenset({"HF_HUB_OFFLINE", "WYO_WHISPER_LOCAL_FILES_ONLY"})
+VALID_WHISPER_OFFLINE_VALUES = frozenset({"0", "1"})
 
 # Exact mirrors of the three CLAIMS detectors in scripts/governance/model/consumers.mjs
 # so deploy/home-assistant/** can never silently drift into an uninventoried Tier-1
@@ -466,10 +478,31 @@ def _check_wyoming_service(name: str, svc: dict[str, Any], errors: list[str]) ->
         errors.append(f"{name}: '--web-server' must remain disabled")
 
     env = svc.get("environment") or {}
-    if env:
-        errors.append(
-            f"{name}: environment must be empty on Wyoming services, got {sorted(env.keys())}"
-        )
+    if name == "wyoming-piper":
+        if env:
+            errors.append(
+                f"{name}: environment must be empty on wyoming-piper, got {sorted(env.keys())}"
+            )
+    else:
+        if set(env.keys()) != EXPECTED_WHISPER_ENV_KEYS:
+            errors.append(
+                f"{name}: environment must be strictly {sorted(EXPECTED_WHISPER_ENV_KEYS)}, "
+                f"got {sorted(env.keys())}"
+            )
+        else:
+            hf_offline = env.get("HF_HUB_OFFLINE")
+            local_only = env.get("WYO_WHISPER_LOCAL_FILES_ONLY")
+            for env_key, env_val in (
+                ("HF_HUB_OFFLINE", hf_offline),
+                ("WYO_WHISPER_LOCAL_FILES_ONLY", local_only),
+            ):
+                if env_val not in VALID_WHISPER_OFFLINE_VALUES:
+                    errors.append(f"{name}: {env_key} must be strictly '0' or '1', got {env_val!r}")
+            if hf_offline != local_only:
+                errors.append(
+                    f"{name}: HF_HUB_OFFLINE ({hf_offline!r}) and "
+                    f"WYO_WHISPER_LOCAL_FILES_ONLY ({local_only!r}) must match"
+                )
 
     hc_test = " ".join(str(part) for part in (svc.get("healthcheck") or {}).get("test") or [])
     expected_mod = (
@@ -485,7 +518,11 @@ def _check_wyoming_service(name: str, svc: dict[str, Any], errors: list[str]) ->
         )
 
 
-def validate_home_assistant_compose(compose_path: Path) -> list[str]:
+def validate_home_assistant_compose(
+    compose_path: Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> list[str]:
     """Validate a Stage A Home Assistant Compose file offline via Docker Compose CLI."""
     errors: list[str] = []
 
@@ -500,7 +537,7 @@ def validate_home_assistant_compose(compose_path: Path) -> list[str]:
             f"(expected {len(EXPECTED_ALL_SERVICES)}, found {explicit_priv_false})"
         )
 
-    core_proc = _run_compose_config(compose_path)
+    core_proc = _run_compose_config(compose_path, extra_env=extra_env)
     if core_proc.returncode != 0:
         errors.append(
             f"core-only docker compose config failed (exit {core_proc.returncode}): "
@@ -516,7 +553,7 @@ def validate_home_assistant_compose(compose_path: Path) -> list[str]:
             f"got {sorted(core_services)}"
         )
 
-    voice_proc = _run_compose_config(compose_path, profiles=("voice-local",))
+    voice_proc = _run_compose_config(compose_path, profiles=("voice-local",), extra_env=extra_env)
     if voice_proc.returncode != 0:
         errors.append(
             f"voice-local docker compose config failed (exit {voice_proc.returncode}): "
@@ -587,6 +624,66 @@ def test_profile_rendering_with_env_example_includes_all_three_services(profile:
 def test_shipped_compose_passes_all_ha_o2_invariants() -> None:
     errors = validate_home_assistant_compose(COMPOSE_FILE)
     assert errors == [], "HA-O2 static validation failed:\n  " + "\n  ".join(errors)
+
+    offline_errors = validate_home_assistant_compose(
+        COMPOSE_FILE,
+        extra_env={"WYOMING_WHISPER_OFFLINE": "1"},
+    )
+    assert offline_errors == [], (
+        "HA-O2 static validation failed with WYOMING_WHISPER_OFFLINE=1:\n  "
+        + "\n  ".join(offline_errors)
+    )
+
+
+def test_whisper_offline_env_renders_default_zero_and_explicit_one_while_piper_stays_empty() -> (
+    None
+):
+    """Track 3: default WYOMING_WHISPER_OFFLINE=0 and explicit =1 both render cleanly."""
+    # 1. Empty ambient env defaults wyoming-whisper offline flags to "0"/"0"
+    default_proc = _run_compose_config(COMPOSE_FILE, profiles=("voice-local",))
+    assert default_proc.returncode == 0, default_proc.stderr
+    default_cfg = json.loads(default_proc.stdout)
+    assert default_cfg["services"]["wyoming-whisper"]["environment"] == {
+        "HF_HUB_OFFLINE": "0",
+        "WYO_WHISPER_LOCAL_FILES_ONLY": "0",
+    }
+    assert not default_cfg["services"]["wyoming-piper"].get("environment")
+
+    # 2. Explicit .env.example renders identical "0"/"0"
+    env_example_proc = _run_compose_config(
+        COMPOSE_FILE,
+        profiles=("voice-local",),
+        env_file=ENV_EXAMPLE_FILE,
+    )
+    assert env_example_proc.returncode == 0, env_example_proc.stderr
+    env_example_cfg = json.loads(env_example_proc.stdout)
+    assert env_example_cfg["services"]["wyoming-whisper"]["environment"] == {
+        "HF_HUB_OFFLINE": "0",
+        "WYO_WHISPER_LOCAL_FILES_ONLY": "0",
+    }
+    assert not env_example_cfg["services"]["wyoming-piper"].get("environment")
+
+    # 3. Explicit WYOMING_WHISPER_OFFLINE=1 sets BOTH vars to "1" while piper stays empty
+    offline_proc = _run_compose_config(
+        COMPOSE_FILE,
+        profiles=("voice-local",),
+        extra_env={"WYOMING_WHISPER_OFFLINE": "1"},
+    )
+    assert offline_proc.returncode == 0, offline_proc.stderr
+    offline_cfg = json.loads(offline_proc.stdout)
+    assert offline_cfg["services"]["wyoming-whisper"]["environment"] == {
+        "HF_HUB_OFFLINE": "1",
+        "WYO_WHISPER_LOCAL_FILES_ONLY": "1",
+    }
+    assert not offline_cfg["services"]["wyoming-piper"].get("environment")
+
+    # 4. Invalid WYOMING_WHISPER_OFFLINE values fail strict validation
+    for bad_val in ("true", "maybe"):
+        bad_errors = validate_home_assistant_compose(
+            COMPOSE_FILE,
+            extra_env={"WYOMING_WHISPER_OFFLINE": bad_val},
+        )
+        assert any("must be strictly '0' or '1'" in e for e in bad_errors), bad_errors
 
 
 def test_env_example_digests_and_keys_match_compose_defaults_verbatim() -> None:
@@ -716,10 +813,19 @@ def test_rejects_non_loopback_wyoming_port_and_piper_web_ui_port(tmp_path: Path)
     assert any("5000/tcp" in e for e in errors_webui), errors_webui
 
 
-def test_rejects_wyoming_network_mode_missing_download_dir_and_any_env(
+def test_rejects_wyoming_network_mode_missing_download_dir_and_disallowed_env(
     tmp_path: Path,
 ) -> None:
     whisper_net = "    networks:\n      - voice_local\n    ports:\n      - '127.0.0.1:10300:10300'"
+    piper_net = (
+        "    networks:\n      - voice_local\n    ports:\n"
+        "      # Publish ONLY the Wyoming protocol port on loopback."
+    )
+    whisper_env_block = (
+        "    environment:\n"
+        "      HF_HUB_OFFLINE: '${WYOMING_WHISPER_OFFLINE:-0}'\n"
+        "      WYO_WHISPER_LOCAL_FILES_ONLY: '${WYOMING_WHISPER_OFFLINE:-0}'"
+    )
 
     for idx, mode in enumerate(("host", "service:home-assistant")):
         net_dir = tmp_path / f"net_mode_{idx}"
@@ -741,17 +847,95 @@ def test_rejects_wyoming_network_mode_missing_download_dir_and_any_env(
     errors_dl = validate_home_assistant_compose(mutated_dl)
     assert any("--download-dir /data" in e for e in errors_dl), errors_dl
 
-    for idx, env_line in enumerate(("AUTHORIZATION: dummy-header", "HASS_AUTH: placeholder")):
-        env_dir = tmp_path / f"wyoming_env_{idx}"
+    # Reject any unauthorized env vars on wyoming-whisper (tokens/auth headers/extra keys)
+    for idx, env_line in enumerate(
+        (
+            "HF_TOKEN: dummy-placeholder",
+            "WYO_WHISPER_HASS_TOKEN: dummy-placeholder",
+            "WYO_WHISPER_HASS_TOKEN_FILE: /tmp/dummy",
+            "AUTHORIZATION: dummy-header",
+        )
+    ):
+        env_dir = tmp_path / f"whisper_bad_env_{idx}"
         env_dir.mkdir()
 
-        def _inject_env(text: str, line: str = env_line) -> str:
-            return text.replace(whisper_net, f"    environment:\n      {line}\n{whisper_net}")
+        def _inject_whisper_env(text: str, line: str = env_line) -> str:
+            return text.replace(whisper_env_block, f"{whisper_env_block}\n      {line}", 1)
 
-        mutated_env = _write_mutated_compose(env_dir, _inject_env)
+        mutated_env = _write_mutated_compose(env_dir, _inject_whisper_env)
         errors_env = validate_home_assistant_compose(mutated_env)
-        assert any("environment must be empty on Wyoming services" in e for e in errors_env), (
+        assert any("wyoming-whisper: environment must be strictly" in e for e in errors_env), (
             errors_env
+        )
+
+    # Reject mismatched HF_HUB_OFFLINE vs WYO_WHISPER_LOCAL_FILES_ONLY
+    mismatch_dir = tmp_path / "whisper_mismatch"
+    mismatch_dir.mkdir()
+    mutated_mismatch = _write_mutated_compose(
+        mismatch_dir,
+        lambda s: s.replace(
+            whisper_env_block,
+            "    environment:\n      HF_HUB_OFFLINE: '1'\n      WYO_WHISPER_LOCAL_FILES_ONLY: '0'",
+            1,
+        ),
+    )
+    errors_mismatch = validate_home_assistant_compose(mutated_mismatch)
+    assert any("must match" in e for e in errors_mismatch), errors_mismatch
+
+    # Reject invalid literal values ('maybe', 'true') on wyoming-whisper
+    for idx, bad_val in enumerate(("maybe", "true")):
+        bad_dir = tmp_path / f"whisper_bad_val_{idx}"
+        bad_dir.mkdir()
+
+        def _set_bad_val(text: str, val: str = bad_val) -> str:
+            return text.replace(
+                whisper_env_block,
+                f"    environment:\n      HF_HUB_OFFLINE: '{val}'\n"
+                f"      WYO_WHISPER_LOCAL_FILES_ONLY: '{val}'",
+                1,
+            )
+
+        mutated_bad = _write_mutated_compose(bad_dir, _set_bad_val)
+        errors_bad = validate_home_assistant_compose(mutated_bad)
+        assert any("must be strictly '0' or '1'" in e for e in errors_bad), errors_bad
+
+    # Reject missing either required offline variable on wyoming-whisper
+    for idx, kept_line in enumerate(
+        (
+            "HF_HUB_OFFLINE: '${WYOMING_WHISPER_OFFLINE:-0}'",
+            "WYO_WHISPER_LOCAL_FILES_ONLY: '${WYOMING_WHISPER_OFFLINE:-0}'",
+        )
+    ):
+        miss_dir = tmp_path / f"whisper_missing_var_{idx}"
+        miss_dir.mkdir()
+
+        def _drop_one_var(text: str, line: str = kept_line) -> str:
+            return text.replace(whisper_env_block, f"    environment:\n      {line}", 1)
+
+        mutated_miss = _write_mutated_compose(miss_dir, _drop_one_var)
+        errors_miss = validate_home_assistant_compose(mutated_miss)
+        assert any("wyoming-whisper: environment must be strictly" in e for e in errors_miss), (
+            errors_miss
+        )
+
+    # Reject ANY environment variable on wyoming-piper (even offline flags or auth vars)
+    for idx, env_line in enumerate(
+        (
+            "HF_HUB_OFFLINE: '1'",
+            "AUTHORIZATION: dummy-header",
+            "WYO_PIPER_HASS_TOKEN: dummy-placeholder",
+        )
+    ):
+        piper_dir = tmp_path / f"piper_env_{idx}"
+        piper_dir.mkdir()
+
+        def _inject_piper_env(text: str, line: str = env_line) -> str:
+            return text.replace(piper_net, f"    environment:\n      {line}\n{piper_net}", 1)
+
+        mutated_piper = _write_mutated_compose(piper_dir, _inject_piper_env)
+        errors_piper = validate_home_assistant_compose(mutated_piper)
+        assert any("environment must be empty on wyoming-piper" in e for e in errors_piper), (
+            errors_piper
         )
 
 
@@ -1058,8 +1242,684 @@ def test_deploy_home_assistant_has_zero_adv_g46_claims_and_zero_household_identi
         )
 
 
+def _extract_whisper_cache_check_snippet(md_path: Path) -> str:
+    """Extract and dedent the documented Whisper offline cache-readiness bash snippet."""
+    text = md_path.read_text(encoding="utf-8")
+    fence_re = re.compile(r"^([ \t]*)```bash\s*\n(.*?)^\1```[ \t]*$", re.MULTILINE | re.DOTALL)
+    matches: list[str] = []
+    for match in fence_re.finditer(text):
+        indent = match.group(1)
+        body = (
+            "\n".join(
+                ln[len(indent) :] if ln.startswith(indent) else ln
+                for ln in match.group(2).splitlines()
+            )
+            + "\n"
+        )
+        if "resolve_hf_snapshot()" in body and "models--rhasspy--faster-whisper-tiny-int8" in body:
+            matches.append(body)
+    assert len(matches) == 1, f"expected 1 Whisper cache-check bash snippet in {md_path}"
+    return matches[0]
+
+
+def _seed_valid_hf_whisper_cache(
+    cache_root: Path,
+    *,
+    vocab_name: str = "vocabulary.txt",
+    model_rev: str = "1111111111111111111111111111111111111111",
+    tok_rev: str = "2222222222222222222222222222222222222222",
+) -> tuple[Path, Path]:
+    """Create a realistic Hugging Face symlinked cache tree (refs/snapshots/blobs)."""
+    model_repo = cache_root / "models--rhasspy--faster-whisper-tiny-int8"
+    tok_repo = cache_root / "hub" / "models--openai--whisper-tiny"
+
+    for repo, rev, file_payloads in (
+        (
+            model_repo,
+            model_rev,
+            {
+                "config.json": b'{"model":"tiny-int8"}\n',
+                "model.bin": b"FAKE_WEIGHTS_BYTES",
+                vocab_name: b'["hello"]\n' if vocab_name.endswith(".json") else b"hello\n",
+            },
+        ),
+        (
+            tok_repo,
+            tok_rev,
+            {
+                "tokenizer.json": b'{"version":"1.0"}\n',
+            },
+        ),
+    ):
+        (repo / "refs").mkdir(parents=True, exist_ok=True)
+        (repo / "refs" / "main").write_text(f"{rev}\n", encoding="utf-8")
+        blobs_dir = repo / "blobs"
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        snap_dir = repo / "snapshots" / rev
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        for idx, (fname, payload) in enumerate(file_payloads.items(), 1):
+            blob = blobs_dir / f"blob{idx:02d}"
+            blob.write_bytes(payload)
+            (snap_dir / fname).symlink_to(Path("..") / ".." / "blobs" / blob.name)
+
+    return model_repo, tok_repo
+
+
+def test_whisper_offline_cache_layout_verification_command(tmp_path: Path) -> None:
+    """Execute the ACTUAL documented Whisper cache-readiness snippet from README & runbook."""
+    readme_snippet = _extract_whisper_cache_check_snippet(HA_README_FILE)
+    runbook_snippet = _extract_whisper_cache_check_snippet(LIFECYCLE_RUNBOOK)
+    assert readme_snippet == runbook_snippet, (
+        "Whisper cache-readiness snippet drifted between deploy/home-assistant/README.md "
+        "and docs/operations/home-assistant-container-lifecycle.md"
+    )
+
+    syntax = subprocess.run(
+        ["bash", "-n"],
+        input=readme_snippet,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, f"bash -n failed: {syntax.stderr}"
+
+    def _run_check(cache_dir: Path) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["WHISPER_DIR"] = str(cache_dir)
+        return subprocess.run(
+            ["bash", "-c", readme_snippet],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Valid HF symlinked cache (vocabulary.txt and vocabulary.json variants) -> exit 0
+    for vocab_name in ("vocabulary.txt", "vocabulary.json"):
+        ok_root = tmp_path / f"valid-{vocab_name}"
+        _seed_valid_hf_whisper_cache(ok_root, vocab_name=vocab_name)
+        res_ok = _run_check(ok_root)
+        assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+        assert "OK: Whisper model and tokenizer caches verified" in res_ok.stdout
+
+    # 2. Empty cache root & unreadable WHISPER_DIR (000) -> fail closed
+    empty_root = tmp_path / "empty-root"
+    empty_root.mkdir()
+    assert _run_check(empty_root).returncode != 0
+
+    if os.geteuid() != 0:
+        unreadable_root = tmp_path / "unreadable-whisper-dir"
+        _seed_valid_hf_whisper_cache(unreadable_root)
+        unreadable_root.chmod(0o000)
+        try:
+            res_unr = _run_check(unreadable_root)
+            assert res_unr.returncode != 0
+            assert "UNREADABLE_WHISPER_DIR" in res_unr.stderr
+        finally:
+            unreadable_root.chmod(0o755)
+
+    # 3. Incomplete downloads: blobs/*.incomplete (model, tokenizer, AND symlinked blobs/) + 0-byte
+    for side in ("model", "tokenizer"):
+        inc_root = tmp_path / f"incomplete-{side}"
+        m_repo, t_repo = _seed_valid_hf_whisper_cache(inc_root)
+        target_repo = m_repo if side == "model" else t_repo
+        (target_repo / "blobs" / "deadbeef.incomplete").write_bytes(b"partial")
+        res_inc = _run_check(inc_root)
+        assert res_inc.returncode != 0, f"expected failure for {side} incomplete blob"
+        assert "INCOMPLETE_DOWNLOAD_BLOB" in res_inc.stderr
+
+    sym_blobs_root = tmp_path / "symlinked-blobs-incomplete"
+    sym_m_repo, _ = _seed_valid_hf_whisper_cache(sym_blobs_root)
+    external_blobs = tmp_path / "external-blobs-store"
+    shutil.move(str(sym_m_repo / "blobs"), str(external_blobs))
+    (sym_m_repo / "blobs").symlink_to(external_blobs)
+    (external_blobs / "partial.incomplete").write_bytes(b"partial")
+    res_sym_blobs = _run_check(sym_blobs_root)
+    assert res_sym_blobs.returncode != 0
+    assert "INCOMPLETE_DOWNLOAD_BLOB" in res_sym_blobs.stderr
+
+    # 3b. Defect 3: unlistable blobs/ (chmod 111 with +x so symlinks still resolve!) and
+    #     failing `find` stub MUST fail closed with BLOBS_SCAN_FAILED (no silent errexit drop!)
+    if os.geteuid() != 0:
+        unlistable_root = tmp_path / "unlistable-blobs"
+        ul_m_repo, _ = _seed_valid_hf_whisper_cache(unlistable_root)
+        blobs_dir = ul_m_repo / "blobs"
+        (blobs_dir / "hidden.incomplete").write_bytes(b"partial")
+        blobs_dir.chmod(0o111)
+        try:
+            res_ul = _run_check(unlistable_root)
+            assert res_ul.returncode != 0, res_ul.stdout + res_ul.stderr
+            assert "BLOBS_SCAN_FAILED" in res_ul.stderr
+        finally:
+            blobs_dir.chmod(0o755)
+
+    find_fail_root = tmp_path / "find-fail-stub"
+    _seed_valid_hf_whisper_cache(find_fail_root)
+    stub_find_bin = tmp_path / "stub-find-bin"
+    stub_find_bin.mkdir()
+    stub_find = stub_find_bin / "find"
+    stub_find.write_text(
+        '#!/usr/bin/env bash\necho "find: simulated permission error" >&2\nexit 1\n',
+        encoding="utf-8",
+    )
+    stub_find.chmod(0o755)
+    find_fail_env = dict(os.environ)
+    find_fail_env["WHISPER_DIR"] = str(find_fail_root)
+    find_fail_env["PATH"] = f"{stub_find_bin}:{find_fail_env['PATH']}"
+    res_find_fail = subprocess.run(
+        ["bash", "-c", readme_snippet],
+        env=find_fail_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_find_fail.returncode != 0, res_find_fail.stdout + res_find_fail.stderr
+    assert "BLOBS_SCAN_FAILED" in res_find_fail.stderr
+
+    for label, rel_target in (
+        (
+            "zero-byte-model-bin",
+            "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/model.bin",
+        ),
+        (
+            "zero-byte-tokenizer",
+            "hub/models--openai--whisper-tiny/snapshots/rev/tokenizer.json",
+        ),
+    ):
+        z_root = tmp_path / label
+        _seed_valid_hf_whisper_cache(z_root, model_rev="rev", tok_rev="rev")
+        resolved_blob = (z_root / rel_target).resolve()
+        resolved_blob.write_bytes(b"")
+        res_zero = _run_check(z_root)
+        assert res_zero.returncode != 0, f"expected failure for {label}"
+        assert "MISSING_OR_EMPTY_FILE" in res_zero.stderr
+
+    # 4. Empty refs/, missing refs/main, empty refs/main, multiline, embedded CR, glob chars,
+    #    path traversal, and refs/main pointing to nonexistent snapshots/<rev>
+    ref_cases: tuple[tuple[str, Callable[[Path], Any]], ...] = (
+        ("empty-refs-dir", lambda m: (m / "refs" / "main").unlink()),
+        ("empty-refs-main", lambda m: (m / "refs" / "main").write_text("", encoding="utf-8")),
+        (
+            "multiline-refs-main-no-trailing-nl",
+            lambda m: (m / "refs" / "main").write_text("rev1\nrev2", encoding="utf-8"),
+        ),
+        (
+            "embedded-cr-refs-main",
+            lambda m: (m / "refs" / "main").write_bytes(b"a\rb\n"),
+        ),
+        (
+            "glob-star-refs-main",
+            lambda m: (m / "refs" / "main").write_text("rev*\n", encoding="utf-8"),
+        ),
+        (
+            "glob-qmark-refs-main",
+            lambda m: (m / "refs" / "main").write_text("rev?\n", encoding="utf-8"),
+        ),
+        (
+            "glob-bracket-refs-main",
+            lambda m: (m / "refs" / "main").write_text("rev[a]\n", encoding="utf-8"),
+        ),
+        (
+            "path-traversal-refs-main",
+            lambda m: (m / "refs" / "main").write_text("../escape\n", encoding="utf-8"),
+        ),
+        (
+            "missing-snapshot-target",
+            lambda m: (m / "refs" / "main").write_text("nonexistentrev\n", encoding="utf-8"),
+        ),
+    )
+    for case_name, mutator in ref_cases:
+        ref_root = tmp_path / case_name
+        m_repo, _ = _seed_valid_hf_whisper_cache(ref_root)
+        mutator(m_repo)
+        res_ref = _run_check(ref_root)
+        assert res_ref.returncode != 0, f"expected failure for {case_name}"
+
+    # 5. Missing weights, missing config.json, missing vocabulary.*, missing tokenizer.json
+    for missing_case, rel_unlink in (
+        ("missing-model-bin", "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/model.bin"),
+        ("missing-config", "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/config.json"),
+        (
+            "missing-vocab",
+            "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/vocabulary.txt",
+        ),
+        ("missing-tokenizer", "hub/models--openai--whisper-tiny/snapshots/rev/tokenizer.json"),
+    ):
+        miss_root = tmp_path / missing_case
+        _seed_valid_hf_whisper_cache(miss_root, model_rev="rev", tok_rev="rev")
+        (miss_root / rel_unlink).unlink()
+        res_miss = _run_check(miss_root)
+        assert res_miss.returncode != 0, f"expected failure for {missing_case}"
+
+    # 6. Dangling symlinks on model.bin, config.json, vocabulary.txt, and tokenizer.json
+    for dangle_case, rel_link in (
+        ("dangling-model-bin", "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/model.bin"),
+        ("dangling-config", "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/config.json"),
+        (
+            "dangling-vocab",
+            "models--rhasspy--faster-whisper-tiny-int8/snapshots/rev/vocabulary.txt",
+        ),
+        ("dangling-tokenizer", "hub/models--openai--whisper-tiny/snapshots/rev/tokenizer.json"),
+    ):
+        d_root = tmp_path / dangle_case
+        _seed_valid_hf_whisper_cache(d_root, model_rev="rev", tok_rev="rev")
+        blob_target = (d_root / rel_link).resolve()
+        blob_target.unlink()
+        assert (d_root / rel_link).is_symlink()
+        res_d = _run_check(d_root)
+        assert res_d.returncode != 0, f"expected failure for {dangle_case}"
+
+
+def _extract_fenced_bash_snippet(
+    md_path: Path, predicate: Callable[[str], bool], label: str
+) -> str:
+    """Extract and dedent exactly one fenced ```bash block matching predicate."""
+    text = md_path.read_text(encoding="utf-8")
+    fence_re = re.compile(r"^([ \t]*)```bash\s*\n(.*?)^\1```[ \t]*$", re.MULTILINE | re.DOTALL)
+    matches: list[str] = []
+    for match in fence_re.finditer(text):
+        indent = match.group(1)
+        body = (
+            "\n".join(
+                ln[len(indent) :] if ln.startswith(indent) else ln
+                for ln in match.group(2).splitlines()
+            )
+            + "\n"
+        )
+        if predicate(body):
+            matches.append(body)
+    assert len(matches) == 1, f"expected 1 {label} bash snippet in {md_path}, got {len(matches)}"
+    return matches[0]
+
+
+def test_ha_password_recovery_snippet_and_pinned_parser_behavior(tmp_path: Path) -> None:
+    """Defect 1: verify interactive in-container HA password reset snippet + 2026.12.4 parser."""
+    # 1. Extract verbatim snippets from BOTH README and lifecycle runbook; enforce parity + hygiene
+    readme_snippet = _extract_fenced_bash_snippet(
+        HA_README_FILE,
+        lambda b: "from homeassistant.scripts import auth" in b and "change_password" in b,
+        "HA password recovery",
+    )
+    runbook_snippet = _extract_fenced_bash_snippet(
+        LIFECYCLE_RUNBOOK,
+        lambda b: "from homeassistant.scripts import auth" in b and "change_password" in b,
+        "HA password recovery",
+    )
+    assert readme_snippet == runbook_snippet, (
+        "HA password-recovery snippet drifted between deploy/home-assistant/README.md "
+        "and docs/operations/home-assistant-container-lifecycle.md"
+    )
+    syntax = subprocess.run(
+        ["bash", "-n"],
+        input=readme_snippet,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, f"bash -n failed: {syntax.stderr}"
+
+    # Ensure neither doc recommends broken `--script auth ... --` or plaintext password in argv
+    for doc_path in (HA_README_FILE, LIFECYCLE_RUNBOOK):
+        doc_text = doc_path.read_text(encoding="utf-8")
+        assert "--script auth -c /config change_password --" not in doc_text
+        assert "--script auth -c /config validate --" not in doc_text
+    assert "--script" not in readme_snippet
+    assert "HA_NEW_PASS" not in readme_snippet
+    assert "NEW_PASSWORD" not in readme_snippet
+
+    # 2. Reproduce pinned HA 2026.12.4 outer parser (`--script`, nargs=argparse.REMAINDER) proving
+    #    why passing `--` after `--script auth` fails with exit 2 and leaks the password to stderr!
+    outer = argparse.ArgumentParser(prog="hass")
+    outer.add_argument("--script", nargs=argparse.REMAINDER)
+    outer_err = io.StringIO()
+    with (
+        contextlib.redirect_stderr(outer_err),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        outer.parse_args(
+            [
+                "--script",
+                "auth",
+                "-c",
+                "/config",
+                "change_password",
+                "--",
+                "owner",
+                "SynthPass123!",
+            ]
+        )
+    assert exc_info.value.code == 2
+    assert "SynthPass123!" in outer_err.getvalue()
+
+    # 3. Synthetic `homeassistant.scripts.auth` package reproducing 2026.12.4 auth.py behavior
+    fake_pkg_root = tmp_path / "fake_ha_pkg"
+    scripts_dir = fake_pkg_root / "homeassistant" / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (fake_pkg_root / "homeassistant" / "__init__.py").write_text("", encoding="utf-8")
+    (scripts_dir / "__init__.py").write_text("", encoding="utf-8")
+    (scripts_dir / "auth.py").write_text(
+        "import argparse, json, os, sys\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def run(args):\n"
+        "    mode = os.environ.get('FAKE_HA_AUTH_MODE', 'normal')\n"
+        "    if mode == 'force_sys_exit_leak':\n"
+        "        sys.stderr.write(f'error: unrecognized arguments: {args[-1]}\\n')\n"
+        "        raise SystemExit(2)\n"
+        "    parser = argparse.ArgumentParser(prog='hass --script auth')\n"
+        "    parser.add_argument('-c', '--config', required=True)\n"
+        "    sub = parser.add_subparsers(dest='func', required=True)\n"
+        "    cp = sub.add_parser('change_password')\n"
+        "    cp.add_argument('username')\n"
+        "    cp.add_argument('password')\n"
+        "    vp = sub.add_parser('validate')\n"
+        "    vp.add_argument('username')\n"
+        "    vp.add_argument('password')\n"
+        "    ns = parser.parse_args(args)\n"
+        "    store_path = Path(os.environ['FAKE_HA_USERS_FILE'])\n"
+        "    users = json.loads(store_path.read_text(encoding='utf-8'))\n"
+        "    if ns.func == 'change_password':\n"
+        "        if ns.username not in users:\n"
+        "            print('User not found')\n"
+        "            return\n"
+        "        users[ns.username] = ns.password\n"
+        "        store_path.write_text(json.dumps(users), encoding='utf-8')\n"
+        "        print('Password changed')\n"
+        "        return\n"
+        "    if ns.func == 'validate':\n"
+        "        if mode == 'validate_fail' or users.get(ns.username) != ns.password:\n"
+        "            print('Auth invalid')\n"
+        "            return\n"
+        "        print('Auth valid')\n"
+        "        return\n",
+        encoding="utf-8",
+    )
+
+    # 4. Stub `sudo` logging every invocation argv and dispatching docker exec / compose restart
+    stub_bin = tmp_path / "stub-sudo-bin"
+    stub_bin.mkdir()
+    sudo_stub = stub_bin / "sudo"
+    sudo_stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "with Path(os.environ['STUB_SUDO_LOG']).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(argv) + '\\n')\n"
+        "if (\n"
+        "    len(argv) >= 7\n"
+        "    and argv[:6] == ['docker', 'exec', '-it', 'home-assistant', 'python3', '-c']\n"
+        "):\n"
+        "    env = dict(os.environ)\n"
+        "    env['PYTHONPATH'] = os.environ['FAKE_HA_PKG_ROOT']\n"
+        "    res = subprocess.run([sys.executable, '-c', argv[6]], env=env, check=False)\n"
+        "    sys.exit(res.returncode)\n"
+        "if argv == [\n"
+        "    'docker', 'compose', '-f',\n"
+        "    '/opt/secure-home/home-assistant/docker-compose.yml',\n"
+        "    'restart', 'home-assistant',\n"
+        "]:\n"
+        "    Path(os.environ['STUB_RESTART_LOG']).write_text('restarted\\n', encoding='utf-8')\n"
+        "    sys.exit(0)\n"
+        "sys.stderr.write(f'Unexpected sudo argv: {argv!r}\\n')\n"
+        "sys.exit(99)\n",
+        encoding="utf-8",
+    )
+    sudo_stub.chmod(0o755)
+
+    def _run_pty_case(
+        case_name: str,
+        username: str,
+        password: str,
+        confirm: str,
+        *,
+        auth_mode: str = "normal",
+    ) -> tuple[int, str, dict[str, str], list[list[str]], bool]:
+        case_dir = tmp_path / f"case-{case_name}"
+        case_dir.mkdir()
+        users_file = case_dir / "users.json"
+        users_file.write_text(json.dumps({"owner": "InitialSynth0!"}), encoding="utf-8")
+        sudo_log = case_dir / "sudo.jsonl"
+        restart_log = case_dir / "restart.txt"
+
+        master_fd, slave_fd = pty.openpty()
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "FAKE_HA_PKG_ROOT": str(fake_pkg_root),
+            "FAKE_HA_USERS_FILE": str(users_file),
+            "FAKE_HA_AUTH_MODE": auth_mode,
+            "STUB_SUDO_LOG": str(sudo_log),
+            "STUB_RESTART_LOG": str(restart_log),
+        }
+
+        def _setup_ctty() -> None:
+            os.setsid()
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+
+        proc = subprocess.Popen(
+            ["bash", "-c", readme_snippet],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            preexec_fn=_setup_ctty,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+
+        prompts: list[tuple[str, str]] = [
+            ("Username:", username),
+            ("New password:", password),
+            ("Confirm new password:", confirm),
+        ]
+        prompt_idx = 0
+        chunks: list[bytes] = []
+        try:
+            while True:
+                ready, _, _ = select.select([master_fd], [], [], 10.0)
+                if not ready:
+                    proc.kill()
+                    raise AssertionError(
+                        f"{case_name}: PTY timed out; output so far: {b''.join(chunks)!r}"
+                    )
+                try:
+                    data = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+                so_far = b"".join(chunks).decode("utf-8", errors="replace")
+                while prompt_idx < len(prompts) and prompts[prompt_idx][0] in so_far:
+                    os.write(master_fd, (prompts[prompt_idx][1] + "\n").encode("utf-8"))
+                    prompt_idx += 1
+        finally:
+            os.close(master_fd)
+        rc = proc.wait(timeout=10.0)
+        output = b"".join(chunks).decode("utf-8", errors="replace")
+        final_users = json.loads(users_file.read_text(encoding="utf-8"))
+        sudo_calls = [
+            json.loads(ln)
+            for ln in (
+                sudo_log.read_text(encoding="utf-8").splitlines() if sudo_log.is_file() else []
+            )
+            if ln.strip()
+        ]
+        return rc, output, final_users, sudo_calls, restart_log.is_file()
+
+    # 5a. Normal synthetic password + leading-dash synthetic passwords (`-SynthDash99!`, `--help`)
+    for tag, pw in (
+        ("normal", "SynthPass123!"),
+        ("leading-dash", "-SynthDash99!"),
+        ("double-dash-help", "--help"),
+    ):
+        rc, out, users, sudo_calls, restarted = _run_pty_case(tag, "owner", pw, pw)
+        assert rc == 0, f"{tag}: rc={rc}, output={out!r}"
+        assert "OK: Password changed and validated" in out
+        assert users["owner"] == pw
+        assert restarted is True
+        assert pw not in out, f"{tag}: password leaked in PTY output!"
+        assert all(pw not in " ".join(call) for call in sudo_calls), (
+            f"{tag}: password leaked in sudo argv!"
+        )
+
+    # 5b. Unknown user (`User not found` with exit 0 from auth.run) -> fails closed, no restart
+    rc_u, out_u, users_u, sudo_u, rest_u = _run_pty_case(
+        "unknown-user", "ghost", "SynthGhost99!", "SynthGhost99!"
+    )
+    assert rc_u != 0
+    assert rest_u is False
+    assert users_u["owner"] == "InitialSynth0!"
+    assert "SynthGhost99!" not in out_u
+    assert all("SynthGhost99!" not in " ".join(c) for c in sudo_u)
+
+    # 5c. Validation failure (`Auth invalid` with exit 0 from auth.run) -> fails closed, no restart
+    rc_v, out_v, _, _, rest_v = _run_pty_case(
+        "validate-fail", "owner", "SynthValFail9!", "SynthValFail9!", auth_mode="validate_fail"
+    )
+    assert rc_v != 0
+    assert rest_v is False
+    assert "SynthValFail9!" not in out_v
+
+    # 5d. Mismatched confirmation -> fails closed, store untouched, no restart, zero leak
+    rc_m, out_m, users_m, _, rest_m = _run_pty_case(
+        "mismatch", "owner", "SynthFirst99!", "SynthSecond99!"
+    )
+    assert rc_m != 0
+    assert rest_m is False
+    assert users_m["owner"] == "InitialSynth0!"
+    assert "SynthFirst99!" not in out_m
+    assert "SynthSecond99!" not in out_m
+
+    # 5e. Empty username and empty password -> fail closed, no restart
+    rc_eu, _, _, _, rest_eu = _run_pty_case("empty-user", "", "SynthNonEmpty9!", "SynthNonEmpty9!")
+    assert rc_eu != 0 and rest_eu is False
+    rc_ep, _, _, _, rest_ep = _run_pty_case("empty-pass", "owner", "", "")
+    assert rc_ep != 0 and rest_ep is False
+
+    # 5f. Forced SystemExit(2) inside auth.run leaking pw to stderr -> fails closed, redacted!
+    rc_l, out_l, _, _, rest_l = _run_pty_case(
+        "sysexit-redacted",
+        "owner",
+        "SynthLeakTrap9!",
+        "SynthLeakTrap9!",
+        auth_mode="force_sys_exit_leak",
+    )
+    assert rc_l != 0
+    assert rest_l is False
+    assert "SynthLeakTrap9!" not in out_l, f"password leaked on SystemExit(2): {out_l!r}"
+    assert "[REDACTED]" in out_l
+
+
+def test_stage_a_compose_descriptor_parity_snippet(tmp_path: Path) -> None:
+    """Defect 4: extract & execute verbatim Stage A Compose parity snippet from README & runbook."""
+    readme_snippet = _extract_fenced_bash_snippet(
+        HA_README_FILE,
+        lambda b: "COMPOSE_SHA256_MISMATCH" in b and "sudo sha256sum" in b,
+        "Stage A Compose parity",
+    )
+    runbook_snippet = _extract_fenced_bash_snippet(
+        LIFECYCLE_RUNBOOK,
+        lambda b: "COMPOSE_SHA256_MISMATCH" in b and "sudo sha256sum" in b,
+        "Stage A Compose parity",
+    )
+    assert readme_snippet == runbook_snippet, (
+        "Stage A Compose parity snippet drifted between deploy/home-assistant/README.md "
+        "and docs/operations/home-assistant-container-lifecycle.md"
+    )
+    syntax = subprocess.run(
+        ["bash", "-n"],
+        input=readme_snippet,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, f"bash -n failed: {syntax.stderr}"
+
+    stub_bin = tmp_path / "stub-sudo-parity"
+    stub_bin.mkdir()
+    sudo_stub = stub_bin / "sudo"
+    sudo_stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, shutil, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "with Path(os.environ['STUB_SUDO_LOG']).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(argv) + '\\n')\n"
+        "if argv and argv[0] == 'install':\n"
+        "    if os.environ.get('STUB_SKIP_INSTALL') == '1':\n"
+        "        sys.exit(0)\n"
+        "    shutil.copyfile(argv[-2], argv[-1])\n"
+        "    sys.exit(0)\n"
+        "if argv and argv[0] == 'sha256sum':\n"
+        "    if os.environ.get('STUB_FAIL_SHA256') == '1':\n"
+        "        sys.stderr.write('sha256sum: permission denied\\n')\n"
+        "        sys.exit(1)\n"
+        "    res = subprocess.run(['sha256sum', *argv[1:]], check=False)\n"
+        "    sys.exit(res.returncode)\n"
+        "sys.stderr.write(f'Unexpected sudo argv: {argv!r}\\n')\n"
+        "sys.exit(99)\n",
+        encoding="utf-8",
+    )
+    sudo_stub.chmod(0o755)
+
+    def _run_parity(
+        case_name: str,
+        *,
+        skip_install: bool = False,
+        fail_sha256: bool = False,
+    ) -> tuple[subprocess.CompletedProcess[str], list[list[str]], Path]:
+        cdir = tmp_path / f"parity-{case_name}"
+        cdir.mkdir()
+        src = cdir / "src-compose.yml"
+        dst = cdir / "dst-compose.yml"
+        src.write_text("name: new-descriptor\n", encoding="utf-8")
+        dst.write_text("name: stale-descriptor\n", encoding="utf-8")
+        sudo_log = cdir / "sudo.jsonl"
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "SRC_COMPOSE": str(src),
+            "DST_COMPOSE": str(dst),
+            "STUB_SUDO_LOG": str(sudo_log),
+            "STUB_SKIP_INSTALL": "1" if skip_install else "0",
+            "STUB_FAIL_SHA256": "1" if fail_sha256 else "0",
+        }
+        proc = subprocess.run(
+            ["bash", "-c", readme_snippet],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        calls = [
+            json.loads(ln)
+            for ln in (
+                sudo_log.read_text(encoding="utf-8").splitlines() if sudo_log.is_file() else []
+            )
+            if ln.strip()
+        ]
+        return proc, calls, dst
+
+    # 1. Matching descriptors -> exit 0 and confirms `sudo sha256sum "$DST_COMPOSE"` ran
+    res_ok, calls_ok, dst_ok = _run_parity("match")
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert "OK: docker-compose.yml sha256 verified" in res_ok.stdout
+    assert ["sha256sum", str(dst_ok)] in calls_ok
+
+    # 2. Mismatched descriptors -> exits nonzero with COMPOSE_SHA256_MISMATCH
+    res_mis, _, _ = _run_parity("mismatch", skip_install=True)
+    assert res_mis.returncode == 1
+    assert "COMPOSE_SHA256_MISMATCH" in res_mis.stderr
+
+    # 3. `sudo sha256sum` failure -> exits nonzero
+    res_err, _, _ = _run_parity("sha256-fail", fail_sha256=True)
+    assert res_err.returncode != 0
+
+
 def test_lifecycle_runbook_reference_compose_has_no_breaking_required_var_interpolation() -> None:
-    """Ensures the PR #192 Codex P2 finding stays fixed in the lifecycle runbook."""
+    """Ensures the PR #192 Codex P2 finding and Track 3 offline env vars stay synced in runbook."""
     text = LIFECYCLE_RUNBOOK.read_text(encoding="utf-8")
     assert "${HA_IMAGE_DIGEST:?" not in text
     assert "${WYOMING_WHISPER_IMAGE_DIGEST:?" not in text
@@ -1067,3 +1927,5 @@ def test_lifecycle_runbook_reference_compose_has_no_breaking_required_var_interp
     assert "wyoming_faster_whisper.health_check" in text
     assert "wyoming_piper.health_check" in text
     assert "'--download-dir'" in text
+    assert "HF_HUB_OFFLINE: '${WYOMING_WHISPER_OFFLINE:-0}'" in text
+    assert "WYO_WHISPER_LOCAL_FILES_ONLY: '${WYOMING_WHISPER_OFFLINE:-0}'" in text
