@@ -602,6 +602,15 @@
       "retainedReason": "Proposed decision text and its validated header mirror remain authored. This is neither acceptance nor a second live status authority."
     },
     {
+      "disposition": "retained-semantic-prose",
+      "factClasses": ["decision-lifecycle", "program-state", "question-resolution"],
+      "generatedRegions": [],
+      "historicalIdentity": null,
+      "migrationLanding": null,
+      "path": "docs/decisions/ADR-0029-select-l6-internal-identity-envelope-issuer.md",
+      "retainedReason": "Decision text and its checked lifecycle header remain authored; the registry owns current lifecycle and terminal bytes remain digest-bound."
+    },
+    {
       "disposition": "generated-region",
       "factClasses": ["decision-lifecycle", "program-state", "question-resolution"],
       "generatedRegions": ["decision-lifecycle"],
