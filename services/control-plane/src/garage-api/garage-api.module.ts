@@ -81,7 +81,10 @@ import {
 import { LoggingModule, NestStructuredLogger } from '../logging/index.js'
 import { CONTROL_PLANE_TOKENS } from '../tokens.js'
 import { type HouseholdTopology, type HouseholdTopologyResolver } from '../topology/index.js'
-import { GarageDoorApiService } from './garage-door-api.service.js'
+import {
+  GarageDoorApiService,
+  type GarageApiAgentProvenanceResolver,
+} from './garage-door-api.service.js'
 import { GarageDoorController } from './garage-door.controller.js'
 import {
   createGarageApiAuthorizationAuditRecorder,
@@ -127,6 +130,7 @@ export interface GovernedGarageApiOptions {
   readonly audit?: GovernedAuditOptions
   readonly clock?: () => Date
   readonly logger?: StructuredLogger
+  readonly agentProvenanceResolver?: GarageApiAgentProvenanceResolver
 }
 
 export interface GovernedGarageApiWiring {
@@ -298,6 +302,14 @@ export function buildGovernedGarageApiWiring(
       { provide: GARAGE_API_TOKENS.traceRegistry, useValue: traceRegistry },
       { provide: GARAGE_API_TOKENS.auditEventFactory, useValue: auditEventFactory },
       { provide: GARAGE_API_TOKENS.clock, useValue: clock },
+      ...(options.agentProvenanceResolver !== undefined
+        ? [
+            {
+              provide: GARAGE_API_TOKENS.agentProvenanceResolver,
+              useValue: options.agentProvenanceResolver,
+            },
+          ]
+        : []),
       { provide: SolarGenerationStateService, useValue: solarGenerationStateService },
       {
         provide: ENERGY_API_TOKENS.solarGenerationStateService,
@@ -477,6 +489,9 @@ export async function createGovernedControlPlaneApp(
     authorization: options.authorization,
     ...(options.audit !== undefined ? { audit: options.audit } : {}),
     ...(options.clock !== undefined ? { clock: options.clock } : {}),
+    ...(options.agentProvenanceResolver !== undefined
+      ? { agentProvenanceResolver: options.agentProvenanceResolver }
+      : {}),
     logger,
   })
 

@@ -42,7 +42,7 @@ import {
   createProblemDetails,
   createValidationProblem,
 } from '@secure-home/errors'
-import { type HouseholdAuditEventT } from '@secure-home/events'
+import { type AgentRunProvenanceT, type HouseholdAuditEventT } from '@secure-home/events'
 import { type RequestContext, type StructuredLogger } from '@secure-home/logging'
 
 import {
@@ -73,6 +73,7 @@ import {
 import {
   authenticationFailureToProblemDetails,
   resolveCallerCorrelationContext,
+  type AuthenticatedIdentityOutcome,
   type HeaderMap,
   type IdentityBoundaryPort,
 } from '../identity/index.js'
@@ -211,6 +212,10 @@ function isDelegationDenialReason(reasonCode: AuthorizationReasonCodeT): boolean
   )
 }
 
+export type GarageApiAgentProvenanceResolver = (
+  identity: AuthenticatedIdentityOutcome,
+) => AgentRunProvenanceT | undefined
+
 @Injectable()
 export class GarageDoorApiService {
   readonly #identityBoundary: IdentityBoundaryPort
@@ -221,6 +226,7 @@ export class GarageDoorApiService {
   readonly #traceRegistry: GarageApiAuditTraceRegistry | undefined
   readonly #auditEventFactory: HouseholdAuditEventFactory
   readonly #clock: () => Date
+  readonly #agentProvenanceResolver: GarageApiAgentProvenanceResolver | undefined
 
   public constructor(
     @Inject(CONTROL_PLANE_TOKENS.identityBoundary) identityBoundary: IdentityBoundaryPort,
@@ -240,6 +246,9 @@ export class GarageDoorApiService {
     @Optional()
     @Inject(GARAGE_API_TOKENS.clock)
     clock?: () => Date,
+    @Optional()
+    @Inject(GARAGE_API_TOKENS.agentProvenanceResolver)
+    agentProvenanceResolver?: GarageApiAgentProvenanceResolver,
   ) {
     this.#identityBoundary = identityBoundary
     this.#authorizationPort = authorizationPort
@@ -250,6 +259,7 @@ export class GarageDoorApiService {
     this.#clock = clock ?? (() => new Date())
     this.#auditEventFactory =
       auditEventFactory ?? new HouseholdAuditEventFactory({ clock: this.#clock })
+    this.#agentProvenanceResolver = agentProvenanceResolver
   }
 
   async #recordAuditOrFailClosed(
@@ -445,6 +455,11 @@ export class GarageDoorApiService {
           : {}),
       })
 
+    const agentProvenance =
+      this.#agentProvenanceResolver !== undefined
+        ? this.#agentProvenanceResolver(identityOutcome)
+        : undefined
+
     const trace = this.#auditEventFactory.startTrace({
       requestId: correlation.request_id,
       correlationId: correlation.correlation_id,
@@ -452,6 +467,7 @@ export class GarageDoorApiService {
         ? { initialCausationId: correlation.causation_id }
         : {}),
       principal,
+      ...(agentProvenance !== undefined ? { agentProvenance } : {}),
     })
 
     let auditBufferedWarning: ResponseWarningT | undefined
