@@ -11,7 +11,10 @@ Stage A Home Assistant Container deployment descriptors live separately in
 [ADR-0028](../../docs/decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md);
 consult canonical governance for lifecycle).
 
-> **Status: no Compose file exists.** Nothing is defined and nothing is running.
+> **Status: no Stage B Compose file exists.** Nothing in the Stage B Pi
+> control-plane stack is defined or running here (standalone Stage A Home
+> Assistant Container is operated separately on `home-agent-pi` by the human
+> owner from the inert descriptor in [`../home-assistant/`](../home-assistant/)).
 
 ## What will belong here
 

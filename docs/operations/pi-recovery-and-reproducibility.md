@@ -5,8 +5,9 @@ evaluation, APT repository provenance, Tailscale WAN-down lifecycle, operator
 entry points, drift detection, and replacement-NVMe / power-loss recovery
 procedures for the Debian 13 (`trixie`) ARM64 Raspberry Pi 5 control-plane host.
 
-> **Verification status — offline disposable-fixture verified ONLY (NO live Pi
-> execution or hardware recovery drill yet):**
+> **Verification status — offline disposable-fixture verified + Stage A host
+> prep applied by human owner (NO live hardware recovery drill or Stage B
+> launch yet):**
 >
 > - **Implemented and offline-fixture verified:** All host templates, SHA-256
 >   manifest pinning (`deploy/pi/host-baseline.manifest.json`), static
@@ -16,18 +17,33 @@ procedures for the Debian 13 (`trixie`) ARM64 Raspberry Pi 5 control-plane host.
 >   and encrypted SQLite backup/restore verification (`backup-verify.sh`) are
 >   tested automatically against disposable offline fixtures in
 >   [`tests/test_pi_infrastructure.py`](../../tests/test_pi_infrastructure.py).
-> - **Pending authorized live execution:** Neither live host mutation nor a live
->   hardware power-loss / replacement-NVMe recovery drill has been executed on
->   physical Pi hardware. Do **not** treat offline fixture tests as proof of
->   live hardware recovery until an authorized live drill is performed and
->   recorded.
-> - **Live service launch remains gated:** Deploying or starting Home Assistant,
->   Household OpenFGA, or `services/control-plane` stays blocked on Proposed
+> - **Stage A host prep applied; hardware recovery drill (`HA-O4`) still
+>   unverified and deferred:** Standalone Stage A boot prep
+>   (`--memory-cgroup-only` + reboot), `--stage stage-a` Phase 1/2 firewall and
+>   host baseline, and standalone Home Assistant Container (`2026.12.4`) + local
+>   Wyoming Whisper (`3.13.0`) / Piper (`2.5.7`) were applied on `home-agent-pi`
+>   by the human owner under
+>   [ADR-0028](../decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md)
+>   (retrospectively confirmed by `@mikegtech` on `2027-01-01` strictly for
+>   those completed Stage A operator activities, granting zero additional live
+>   infrastructure authority). **No live hardware power-loss or
+>   clean-media/replacement-NVMe recovery drill (`HA-O4`) has been executed on
+>   physical Pi hardware** — `HA-O4`, recurring encrypted backup automation,
+>   UniFi NAS integration, and native NAS remote backup replication remain
+>   deferred until the UniFi NAS arrives, and guaranteed WAN-outage availability
+>   / offline cold-start qualification remain **UNVERIFIED and owner-deferred**.
+>   Do **not** treat offline fixture tests as proof of live hardware recovery
+>   until an authorized live drill is performed and recorded.
+> - **Stage B live service launch remains gated:** Deploying or starting
+>   **Stage B** services (`--stage full`, Household OpenFGA, or
+>   `services/control-plane`) stays blocked on Proposed
 >   [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md)
 >   ([U10](../architecture/unresolved-decisions.md#u10)), Proposed
 >   [ADR-0026](../decisions/ADR-0026-choose-household-openfga-topology.md)
->   ([U8](../architecture/unresolved-decisions.md#u8)), and explicit deployment
->   authorization.
+>   ([U8](../architecture/unresolved-decisions.md#u8)), Proposed
+>   [ADR-0027](../decisions/ADR-0027-select-agent-run-workload-identity.md)
+>   ([U2](../architecture/unresolved-decisions.md#u2)), and explicit Stage B
+>   deployment authorization.
 
 ## Audience and relationship to companion runbooks
 
@@ -262,16 +278,16 @@ dependency):
      private IPs, MACs, or personal tailnet names are committed in Git).
    - Keep `wlan0` disabled (`sudo nmcli radio wifi off`) so all household LAN
      traffic stays deterministic on wired `eth0`.
-2. **Dedicated Tailscale server identity & restricted ACL (before January 30, 2027 key expiry):**
+2. **Dedicated Tailscale server identity & key-expiration hygiene:**
    - Interactive user-authenticated Tailscale nodes inherit tailnet key expiry
-     (the current reference-host node key expires **January 30, 2027**), which
-     would silently sever remote maintenance and VPS audit forwarding if left
-     unmigrated.
-   - Before **January 30, 2027**, migrate the Pi to a dedicated tagged server
-     identity with restricted tailnet ACLs (for example, `tag:pi-control-plane`
-     enrolled via a short-lived, single-use, pre-authorized auth key) so server
-     key expiry is managed explicitly as infrastructure rather than tied to a
-     human login session:
+     (the pre-Stage-A reference-host node key was set to expire January 30,
+     2027; the human owner completed Tailscale key-expiration remediation on
+     `home-agent-pi` during Stage A closeout on `2027-01-01`).
+   - On clean-media rebuilds (or when migrating further to a dedicated tagged
+     server identity with restricted tailnet ACLs such as
+     `tag:pi-control-plane`), enroll via a short-lived, single-use,
+     pre-authorized auth key so server key expiry is managed explicitly as
+     infrastructure rather than tied to a human login session:
 
      ```sh
      # Operator-executed only during authorized enrollment (never embed auth keys in scripts or Git):

@@ -133,7 +133,7 @@ flowchart TB
 | Component | Where | Role |
 |---|---|---|
 | **Raspberry Pi 5** (8 GB, 256 GB NVMe, Debian 13 ARM64, Docker Compose) | in the house | Household control plane. Owns L6/L7. |
-| **Home Assistant Container** | on the Pi *(not yet installed)* | Device and state substrate. Not an authorization boundary. |
+| **Home Assistant Container** | on the Pi *(Stage A standalone deployed & operating by the human owner under [ADR-0028](docs/decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md); Stage B control-plane integration not yet deployed)* | Device and state substrate. Not an authorization boundary. |
 | **Shared platform edge** | remote | Shared L1–L5 for the **remote path only**. |
 | **Keycloak** | external | Identity for users, services, and agents. Consumed, not run here. |
 | **OpenFGA** | topology unresolved | Policy decision point. **Never a request proxy.** |
@@ -538,23 +538,38 @@ decisions (including ADR-0020 and later proposals), consult
 
 ## What has not been implemented
 
-**Nothing is deployed or activated.** Code has landed; no process runs anywhere.
-Specifically absent, on purpose:
+**No Stage B platform runtime is deployed or activated.** Platform code has
+landed and is verified offline; no control-plane service, OpenFGA instance,
+runner sandbox, launcher, or Stage B credential runs anywhere. Separately,
+**Stage A standalone Home Assistant Container** (`2026.12.4`) with local
+Wyoming Whisper (`3.13.0`), Piper (`2.5.7`), built-in Conversation, and Voice
+PE is deployed and operating on `home-agent-pi` by the human owner under
+[ADR-0028](docs/decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md)
+(retrospectively confirmed by `@mikegtech` on `2027-01-01` strictly for those
+completed Stage A operator activities, granting zero additional live
+infrastructure authority; coding agents never run deployments). Guaranteed
+WAN-outage availability and offline cold-start qualification remain **UNVERIFIED
+and owner-deferred** from the immediate milestone (local speech processing,
+existing offline capabilities, and all fail-closed authorization and safety
+behavior remain preserved unchanged), and the `HA-O4` clean-media restore drill
+plus recurring NAS backup automation remain deferred until the UniFi NAS
+arrives.
 
 | Area | State |
 |---|---|
-| Home Assistant | **not installed.** No instance, no credential, no configuration. |
-| Services | `runner-control` carries the landed L4 orchestration behind ports, with **no endpoint served and no process started**; the remaining members are manifests and placeholders. |
-| Authorization | **No household model.** The shared coarse model is explicitly not adopted. |
+| Home Assistant | **Stage A standalone deployed & operating on `home-agent-pi`** by the human owner (`2026.12.4` + local Wyoming Whisper `3.13.0` / Piper `2.5.7` / built-in Conversation + Voice PE) using the inert descriptor in [`deploy/home-assistant/docker-compose.yml`](deploy/home-assistant/docker-compose.yml) ([ADR-0028](docs/decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md)); coding agents never execute live deployments. **No Stage B control-plane integration or `svc_platform_ha_read` credential** exists yet. Guaranteed WAN-outage availability and offline cold-start qualification are **UNVERIFIED and owner-deferred**; the `HA-O4` clean-media restore drill and NAS backup automation are deferred until UniFi NAS arrival. |
+| Services | Landed offline code exists for [`services/control-plane`](services/control-plane/) (NestJS/Fastify, governed garage-door & solar APIs, canonical household topology, offline OpenFGA `household-model.fga` `1.0.0` + port, JWS verifier/normalizer, typed outage-buffered audit sink, and isolated read-only Home Assistant WebSocket & Gridwise clients — fail-closed by default, zero live deployment) and [`services/runner-control`](services/runner-control/) (L4 orchestration behind ports, with **no endpoint served and no process started**); `services/workers/*` remain scaffolds. |
+| Authorization | **Offline household OpenFGA model (`household-model.fga` `1.0.0`), validator, contract-aligned `HouseholdAuthorizationPort`, and deterministic reference evaluator** have landed in [`services/control-plane/src/authorization/`](services/control-plane/src/authorization/README.md); **no live OpenFGA instance is deployed**, bounded offline authorization remains undecided ([U1](docs/architecture/unresolved-decisions.md#u1)), and the shared coarse model is explicitly not adopted. |
 | Safety policy | **No declaration format, no evaluator.** |
 | Runner substrate | Orchestration semantics are implemented, and the L5 image definitions are landed and inert ([`deploy/images/`](deploy/images/), digest-locked, referenced by no profile); **no published or activated image, no sandbox, no launcher, and no L9 physical enforcement.** |
-| Execution profiles | **Schema landed** ([`schemas/execution-profile/`](schemas/execution-profile/), generated from the Zod contract); **no profile instance exists**, and the image-lineage checker refuses one that references an image. |
+| Household agents & SDK | Landed offline code exists for [`agents/implementations/typescript/home-status`](agents/implementations/typescript/home-status/) and [`packages/agent-sdk`](packages/agent-sdk/) (verified over loopback HTTP against offline control-plane scenarios; zero live runtime deployment). |
+| Execution profiles | **Schema landed** ([`schemas/execution-profile/`](schemas/execution-profile/), generated from the Zod contract) and **read-only household Home Status profile definitions** ([`profiles/household/home-status/v1.0.0.json`](profiles/household/home-status/v1.0.0.json), [`profiles/household/home-status/v1.1.0.json`](profiles/household/home-status/v1.1.0.json)) are authored for offline verification; **no live runner-launched profile instance is activated**, and the image-lineage checker refuses unvalidated image references. |
 | Schemas | The L2 contract corpus is **generated and identity-ledger-guarded** under [`schemas/`](schemas/) — execution profile, run, run events, evidence, launch assertion, path policy, gate registry, verification packs. |
 | Knowledge bundles | **`platform/**` modules are authored** and `Validated` at `1.0.0` against their own human-reviewed bytes — see `knowledge/catalog.json` for which, and for exact status. Three coding set releases are human-reviewed and recorded in `knowledge/set-releases.json`; `household/**` families remain unreleased. Nothing is packaged and nothing is published — publication is unavailable while no governed Proof B producer exists, and a released set is not runtime-resolvable. |
-| Web application | Deliberately not scaffolded — depends on an open decision. |
-| Deployment | **The L5 image Dockerfiles and lineage lock are landed** — built and verified only through the governed CI path, published nowhere; **no Compose file, no proxy or tailnet configuration, no execution runtime selected.** |
-| Credentials | **None, anywhere.** |
-| Runtime dependencies | Only what the landed packages need. No service dependency is installed for a runtime that does not run. |
+| Web application | [`apps/web`](apps/web/) implements the **interactive local Home Status CLI** (`pnpm run demo:home-status`, driving `HomeStatusAgent` over real loopback HTTP against offline scenarios with zero live HA/cloud connections); **no browser UI or deployed web server exists**. |
+| Deployment | **Inert, digest-pinned descriptors have landed** for the L5 runner images ([`deploy/images/`](deploy/images/), built and verified only through the governed CI path, published nowhere), the Pi 5 host baseline ([`deploy/pi/`](deploy/pi/README.md)), and the Stage A Home Assistant Container descriptor ([`deploy/home-assistant/docker-compose.yml`](deploy/home-assistant/docker-compose.yml), version-controlled and inert in Git — executed only by the human owner on `home-agent-pi`, never by coding agents). **No Stage B control-plane Compose stack (`deploy/compose/`), Traefik proxy configuration, tailnet policy, or execution runtime is deployed or selected.** |
+| Credentials | **Zero secrets or live credentials in Git, and zero Stage B platform credentials anywhere.** Stage A owner credentials, TOTP secret, Voice PE ESPHome Noise key, and `age` private recovery key live strictly off-Git under human owner custody (1Password, secondary digital custody, and printed offline recovery sheet). |
+| Runtime dependencies | Only what the landed packages and offline control-plane/CLI implementations need (through the pnpm catalog). No Stage B database, OpenFGA server, or runner-launcher dependency is deployed. |
 | Governance state | Authoritative lifecycle, question resolution, and program-state answers live in [`governance/state.json`](governance/state.json), [`governance/STATE.md`](governance/STATE.md), and `node scripts/query-governance-state.mjs --json`. |
 
 ### Deliberately undecided
