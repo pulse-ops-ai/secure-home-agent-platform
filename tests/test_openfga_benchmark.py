@@ -463,28 +463,52 @@ def test_benchmark_runner_pins_immutable_arm64_digest_and_exact_o3_tuning() -> N
     assert '-p "0.0.0.0:' not in exec_lines
 
 
-def test_runner_refuses_production_pi_hostname_and_supports_offline_dry_run() -> None:
-    # Refuses home-agent-pi fail-closed without both explicit overrides
+def _make_stub(directory: Path, name: str, body: str) -> Path:
+    stub = directory / name
+    stub.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+    stub.chmod(0o755)
+    return stub
+
+
+def test_runner_refuses_production_pi_hostname_and_supports_offline_dry_run(
+    tmp_path: Path,
+) -> None:
+    sentinel_file = tmp_path / "docker_invoked"
+    stub_dir = tmp_path / "stubs"
+    stub_dir.mkdir()
+    _make_stub(
+        stub_dir,
+        "docker",
+        f'printf "called %s\\n" "$*" > "{sentinel_file}"\nexit 99',
+    )
+    stub_env = {**os.environ, "PATH": f"{stub_dir}:{os.environ.get('PATH', '')}"}
+
+    # 1. --test-hostname WITHOUT --dry-run MUST exit 2 and NEVER invoke docker
+    bypass_attempt = subprocess.run(
+        ["bash", str(BENCH_SCRIPT), "--test-hostname", "safe-host"],
+        env=stub_env,
+        capture_output=True,
+        text=True,
+    )
+    assert bypass_attempt.returncode == 2
+    assert "--test-hostname is only permitted together with --dry-run" in bypass_attempt.stderr
+    assert not sentinel_file.exists(), "docker must never be invoked on --test-hostname rejection"
+
+    # 2. --test-hostname home-agent-pi --dry-run exits 2, refused by guardrail
     refused = subprocess.run(
         ["bash", str(BENCH_SCRIPT), "--dry-run", "--test-hostname", "home-agent-pi"],
+        env=stub_env,
         capture_output=True,
         text=True,
     )
-    assert refused.returncode == 3
+    assert refused.returncode == 2
     assert "REFUSED" in refused.stderr
+    assert not sentinel_file.exists()
 
-    # Missing value after flag exits 2 cleanly instead of unbound variable crash
-    missing_val = subprocess.run(
-        ["bash", str(BENCH_SCRIPT), "--iterations"],
-        capture_output=True,
-        text=True,
-    )
-    assert missing_val.returncode == 2
-    assert "requires a value" in missing_val.stderr
-
-    # Dry-run succeeds offline on non-production host without invoking Docker
+    # 3. --test-hostname staging-arm64 --dry-run exits 0, prints dry-run preview
     dry = subprocess.run(
-        ["bash", str(BENCH_SCRIPT), "--dry-run", "--test-hostname", "disposable-arm64-bench"],
+        ["bash", str(BENCH_SCRIPT), "--dry-run", "--test-hostname", "staging-arm64"],
+        env=stub_env,
         capture_output=True,
         text=True,
     )
@@ -493,6 +517,69 @@ def test_runner_refuses_production_pi_hostname_and_supports_offline_dry_run() ->
     assert "OPENFGA_PLAYGROUND_ENABLED=false" in dry.stdout
     assert "--cpus=0.5 --memory=256m" in dry.stdout
     assert dry.stdout.count("--user ") == 2
+    assert not sentinel_file.exists()
+
+    # Missing value after flag exits 2 cleanly instead of unbound variable crash
+    missing_val = subprocess.run(
+        ["bash", str(BENCH_SCRIPT), "--iterations"],
+        env=stub_env,
+        capture_output=True,
+        text=True,
+    )
+    assert missing_val.returncode == 2
+    assert "requires a value" in missing_val.stderr
+    assert not sentinel_file.exists()
+
+
+def test_runner_fails_closed_on_missing_or_production_real_hostname(tmp_path: Path) -> None:
+    # 4. Failing/empty hostname + uname detection WITHOUT --dry-run -> exit 2, never calls docker
+    fail_stubs = tmp_path / "fail_host_stubs"
+    fail_stubs.mkdir()
+    sentinel_fail = tmp_path / "docker_called_fail_host"
+    _make_stub(fail_stubs, "hostname", "exit 1")
+    _make_stub(fail_stubs, "uname", "exit 1")
+    _make_stub(
+        fail_stubs,
+        "docker",
+        f'printf "called %s\\n" "$*" > "{sentinel_fail}"\nexit 99',
+    )
+    fail_env = {**os.environ, "PATH": f"{fail_stubs}:{os.environ.get('PATH', '')}"}
+    fail_env.pop("ALLOW_PRODUCTION_PI_BENCHMARK", None)
+
+    missing_host = subprocess.run(
+        ["bash", str(BENCH_SCRIPT)],
+        env=fail_env,
+        capture_output=True,
+        text=True,
+    )
+    assert missing_host.returncode == 2
+    assert "unable to determine host identity reliably" in missing_host.stderr
+    assert not sentinel_fail.exists(), "docker must never run when host identity cannot be probed"
+
+    # 5. Simulated real hostname returning home-agent-pi or home-agent-pi.local WITHOUT --dry-run
+    for simulated_host in ("home-agent-pi", "home-agent-pi.local"):
+        prod_stubs = tmp_path / f"prod_stubs_{simulated_host}"
+        prod_stubs.mkdir()
+        sentinel_prod = tmp_path / f"docker_called_{simulated_host}"
+        _make_stub(prod_stubs, "hostname", f'echo "{simulated_host}"')
+        _make_stub(
+            prod_stubs,
+            "docker",
+            f'printf "called %s\\n" "$*" > "{sentinel_prod}"\nexit 99',
+        )
+        prod_env = {**os.environ, "PATH": f"{prod_stubs}:{os.environ.get('PATH', '')}"}
+        prod_env.pop("ALLOW_PRODUCTION_PI_BENCHMARK", None)
+
+        blocked = subprocess.run(
+            ["bash", str(BENCH_SCRIPT)],
+            env=prod_env,
+            capture_output=True,
+            text=True,
+        )
+        assert blocked.returncode == 2, f"expected exit 2 for {simulated_host}: {blocked.stderr}"
+        assert "REFUSED" in blocked.stderr
+        assert simulated_host in blocked.stderr
+        assert not sentinel_prod.exists(), f"docker must never run on {simulated_host}"
 
 
 def test_benchmark_package_has_no_private_identifiers_or_adv_g46_claims() -> None:

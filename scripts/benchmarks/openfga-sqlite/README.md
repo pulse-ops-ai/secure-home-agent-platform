@@ -10,11 +10,17 @@ tuning and Pi 5 resource ceilings (`0.5` CPU / `256 MiB` RAM).
 > **WARNING — DISPOSABLE / STAGING HARDWARE OR QEMU EMULATION ONLY**
 >
 > **NEVER** execute this benchmark on a live production `home-agent-pi` without
-> explicit human operator authorization. The runner script fails closed if the
-> local hostname matches `home-agent-pi` unless explicit operator override flags
-> are supplied, never touches `/var/lib/secure-home` or `/run/secure-home`,
-> publishes strictly to `127.0.0.1`, and destroys its disposable container and
-> temporary SQLite volume unconditionally on exit.
+> explicit human operator authorization. The runner script inspects actual host
+> identity across `hostname -s`, `hostname`, `uname -n`, and `/etc/hostname` (as
+> defense-in-depth), fails closed (`exit 2`) if host identity cannot be
+> determined reliably, and refuses execution (`exit 2`) if **any** detected
+> hostname token matches `home-agent-pi` or `home-agent-pi.*` unless **both**
+> `ALLOW_PRODUCTION_PI_BENCHMARK=YES` and `--allow-production-host` are
+> explicitly set. The `--test-hostname` flag is strictly restricted to
+> `--dry-run` preview mode (exits `2` without running Docker if used without
+> `--dry-run`). The runner never touches `/var/lib/secure-home` or
+> `/run/secure-home`, publishes strictly to `127.0.0.1`, and destroys its
+> disposable container and temporary SQLite volume unconditionally on exit.
 >
 > Consult [`governance/STATE.md`](../../../governance/STATE.md) for current
 > decision lifecycle state.

@@ -47,7 +47,7 @@ P99_THRESHOLD_MS=50
 OUTPUT_DIR=""
 DRY_RUN=0
 ALLOW_PROD_HOST=0
-CONFIRM_DISPOSABLE=0
+TEST_HOSTNAME_SET=0
 TEST_HOSTNAME_OVERRIDE=""
 
 usage() {
@@ -67,10 +67,10 @@ Options:
   --port PORT                       Loopback host port bound to 127.0.0.1 (default: 18080)
   --p99-threshold-ms MS             Aggregate Check p99 threshold in ms (default: 50)
   --output-dir DIR                  Directory for JSON and Markdown summary reports
-  --i-understand-this-is-production-pi
-                                    Required (paired with --confirm-disposable-run) ONLY if a human
-                                    operator explicitly authorizes running on a host named home-agent-pi
-  --confirm-disposable-run          Explicit secondary confirmation paired with the production override
+  --allow-production-host           Required (paired with ALLOW_PRODUCTION_PI_BENCHMARK=YES) ONLY if a human
+                                    operator explicitly authorizes running on a host matching home-agent-pi
+  --test-hostname HOST              Simulated hostname for offline guardrail verification; strictly permitted
+                                    ONLY together with --dry-run (rejected with exit 2 otherwise)
   -h, --help                        Show this help text
 EOF
 }
@@ -85,25 +85,82 @@ while [ $# -gt 0 ]; do
     --port) [ $# -ge 2 ] || { echo "ERROR: $1 requires a value" >&2; usage >&2; exit 2; }; HOST_PORT="$2"; shift 2 ;;
     --p99-threshold-ms) [ $# -ge 2 ] || { echo "ERROR: $1 requires a value" >&2; usage >&2; exit 2; }; P99_THRESHOLD_MS="$2"; shift 2 ;;
     --output-dir) [ $# -ge 2 ] || { echo "ERROR: $1 requires a value" >&2; usage >&2; exit 2; }; OUTPUT_DIR="$2"; shift 2 ;;
-    --i-understand-this-is-production-pi) ALLOW_PROD_HOST=1; shift ;;
-    --confirm-disposable-run) CONFIRM_DISPOSABLE=1; shift ;;
-    --test-hostname) [ $# -ge 2 ] || { echo "ERROR: $1 requires a value" >&2; usage >&2; exit 2; }; TEST_HOSTNAME_OVERRIDE="$2"; shift 2 ;;
+    --allow-production-host) ALLOW_PROD_HOST=1; shift ;;
+    --test-hostname) [ $# -ge 2 ] || { echo "ERROR: $1 requires a value" >&2; usage >&2; exit 2; }; TEST_HOSTNAME_SET=1; TEST_HOSTNAME_OVERRIDE="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
-CURRENT_HOST="${TEST_HOSTNAME_OVERRIDE:-$(hostname -s 2>/dev/null || echo unknown)}"
-CURRENT_HOST_LOWER="$(printf '%s' "${CURRENT_HOST}" | tr '[:upper:]' '[:lower:]')"
-if [ "${CURRENT_HOST_LOWER}" = "home-agent-pi" ]; then
-  if [ "${ALLOW_PROD_HOST}" -ne 1 ] || [ "${CONFIRM_DISPOSABLE}" -ne 1 ]; then
-    echo "REFUSED: local hostname is '${CURRENT_HOST}' (production Pi guardrail)." >&2
-    echo "This benchmark is intended ONLY for disposable/staging ARM64 hardware or QEMU emulation." >&2
-    echo "If a human operator explicitly authorizes a disposable run on this host, pass BOTH:" >&2
-    echo "  --i-understand-this-is-production-pi --confirm-disposable-run" >&2
-    exit 3
+if [ "${TEST_HOSTNAME_SET}" -eq 1 ]; then
+  if [ "${DRY_RUN}" -ne 1 ]; then
+    echo "ERROR: --test-hostname is only permitted together with --dry-run (production-host guardrail cannot be overridden for execution)." >&2
+    exit 2
+  fi
+  if [ -z "${TEST_HOSTNAME_OVERRIDE}" ]; then
+    echo "ERROR: --test-hostname requires a non-empty hostname value." >&2
+    exit 2
   fi
 fi
+
+normalize_hostname_token() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+is_prod_pi_hostname() {
+  local token
+  token="$(normalize_hostname_token "$1")"
+  [ -n "${token}" ] || return 1
+  case "${token}" in
+    home-agent-pi|home-agent-pi.*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+enforce_production_host_guardrail() {
+  local tokens=()
+  local h_short="" h_full="" u_node="" etc_host=""
+
+  if [ "${DRY_RUN}" -eq 1 ] && [ "${TEST_HOSTNAME_SET}" -eq 1 ]; then
+    tokens+=("${TEST_HOSTNAME_OVERRIDE}")
+  else
+    h_short="$(normalize_hostname_token "$(hostname -s 2>/dev/null || true)")"
+    h_full="$(normalize_hostname_token "$(hostname 2>/dev/null || true)")"
+    u_node="$(normalize_hostname_token "$(uname -n 2>/dev/null || true)")"
+
+    # Fail closed if BOTH hostname and uname -n fail or return empty.
+    # /etc/hostname is inspected strictly as an additional defense-in-depth
+    # production-host signal, never as a fallback that masks broken host probes.
+    if [ -z "${h_short}" ] && [ -z "${h_full}" ] && [ -z "${u_node}" ]; then
+      echo "ERROR: unable to determine host identity reliably; refusing to run benchmark." >&2
+      exit 2
+    fi
+
+    [ -n "${h_short}" ] && tokens+=("${h_short}")
+    [ -n "${h_full}" ] && tokens+=("${h_full}")
+    [ -n "${u_node}" ] && tokens+=("${u_node}")
+
+    if [ -r /etc/hostname ]; then
+      etc_host="$(normalize_hostname_token "$(cat /etc/hostname 2>/dev/null || true)")"
+      [ -n "${etc_host}" ] && tokens+=("${etc_host}")
+    fi
+  fi
+
+  local tok
+  for tok in "${tokens[@]}"; do
+    if is_prod_pi_hostname "${tok}"; then
+      if [ "${ALLOW_PROD_HOST}" -ne 1 ] || [ "${ALLOW_PRODUCTION_PI_BENCHMARK:-}" != "YES" ]; then
+        echo "REFUSED: detected production Pi hostname '${tok}' (production-host guardrail)." >&2
+        echo "This benchmark is intended ONLY for disposable/staging ARM64 hardware or QEMU emulation." >&2
+        echo "If a human operator explicitly authorizes a disposable run on this host, set BOTH:" >&2
+        echo "  ALLOW_PRODUCTION_PI_BENCHMARK=YES and --allow-production-host" >&2
+        exit 2
+      fi
+    fi
+  done
+}
+
+enforce_production_host_guardrail
 
 if [ ! -f "${MODEL_PATH}" ]; then
   echo "ERROR: canonical household model not found at ${MODEL_PATH}" >&2
