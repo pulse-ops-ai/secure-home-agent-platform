@@ -35,6 +35,7 @@ Generated from `governance/state.json`. Do not edit by hand.
 | ADR-0027 | Proposed | — | U2 |
 | ADR-0028 | Accepted | 2026-12-31 | — |
 | ADR-0029 | Proposed | — | U3 |
+| ADR-0030 | Proposed | — | — |
 
 ## Questions
 
@@ -93,5 +94,5 @@ D6.4 records issue #19 saying L5 is next and L7 waits on L5, with #53/#55 open, 
 | generated-region | 2 |
 | stable-pointer | 72 |
 | historical-record | 66 |
-| retained-semantic-prose | 70 |
+| retained-semantic-prose | 71 |
 | not-a-governance-consumer | 22 |
