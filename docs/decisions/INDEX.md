@@ -50,6 +50,7 @@ not the historical acceptance records below.
 | ADR-0026 | Proposed | — | U8 |
 | ADR-0027 | Proposed | — | U2 |
 | ADR-0028 | Accepted | 2026-12-31 | — |
+| ADR-0029 | Proposed | — | U3 |
 | ADR-0030 | Proposed | — | — |
 <!-- governance:end decision-lifecycle -->
 
@@ -171,6 +172,9 @@ proposes the Home Assistant credential strategy for
 Pi OpenFGA topology for [U8](../architecture/unresolved-decisions.md#u8),
 [ADR-0027](ADR-0027-select-agent-run-workload-identity.md) proposes run-scoped
 agent workload identity for [U2](../architecture/unresolved-decisions.md#u2),
+[ADR-0029](ADR-0029-select-l6-internal-identity-envelope-issuer.md) proposes
+the `services/control-plane` L6 internal identity-envelope issuer for
+[U3](../architecture/unresolved-decisions.md#u3),
 and [ADR-0030](ADR-0030-household-voice-entry-and-shared-device-authority.md)
 proposes household voice entry and shared-device authority via Home Assistant
 `ConversationEntity`, scoped per-satellite `service` principals, bridge
@@ -680,6 +684,7 @@ GATE-U4 was not satisfied, and PR #113 remains frozen and untouched.
 | an agent implementation or adapter | ADR-0003, ADR-0004, ADR-0006, ADR-0011, **ADR-0013** |
 | the runner substrate or a runner image | ADR-0003, ADR-0005, ADR-0011 |
 | authorization, identity, or the envelope | ADR-0004, ADR-0008 |
+| L6 internal identity-envelope issuance, signing, replay, or L7 verification | ADR-0004, ADR-0008, [ADR-0029](ADR-0029-select-l6-internal-identity-envelope-issuer.md) (`Proposed` — decides nothing yet) |
 | safety policy or device actuation | ADR-0005, ADR-0008, ADR-0009 |
 | availability, offline, or failure behaviour | ADR-0002, ADR-0007, ADR-0009 |
 | a knowledge bundle | ADR-0010 |

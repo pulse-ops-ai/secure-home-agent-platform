@@ -657,6 +657,16 @@
       }
     },
     {
+      "id": "ADR-0029",
+      "path": "docs/decisions/ADR-0029-select-l6-internal-identity-envelope-issuer.md",
+      "title": "Select the L6 internal identity-envelope issuer",
+      "lifecycle": "Proposed",
+      "proposedOn": "2027-01-02",
+      "resolves": ["U3"],
+      "supersedes": [],
+      "acceptance": null
+    },
+    {
       "id": "ADR-0030",
       "path": "docs/decisions/ADR-0030-household-voice-entry-and-shared-device-authority.md",
       "title": "Household Voice Entry and Shared Device Authority",
