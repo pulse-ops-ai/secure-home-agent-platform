@@ -14,6 +14,8 @@ from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from .const import (
     CONF_ALLOWED_SATELLITE_IDS,
     CONF_BRIDGE_URL,
+    CONF_EXPECTED_TOKEN_GID,
+    CONF_EXPECTED_TOKEN_UID,
     CONF_TIMEOUT_SECONDS,
     CONF_TOKEN_FILE_PATH,
     DEFAULT_BRIDGE_URL,
@@ -29,6 +31,7 @@ from .core import (
     InvalidConfigError,
     parse_allowed_satellite_ids,
     validate_bridge_url,
+    validate_posix_id,
     validate_timeout_seconds,
     validate_token_file_path,
 )
@@ -54,6 +57,14 @@ def _build_user_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
                 CONF_TIMEOUT_SECONDS,
                 default=values.get(CONF_TIMEOUT_SECONDS, DEFAULT_TIMEOUT_SECONDS),
             ): vol.Coerce(float),
+            vol.Optional(
+                CONF_EXPECTED_TOKEN_UID,
+                default=values.get(CONF_EXPECTED_TOKEN_UID, ""),
+            ): str,
+            vol.Optional(
+                CONF_EXPECTED_TOKEN_GID,
+                default=values.get(CONF_EXPECTED_TOKEN_GID, ""),
+            ): str,
         }
     )
 
@@ -102,6 +113,30 @@ class SecureHomeAssistConfigFlow(ConfigFlow, domain=DOMAIN):
             except InvalidConfigError:
                 errors[CONF_TIMEOUT_SECONDS] = "invalid_timeout"
 
+            explicit_uid: int | None = None
+            raw_uid = user_input.get(CONF_EXPECTED_TOKEN_UID)
+            if raw_uid is not None and not (isinstance(raw_uid, str) and not raw_uid.strip()):
+                try:
+                    explicit_uid = validate_posix_id(
+                        raw_uid,
+                        field_name="expected_token_uid",
+                        default=-1,
+                    )
+                except InvalidConfigError:
+                    errors[CONF_EXPECTED_TOKEN_UID] = "invalid_expected_token_uid"
+
+            explicit_gid: int | None = None
+            raw_gid = user_input.get(CONF_EXPECTED_TOKEN_GID)
+            if raw_gid is not None and not (isinstance(raw_gid, str) and not raw_gid.strip()):
+                try:
+                    explicit_gid = validate_posix_id(
+                        raw_gid,
+                        field_name="expected_token_gid",
+                        default=-1,
+                    )
+                except InvalidConfigError:
+                    errors[CONF_EXPECTED_TOKEN_GID] = "invalid_expected_token_gid"
+
             if any(str(key).lower() in FORBIDDEN_CONFIG_KEYS for key in user_input):
                 errors["base"] = "secret_key_forbidden"
 
@@ -112,6 +147,10 @@ class SecureHomeAssistConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_ALLOWED_SATELLITE_IDS: list(normalized_sats),
                     CONF_TIMEOUT_SECONDS: normalized_timeout,
                 }
+                if explicit_uid is not None:
+                    entry_data[CONF_EXPECTED_TOKEN_UID] = explicit_uid
+                if explicit_gid is not None:
+                    entry_data[CONF_EXPECTED_TOKEN_GID] = explicit_gid
                 BridgeClientConfig.from_mapping(entry_data)
                 await self.async_set_unique_id(DOMAIN)
                 self._abort_if_unique_id_configured()

@@ -57,6 +57,7 @@ FORBIDDEN_IDENTITY_HEADERS: frozenset[str] = frozenset(
 )
 WYOMING_VERSION = "1.5.4"
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_WS_HANDSHAKE_BYTES = 16384
 
 
 # ---------------------------------------------------------------------------
@@ -313,19 +314,28 @@ def run_bridge_fixture_server(
 
             utterance_text = str(parsed.get("utterance", "")).lower()
             if "garage" in utterance_text:
-                spoken = "The garage door is closed."
+                spoken = "Yes, the Disposable Garage Door is closed."
                 outcome = "fresh_closed"
+                confirmed_closed = True
             else:
-                spoken = "Secure Home can currently report garage door status only."
-                outcome = "unsupported_intent"
+                spoken = "I can only check read-only garage door status and solar generation."
+                outcome = "refused_ungranted"
+                confirmed_closed = False
 
+            corr_id = (
+                lowered_headers.get("x-correlation-id", "") or f"corr-e2e-{secrets.token_hex(4)}"
+            )
             self._send_json(
                 200,
                 {
                     "conversationId": str(parsed.get("conversationId", "")),
-                    "spokenText": spoken,
+                    "correlationId": corr_id,
+                    "requestId": f"req-e2e-{secrets.token_hex(4)}",
+                    "authenticated": True,
                     "outcomeKind": outcome,
-                    "correlationId": lowered_headers.get("x-correlation-id", ""),
+                    "confirmedClosed": confirmed_closed,
+                    "spokenText": spoken,
+                    "warnings": [],
                     "tts": {
                         "status": "skipped",
                         "protocol": "wyoming-piper",
@@ -353,6 +363,7 @@ class SimpleLoopbackWebSocket:
     def __init__(self, host: str, port: int, path: str, timeout: float = 15.0) -> None:
         self._sock = socket.create_connection((host, port), timeout=timeout)
         self._sock.settimeout(timeout)
+        self._read_buf = bytearray()
         ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
         handshake = (
             f"GET {path} HTTP/1.1\r\n"
@@ -365,21 +376,41 @@ class SimpleLoopbackWebSocket:
         self._sock.sendall(handshake.encode("ascii"))
         response = bytearray()
         while b"\r\n\r\n" not in response:
-            chunk = self._sock.recv(1024)
+            if len(response) >= MAX_WS_HANDSHAKE_BYTES:
+                self._sock.close()
+                raise RuntimeError("WebSocket handshake headers exceeded maximum size")
+            chunk = self._sock.recv(min(1024, MAX_WS_HANDSHAKE_BYTES - len(response)))
             if not chunk:
+                self._sock.close()
                 raise RuntimeError("WebSocket handshake closed unexpectedly")
             response.extend(chunk)
-        header_text = response.split(b"\r\n\r\n", 1)[0].decode("ascii", errors="replace")
+        sep_idx = response.index(b"\r\n\r\n")
+        header_text = response[:sep_idx].decode("ascii", errors="replace")
+        remainder = response[sep_idx + 4 :]
+        if remainder:
+            self._read_buf.extend(remainder)
         if " 101 " not in header_text.splitlines()[0]:
+            self._sock.close()
             raise RuntimeError(f"WebSocket handshake failed: {header_text.splitlines()[0]}")
         expected_accept = base64.b64encode(
             hashlib.sha1((ws_key + WS_MAGIC_GUID).encode("ascii"), usedforsecurity=False).digest()
         ).decode("ascii")
         if expected_accept not in header_text:
+            self._sock.close()
             raise RuntimeError("WebSocket handshake Sec-WebSocket-Accept mismatch")
 
     def close(self) -> None:
         self._sock.close()
+
+    def _read_exact(self, count: int) -> bytes:
+        while len(self._read_buf) < count:
+            chunk = self._sock.recv(max(4096, count - len(self._read_buf)))
+            if not chunk:
+                raise EOFError(f"Unexpected EOF after {len(self._read_buf)} of {count} bytes")
+            self._read_buf.extend(chunk)
+        out = bytes(self._read_buf[:count])
+        del self._read_buf[:count]
+        return out
 
     def send_json(self, payload: dict[str, Any]) -> None:
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -400,16 +431,16 @@ class SimpleLoopbackWebSocket:
 
     def recv_json(self) -> dict[str, Any]:
         while True:
-            head = _read_exact(self._sock, 2)
+            head = self._read_exact(2)
             opcode = head[0] & 0x0F
             masked = bool(head[1] & 0x80)
             length = head[1] & 0x7F
             if length == 126:
-                length = struct.unpack("!H", _read_exact(self._sock, 2))[0]
+                length = struct.unpack("!H", self._read_exact(2))[0]
             elif length == 127:
-                length = struct.unpack("!Q", _read_exact(self._sock, 8))[0]
-            mask = _read_exact(self._sock, 4) if masked else b""
-            payload = _read_exact(self._sock, length)
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if masked else b""
+            payload = self._read_exact(length)
             if masked:
                 payload = bytes(b ^ mask[idx % 4] for idx, b in enumerate(payload))
             if opcode == 0x9:  # ping -> pong

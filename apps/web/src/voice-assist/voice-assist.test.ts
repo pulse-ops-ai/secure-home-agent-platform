@@ -676,9 +676,11 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
     expect(syntheticTransport.getCallCount()).toBe(1)
   })
 
-  it('completes real cross-language Python core.py -> Node VoiceAssistHttpServer loopback wire turns without duplicate TTS', async () => {
-    const validSessionCred = `sat-wire-${randomBytes(16).toString('hex')}`
-    const revokedSessionCred = `sat-revoked-${randomBytes(16).toString('hex')}`
+  it('completes real cross-language Python core.py -> Node VoiceAssistHttpServer loopback wire turns for an authenticated human HA session without duplicate TTS', async () => {
+    // Explicitly represents an authenticated human HA UI/mobile session backed by
+    // a verified human session credential — NOT an unattributed shared Voice PE satellite.
+    const validHumanSessionCred = `human-session-${randomBytes(16).toString('hex')}`
+    const revokedHumanSessionCred = `human-revoked-${randomBytes(16).toString('hex')}`
     const cpCred = `cp-wire-${randomBytes(16).toString('hex')}`
     const auditEvents: VoiceAssistAuditEvent[] = []
 
@@ -720,7 +722,7 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
       doorCatalog: SINGLE_DOOR,
       transport: syntheticTransport,
       sessionResolver: ({ bearerCredential }) =>
-        bearerCredential === validSessionCred
+        bearerCredential === validHumanSessionCred
           ? {
               authenticated: true,
               delegatedActorSub: 'user:homeowner',
@@ -743,17 +745,17 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
     const credPath = join(workDir, 'ha_voice_bridge_credential')
 
     try {
-      writeFileSync(credPath, `${validSessionCred}\n`, { encoding: 'utf8', mode: 0o600 })
+      writeFileSync(credPath, `${validHumanSessionCred}\n`, { encoding: 'utf8', mode: 0o600 })
       chmodSync(credPath, 0o400)
 
       const pythonDriver = [
-        'import importlib.util, json, os, sys, types',
+        'import importlib.util, json, sys, types',
         'from pathlib import Path',
         'comp_dir = Path(sys.argv[1])',
         'bridge_url = sys.argv[2]',
         'cred_path = Path(sys.argv[3])',
         'revoked_val = sys.argv[4]',
-        'pkg_name = "_xlang_ha_pkg"',
+        'pkg_name = "_xlang_ha_human_pkg"',
         'pkg = types.ModuleType(pkg_name)',
         'pkg.__path__ = [str(comp_dir)]',
         'sys.modules[pkg_name] = pkg',
@@ -769,17 +771,17 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
         'client = core.SecureHomeBridgeClient(core.BridgeClientConfig(',
         '    bridge_url=bridge_url,',
         '    token_file_path=str(cred_path),',
-        '    allowed_satellite_ids=("assist_satellite.kitchen_voice_pe",),',
+        '    allowed_satellite_ids=("assist_satellite.owner_mobile_session",),',
         '    timeout_seconds=5.0,',
         '))',
         'r1 = client.send_turn(core.ConversationTurnInput(',
         '    utterance="Hey Jarvis, is my garage closed?",',
         '    language="en_US",',
-        '    conversation_id="conv-xlang-001",',
-        '    satellite_id="assist_satellite.kitchen_voice_pe",',
-        '    device_id="voice-pe-kitchen",',
-        '    ha_context_user_id=None,',
-        '    correlation_id="corr-xlang-001",',
+        '    conversation_id="conv-xlang-human-001",',
+        '    satellite_id="assist_satellite.owner_mobile_session",',
+        '    device_id="ha-mobile-owner",',
+        '    ha_context_user_id="ha-user-owner-01",',
+        '    correlation_id="corr-xlang-human-001",',
         '))',
         'cred_path.chmod(0o600)',
         'cred_path.write_text(revoked_val + "\\n", encoding="utf-8")',
@@ -787,18 +789,18 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
         'r2 = client.send_turn(core.ConversationTurnInput(',
         '    utterance="Is my garage closed?",',
         '    language="en",',
-        '    conversation_id="conv-xlang-002",',
-        '    satellite_id="assist_satellite.kitchen_voice_pe",',
-        '    ha_context_user_id=None,',
-        '    correlation_id="corr-xlang-002",',
+        '    conversation_id="conv-xlang-human-002",',
+        '    satellite_id="assist_satellite.owner_mobile_session",',
+        '    ha_context_user_id="ha-user-owner-01",',
+        '    correlation_id="corr-xlang-human-002",',
         '))',
         'r3 = client.send_turn(core.ConversationTurnInput(',
         '    utterance="Is my garage closed?",',
         '    language="en",',
-        '    conversation_id="conv-xlang-003",',
+        '    conversation_id="conv-xlang-human-003",',
         '    satellite_id="assist_satellite.unrecognized_pe",',
-        '    ha_context_user_id=None,',
-        '    correlation_id="corr-xlang-003",',
+        '    ha_context_user_id="ha-user-owner-01",',
+        '    correlation_id="corr-xlang-human-003",',
         '))',
         'print(json.dumps({',
         '    "okTurn": {',
@@ -808,6 +810,7 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
         '        "reasonCode": r1.reason_code,',
         '        "bridgeOutcome": r1.bridge_outcome,',
         '        "provenance": r1.provenance.classification,',
+        '        "haContextUserIdPresent": r1.provenance.ha_context_user_id_present,',
         '        "assertsHuman": r1.provenance.asserts_authenticated_human,',
         '    },',
         '    "revokedTurn": {',
@@ -827,7 +830,14 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
       const stdout = await new Promise<string>((resolvePromise, rejectPromise) => {
         execFile(
           'python3',
-          ['-c', pythonDriver, componentDir, assist.conversationUrl, credPath, revokedSessionCred],
+          [
+            '-c',
+            pythonDriver,
+            componentDir,
+            assist.conversationUrl,
+            credPath,
+            revokedHumanSessionCred,
+          ],
           { encoding: 'utf8', timeout: 15_000 },
           (error, out, errText) => {
             if (error !== null) {
@@ -839,7 +849,7 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
         )
       })
 
-      interface PythonWireOutput {
+      interface PythonHumanWireOutput {
         readonly okTurn: {
           readonly ok: boolean
           readonly statusCode: number | null
@@ -847,6 +857,7 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
           readonly reasonCode: string
           readonly bridgeOutcome: string | null
           readonly provenance: string
+          readonly haContextUserIdPresent: boolean
           readonly assertsHuman: boolean
         }
         readonly revokedTurn: {
@@ -862,22 +873,23 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
         }
       }
 
-      const parsed = JSON.parse(stdout) as PythonWireOutput
+      const parsed = JSON.parse(stdout) as PythonHumanWireOutput
       expect(parsed.okTurn).toEqual({
         ok: true,
         statusCode: 200,
         spokenText: 'Yes, the Main Garage Door is closed.',
         reasonCode: 'ok',
         bridgeOutcome: 'fresh_closed',
-        provenance: 'shared_voice_satellite',
+        provenance: 'ha_user_context_unverified',
+        haContextUserIdPresent: true,
         assertsHuman: false,
       })
 
       expect(parsed.revokedTurn.ok).toBe(false)
       expect(parsed.revokedTurn.statusCode).toBe(401)
       expect(parsed.revokedTurn.reasonCode).toBe('http_401_unauthorized')
-      expect(parsed.revokedTurn.spokenText).not.toContain(validSessionCred)
-      expect(parsed.revokedTurn.spokenText).not.toContain(revokedSessionCred)
+      expect(parsed.revokedTurn.spokenText).not.toContain(validHumanSessionCred)
+      expect(parsed.revokedTurn.spokenText).not.toContain(revokedHumanSessionCred)
 
       expect(parsed.disallowedSatTurn).toEqual({
         ok: false,
@@ -889,14 +901,145 @@ describe('VoiceAssistBridge & VoiceAssistHttpServer over real loopback HTTP', ()
       // failed closed inside Python before touching the network!
       expect(auditEvents).toHaveLength(2)
       expect(auditEvents[0]?.eventType).toBe('voice_assist.conversation.completed')
-      expect(auditEvents[0]?.correlationId).toBe('corr-xlang-001')
-      expect(auditEvents[0]?.satelliteId).toBe('assist_satellite.kitchen_voice_pe')
+      expect(auditEvents[0]?.correlationId).toBe('corr-xlang-human-001')
+      expect(auditEvents[0]?.satelliteId).toBe('assist_satellite.owner_mobile_session')
       expect(auditEvents[0]?.ttsStatus).toBe('skipped')
       expect(auditEvents[0]?.ttsAudioBytes).toBe(0)
       expect(auditEvents[1]?.eventType).toBe('voice_assist.authn.failed')
-      expect(auditEvents[1]?.correlationId).toBe('corr-xlang-002')
+      expect(auditEvents[1]?.correlationId).toBe('corr-xlang-human-002')
       expect(auditEvents[1]?.reasonCode).toBe('invalid_credential')
       expect(syntheticTransport.getCallCount()).toBe(1)
+    } finally {
+      rmSync(workDir, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed honestly for an unattributed shared Voice PE satellite (ha_context_user_id=None) without fabricating a human actor', async () => {
+    // Under current landed contracts, an unattributed shared voice satellite
+    // (`context.user_id = None`) carries NO verified human principal and MUST NOT
+    // be silently mapped to `user:homeowner`. Authorized & revoked shared-satellite
+    // read grants await owner approval of the separate Proposed ADR-0030 shared-device
+    // authority model.
+    const unattributedSatelliteCred = `shared-sat-unattributed-${randomBytes(16).toString('hex')}`
+    const auditEvents: VoiceAssistAuditEvent[] = []
+
+    const syntheticTransport = createSyntheticAgentSdkTransport(() =>
+      createSyntheticJsonResponse(500, { error: 'must_never_be_called' }),
+    )
+
+    const assist = await startVoiceAssistHttpServer({
+      controlPlaneBaseUrl: 'http://127.0.0.1:49999',
+      doorCatalog: SINGLE_DOOR,
+      transport: syntheticTransport,
+      sessionResolver: () => ({
+        authenticated: false,
+        reasonCode: 'unverified_voice_session',
+      }),
+      onAuditEvent: (event) => auditEvents.push(event),
+    })
+    assistServers.push(assist)
+
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')
+    const componentDir = join(
+      repoRoot,
+      'integrations',
+      'home-assistant',
+      'custom_components',
+      'secure_home_assist',
+    )
+    const workDir = mkdtempSync(join(tmpdir(), 'secure-home-ha-sat-failclosed-'))
+    const credPath = join(workDir, 'ha_voice_bridge_credential')
+
+    try {
+      writeFileSync(credPath, `${unattributedSatelliteCred}\n`, { encoding: 'utf8', mode: 0o600 })
+      chmodSync(credPath, 0o400)
+
+      const pythonDriver = [
+        'import importlib.util, json, sys, types',
+        'from pathlib import Path',
+        'comp_dir = Path(sys.argv[1])',
+        'bridge_url = sys.argv[2]',
+        'cred_path = Path(sys.argv[3])',
+        'pkg_name = "_xlang_ha_sat_pkg"',
+        'pkg = types.ModuleType(pkg_name)',
+        'pkg.__path__ = [str(comp_dir)]',
+        'sys.modules[pkg_name] = pkg',
+        'def load_mod(name):',
+        '    full = f"{pkg_name}.{name}"',
+        '    spec = importlib.util.spec_from_file_location(full, comp_dir / f"{name}.py")',
+        '    mod = importlib.util.module_from_spec(spec)',
+        '    sys.modules[full] = mod',
+        '    spec.loader.exec_module(mod)',
+        '    return mod',
+        'load_mod("const")',
+        'core = load_mod("core")',
+        'client = core.SecureHomeBridgeClient(core.BridgeClientConfig(',
+        '    bridge_url=bridge_url,',
+        '    token_file_path=str(cred_path),',
+        '    allowed_satellite_ids=("assist_satellite.kitchen_voice_pe",),',
+        '    timeout_seconds=5.0,',
+        '))',
+        'res = client.send_turn(core.ConversationTurnInput(',
+        '    utterance="Hey Jarvis, is my garage closed?",',
+        '    language="en",',
+        '    conversation_id="conv-xlang-sat-001",',
+        '    satellite_id="assist_satellite.kitchen_voice_pe",',
+        '    device_id="voice-pe-kitchen",',
+        '    ha_context_user_id=None,',
+        '    correlation_id="corr-xlang-sat-001",',
+        '))',
+        'print(json.dumps({',
+        '    "ok": res.ok,',
+        '    "statusCode": res.status_code,',
+        '    "reasonCode": res.reason_code,',
+        '    "spokenText": res.spoken_text,',
+        '    "provenance": res.provenance.classification,',
+        '    "haContextUserIdPresent": res.provenance.ha_context_user_id_present,',
+        '    "assertsHuman": res.provenance.asserts_authenticated_human,',
+        '}))',
+      ].join('\n')
+
+      const stdout = await new Promise<string>((resolvePromise, rejectPromise) => {
+        execFile(
+          'python3',
+          ['-c', pythonDriver, componentDir, assist.conversationUrl, credPath],
+          { encoding: 'utf8', timeout: 15_000 },
+          (error, out, errText) => {
+            if (error !== null) {
+              rejectPromise(new Error(`Python wire test failed: ${error.message}\n${errText}`))
+              return
+            }
+            resolvePromise(out)
+          },
+        )
+      })
+
+      interface PythonSharedSatOutput {
+        readonly ok: boolean
+        readonly statusCode: number | null
+        readonly reasonCode: string
+        readonly spokenText: string
+        readonly provenance: string
+        readonly haContextUserIdPresent: boolean
+        readonly assertsHuman: boolean
+      }
+
+      const parsed = JSON.parse(stdout) as PythonSharedSatOutput
+      expect(parsed.ok).toBe(false)
+      expect(parsed.statusCode).toBe(401)
+      expect(parsed.reasonCode).toBe('http_401_unauthorized')
+      expect(parsed.provenance).toBe('shared_voice_satellite')
+      expect(parsed.haContextUserIdPresent).toBe(false)
+      expect(parsed.assertsHuman).toBe(false)
+      expect(parsed.spokenText).not.toContain(unattributedSatelliteCred)
+
+      expect(auditEvents).toHaveLength(1)
+      expect(auditEvents[0]?.eventType).toBe('voice_assist.authn.failed')
+      expect(auditEvents[0]?.correlationId).toBe('corr-xlang-sat-001')
+      expect(auditEvents[0]?.reasonCode).toBe('unverified_voice_session')
+      expect(auditEvents[0]?.ttsStatus).toBe('skipped')
+      expect(auditEvents[0]?.ttsAudioBytes).toBe(0)
+      expect(syntheticTransport.getCallCount()).toBe(0)
     } finally {
       rmSync(workDir, { recursive: true, force: true })
     }

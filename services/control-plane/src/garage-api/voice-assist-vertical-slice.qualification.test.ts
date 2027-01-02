@@ -37,7 +37,11 @@ import { type HouseholdAuditEventT } from '@secure-home/events'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import { createAgentRunProvenance } from '../audit/index.js'
-import { FakeOpenFgaHttpServer, OpenFgaHttpAuthorizationAdapter } from '../authorization/index.js'
+import {
+  FakeOpenFgaHttpServer,
+  fgaServiceRef,
+  OpenFgaHttpAuthorizationAdapter,
+} from '../authorization/index.js'
 import { FakeHomeAssistantServer } from '../home-assistant/fake-server.js'
 import {
   FileHomeAssistantTokenProvider,
@@ -1339,5 +1343,186 @@ describe('Stage B Voice Assist End-to-End Qualification Suite', () => {
       'ConversationEntity',
     )
     expect(parsed.evidenceBoundary?.notExercisedPhysicalVoicePe).toContain('Physical Voice PE')
+  }, 30_000)
+
+  it('denies unattributed autonomous agent and ungranted shared voice satellite callers via live OpenFGA HTTP with zero HA reads', async () => {
+    // Honest end-to-end proof against live OpenFgaHttpAuthorizationAdapter +
+    // FakeOpenFgaHttpServer + startGovernedControlPlane: under current landed
+    // contracts, BOTH autonomous `agent:home-status` AND ungranted
+    // `service:voice-satellite:kitchen-voice-pe` are denied HTTP 403 with zero
+    // Home Assistant reads and full audit records. Authorized and revoked
+    // shared-satellite read grants await owner approval of the separate
+    // Proposed ADR-0030 shared-device authority model.
+    const handles: CleanupHandles = {}
+    cleanups.push(handles)
+
+    const nowDate = new Date('2026-08-06T12:00:05.000Z')
+    const clock = (): Date => nowDate
+    const initialTs = '2026-08-06T11:59:30.000Z'
+
+    const openFgaClientCred = `unattr-openfga-cred-${randomBytes(16).toString('hex')}`
+    const openFgaServer = new FakeOpenFgaHttpServer({
+      tuples: createGovernedDemoAuthorizationTuples(),
+      requiredClientCredential: openFgaClientCred,
+    })
+    handles.openFgaServer = openFgaServer
+    const { baseUrl: openFgaBaseUrl } = await openFgaServer.start()
+
+    const haCredential = `ha-ro-unattr-${randomBytes(16).toString('hex')}`
+    const haServer = new FakeHomeAssistantServer({
+      acceptedTokens: [haCredential],
+      haVersion: '2026.12.4-unattr-qual',
+      initialStates: [
+        makeHaState('cover.main_garage_door', 'closed', initialTs, {
+          device_class: 'garage',
+          current_position: 0,
+        }),
+        makeHaState('binary_sensor.main_garage_door_contact', 'off', initialTs, {
+          device_class: 'garage_door',
+        }),
+      ],
+    })
+    handles.haServer = haServer
+    const { url: haWsUrl } = await haServer.start()
+
+    const tmpDir = mkdtempSync(join(tmpdir(), 'secure-home-unattr-fga-'))
+    handles.tempDir = tmpDir
+    const credPath = join(tmpDir, 'ha_read_cred')
+    writeFileSync(credPath, `${haCredential}\n`, { encoding: 'utf8', mode: 0o400 })
+    chmodSync(credPath, 0o400)
+
+    const tokenProvider = new FileHomeAssistantTokenProvider({ filePath: credPath })
+    const haClient = new ReadOnlyHomeAssistantClient({
+      config: {
+        url: haWsUrl,
+        credential: tokenProvider,
+        maxAgeSeconds: 60,
+        autoReconnect: true,
+        reconnectBaseDelayMs: 40,
+        reconnectMaxDelayMs: 120,
+      },
+      now: clock,
+    })
+    handles.haClient = haClient
+    await haClient.connect()
+
+    const profileV1_1 = loadHomeStatusExecutionProfileV1_1()
+    const profileDigest = computeExecutionProfileDigest(profileV1_1)
+    const profileTag = `${HOME_STATUS_PROFILE_NAME}@${HOME_STATUS_PROFILE_V1_1_VERSION}`
+    const issuer = createSyntheticTokenIssuer({
+      algorithm: 'EdDSA',
+      now: clock,
+      defaultTtlSeconds: 7_200,
+    })
+
+    const countingReader = new CountingGarageDoorSubstrateReader(haClient)
+    const controlPlane = await startGovernedControlPlane({
+      silentLogs: true,
+      clock,
+      identity: {
+        verifier: issuer.verifierConfig,
+        normalization: issuer.defaultNormalizationPolicy,
+      },
+      topology: createGovernedDemoTopology(),
+      reader: countingReader,
+      authorization: {
+        kind: 'custom',
+        port: (auditRecorder) =>
+          new OpenFgaHttpAuthorizationAdapter({
+            baseUrl: openFgaBaseUrl,
+            storeId: openFgaServer.storeId,
+            authorizationModelId: openFgaServer.authorizationModelId,
+            auditRecorder,
+            tokenProvider: () => openFgaClientCred,
+            clock,
+          }),
+      },
+      agentProvenanceResolver: (identity) => {
+        if (
+          identity.principalType === 'agent' &&
+          identity.runId !== undefined &&
+          identity.agentProfileId === profileTag
+        ) {
+          return createAgentRunProvenance({
+            runId: identity.runId,
+            profile: {
+              name: HOME_STATUS_PROFILE_NAME,
+              version: HOME_STATUS_PROFILE_V1_1_VERSION,
+              digest: profileDigest,
+            },
+          })
+        }
+        return undefined
+      },
+    })
+    handles.controlPlane = controlPlane
+
+    // (a) Autonomous agent:home-status (no delegated human actor) -> HTTP 403, 0 HA reads!
+    const autonomousAgentJws = issuer.issueAutonomousAgentToken({
+      sub: 'agent:home-status',
+      agentProfileId: profileTag,
+      runId: 'run-unattr-agent-001',
+    })
+    const agentRes = await fetch(`${controlPlane.url}/v1/garage/doors/door:garage-main/state`, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${autonomousAgentJws}`,
+        'x-correlation-id': 'corr-unattr-agent-001',
+      },
+    })
+    expect(agentRes.status).toBe(403)
+    const agentBody = await agentRes.text()
+    expect(agentBody).not.toContain('cover.main_garage_door')
+    const agentProblem = JSON.parse(agentBody) as { readonly code?: string }
+    expect(agentProblem.code).toBe('authorization.delegation_denied')
+    expect(countingReader.getMetrics().totalStateReadCalls).toBe(0)
+
+    // (b) Unprivileged service:voice-satellite:kitchen-voice-pe without owner-granted tuples
+    //     -> live OpenFGA HTTP check returns allowed: false -> HTTP 403, 0 HA reads!
+    const fgaChecksBeforeSat = openFgaServer.getRecordedChecks().length
+    const satelliteServiceJws = issuer.issueServiceToken({
+      sub: 'service:voice-satellite:kitchen-voice-pe',
+    })
+    const satRes = await fetch(`${controlPlane.url}/v1/garage/doors/door:garage-main/state`, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${satelliteServiceJws}`,
+        'x-correlation-id': 'corr-unattr-sat-001',
+      },
+    })
+    expect(satRes.status).toBe(403)
+    const satBody = await satRes.text()
+    expect(satBody).not.toContain('cover.main_garage_door')
+    const satProblem = JSON.parse(satBody) as { readonly code?: string }
+    expect(satProblem.code).toBe('authorization.denied')
+    expect(countingReader.getMetrics().totalStateReadCalls).toBe(0)
+
+    const satFgaChecks = openFgaServer.getRecordedChecks().slice(fgaChecksBeforeSat)
+    expect(satFgaChecks.length).toBeGreaterThanOrEqual(1)
+    const expectedFgaSatelliteUser = fgaServiceRef('service:voice-satellite:kitchen-voice-pe')
+    expect(
+      satFgaChecks.some(
+        (chk) => chk.tupleKey?.user === expectedFgaSatelliteUser && chk.allowed === false,
+      ),
+    ).toBe(true)
+
+    const auditEvents = controlPlane.primaryAuditSink?.listAll() ?? []
+    expect(
+      auditEvents.some(
+        (ev) =>
+          ev.correlation_id === 'corr-unattr-agent-001' &&
+          ev.event_type === 'household.authz.decided' &&
+          ev.outcome === 'denied' &&
+          ev.reason_code === 'autonomous_not_permitted',
+      ),
+    ).toBe(true)
+    expect(
+      auditEvents.some(
+        (ev) =>
+          ev.correlation_id === 'corr-unattr-sat-001' &&
+          ev.event_type === 'household.authz.decided' &&
+          ev.outcome === 'denied',
+      ),
+    ).toBe(true)
   }, 30_000)
 })

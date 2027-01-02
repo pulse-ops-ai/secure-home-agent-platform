@@ -7,6 +7,7 @@ remain unit-testable offline.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Final, Literal
 
 DOMAIN: Final[str] = "secure_home_assist"
@@ -17,6 +18,8 @@ CONF_BRIDGE_URL = "bridge_url"
 CONF_TOKEN_FILE_PATH = "token_file_path"  # noqa: S105
 CONF_ALLOWED_SATELLITE_IDS = "allowed_satellite_ids"
 CONF_TIMEOUT_SECONDS = "timeout_seconds"
+CONF_EXPECTED_TOKEN_UID = "expected_token_uid"  # noqa: S105
+CONF_EXPECTED_TOKEN_GID = "expected_token_gid"  # noqa: S105
 
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:8787/v1/assist/conversation"
 DEFAULT_TOKEN_FILE_PATH = "/run/secure-home/secrets/ha_voice_bridge_credential"  # noqa: S105
@@ -125,6 +128,64 @@ PEM_LEAK_RE: re.Pattern[str] = re.compile(r"-----BEG" + r"IN [A-Z ]*PRIVATE KEY-
 
 CORRELATION_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
 CONVERSATION_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+REQUEST_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 SATELLITE_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 LANGUAGE_TAG_RE: re.Pattern[str] = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
 HOSTNAME_LABEL_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+# Closed AssistConversationResponse.outcomeKind vocabulary aligned with
+# agents/implementations/typescript/home-status/src/types.ts and
+# apps/web/src/voice-assist/assist-bridge.ts.
+ALLOWED_INFO_OUTCOME_KINDS: frozenset[str] = frozenset(
+    {
+        "fresh_closed",
+        "fresh_open",
+        "opening",
+        "closing",
+        "stopped_or_partial",
+        "stale",
+        "unknown",
+        "unavailable",
+        "contradictory",
+        "solar_fresh",
+        "solar_stale",
+        "solar_unknown",
+        "solar_unavailable",
+        "solar_ambiguous",
+        "clarification_needed",
+        "refused_ungranted",
+    }
+)
+
+DISALLOWED_HTTP200_OUTCOME_FALLBACKS: Mapping[str, tuple[str, str]] = {
+    "unauthorized": ("outcome_unauthorized", SPOKEN_UNAUTHORIZED),
+    "profile_denied": ("outcome_profile_denied", SPOKEN_FORBIDDEN),
+    "degraded": ("outcome_degraded", SPOKEN_UNAVAILABLE),
+    "invalid_request": ("outcome_invalid_request", SPOKEN_INVALID_RESPONSE),
+}
+
+ALLOWED_TTS_STATUSES: frozenset[str] = frozenset({"skipped", "synthesized", "unavailable"})
+
+# Conservative affirmative garage-closed claim detectors used strictly when
+# confirmedClosed is False so contradictory speech fails closed.
+AFFIRMATIVE_CLOSED_CLAIM_RE: re.Pattern[str] = re.compile(
+    r"(?:"
+    r"(?:^|\b)(?:(?:the|your|my)\s+)?(?:[a-z0-9_-]+\s+){0,4}"
+    r"(?:garage(?:\s+door)?|door)\s+(?:is|are|appears\s+to\s+be|remains)\s+"
+    r"(?:currently\s+|now\s+|confirmed\s+|definitely\s+|fully\s+)?(?:closed|shut)\b"
+    r"|^\s*yes\b[^.!?;]{0,80}\b(?:closed|shut)\b"
+    r"|(?:^|\b)(?:it|that)\s+(?:is|'s)\s+"
+    r"(?:currently\s+|now\s+|confirmed\s+|definitely\s+|fully\s+)?(?:closed|shut)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+NON_AFFIRMATIVE_CLOSED_QUALIFIER_RE: re.Pattern[str] = re.compile(
+    r"\b(?:"
+    r"not|never|cannot\s+confirm|can't\s+confirm|unable\s+to\s+confirm|"
+    r"could\s+not\s+confirm|couldn't\s+confirm|whether|if|uncertain|"
+    r"unconfirmed|unsure|unknown|unavailable|stale|conflicting|"
+    r"contradictory|last\s+reported|last\s+observed|previously|was\s+last"
+    r")\b",
+    re.IGNORECASE,
+)

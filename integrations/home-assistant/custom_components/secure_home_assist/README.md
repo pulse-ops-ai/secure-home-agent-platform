@@ -12,7 +12,7 @@ unmatched Assist turns to Secure Home's local Voice Assist HTTP Bridge.
 | `const.py` | Domain constants, config keys, strict header/config allowlists, safe spoken fallback messages, and entity-ID / credential leak regexes (zero HA imports) |
 | `core.py` | Pure Python 3.13 client core: bridge URL validation, `O_NOFOLLOW` + `fstat` mode-`0400` credential reader, honest provenance classification, satellite allowlist enforcement, exact `assist-bridge` JSON serialization, response safety validation, and no-redirect stdlib transport (zero HA imports) |
 | `conversation.py` | HA `2026.12.4` `ConversationEntity` subclass (`SecureHomeConversationEntity`) with `supported_features = 0` (no `CONTROL`), `aiohttp` no-redirect bounded transport, and `ChatLog` / `ConversationResult` wiring |
-| `config_flow.py` | Non-secret HA UI `ConfigFlow` storing only `bridge_url`, `token_file_path`, optional `allowed_satellite_ids`, and `timeout_seconds` |
+| `config_flow.py` | Non-secret HA UI `ConfigFlow` storing only `bridge_url`, `token_file_path`, optional `allowed_satellite_ids`, `timeout_seconds`, and optional `expected_token_uid` / `expected_token_gid` (defaulting to current process POSIX UID/GID) |
 | `strings.json` | Config flow UI labels and validation error messages |
 | `translations/en.json` | Pre-compiled English translation mirror of `strings.json` required by Home Assistant custom components |
 | `__init__.py` | `async_setup_entry` / `async_unload_entry` validating config fail-closed and forwarding to `Platform.CONVERSATION` |

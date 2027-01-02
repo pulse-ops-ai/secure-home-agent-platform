@@ -133,32 +133,56 @@ Security invariants enforced by `core.py` and `conversation.py`:
   `apps/web/src/voice-assist/assist-bridge.ts`:
   `{ conversationId, utterance, language, satelliteId?, wakeWord?, areaHint? }`.
 - **Zero secrets in HA config storage:** `config_flow.py` accepts and persists
-  only `bridge_url`, `token_file_path`, optional `allowed_satellite_ids`, and
-  `timeout_seconds`. Raw credentials are rejected if submitted and are never
-  written to `.storage/core.config_entries`.
-- **Per-turn `0400` credential verification:** Each turn reads the credential
-  file with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, verifies via `fstat` that it
-  is a regular file with exact mode `0400` (and optional UID/GID match) within
+  only `bridge_url`, `token_file_path`, optional `allowed_satellite_ids`,
+  `timeout_seconds`, and optional `expected_token_uid` / `expected_token_gid`
+  (defaulting to the current process POSIX `os.getuid()` / `os.getgid()` so
+  production Home Assistant always verifies file ownership on the opened
+  descriptor). Raw credentials are rejected if submitted and are never written
+  to `.storage/core.config_entries`.
+- **Per-turn `0400` credential and ownership verification:** Each turn reads
+  the credential file off the asyncio event loop (`hass.async_add_executor_job`)
+  with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, verifying via `os.fstat(fd)` that
+  it is a regular file with exact mode `0400` and exact expected UID/GID within
   bounded size, so credential rotation and revocation take effect immediately
   without restarting Home Assistant.
-- **Fail-closed everywhere:** Missing/unreadable/non-`0400`/symlink credential
-  file, unrecognized or missing `satellite_id` when an allowlist is configured,
-  non-loopback plaintext `http://` URL, embedded URL credentials, HTTP redirects,
-  timeouts, HTTP `401`/`403`/`503`, oversized or malformed JSON, and entity-ID
-  or credential leaks in `spokenText` all fail closed with safe spoken denials.
+- **Strict request/response binding & contradiction refusal:** On HTTP `200`,
+  `core.py` validates exact `conversationId` and `correlationId` binding,
+  strict boolean `authenticated === true`, valid `requestId`, the closed
+  `AssistConversationResponse.outcomeKind` vocabulary, exact `confirmedClosed`
+  consistency (`true` only for `fresh_closed`), `warnings` and `tts` schema
+  validity, and fails closed if `spokenText` affirmatively claims a closed
+  garage while `confirmedClosed` is `false`.
+- **Honest fail-closed posture for unattributed shared satellites today:** Under
+  the currently landed household authorization contracts, unattributed shared
+  Voice PE satellite calls (`context.user_id is None`, no verified human
+  credential) fail closed (`HTTP 401` at the bridge when no human session exists;
+  `HTTP 403` at live OpenFGA for autonomous `agent:home-status` or ungranted
+  `service:voice-satellite:*` principals with zero Home Assistant reads).
+  Authorized and revoked shared-satellite read grants await a separate
+  shared-device authority decision (consult
+  [`governance/STATE.md`](../../governance/STATE.md)).
+- **Fail-closed everywhere:** Missing/unreadable/non-`0400`/wrong-owner/symlink
+  credential file, unrecognized or missing `satellite_id` when an allowlist is
+  configured, non-loopback plaintext `http://` URL, embedded URL credentials,
+  whitespace/backslash/percent-encoded traversal paths, HTTP redirects,
+  timeouts, HTTP `401`/`403`/`503`, oversized or malformed JSON, mismatched or
+  contradictory responses, and entity-ID or active-credential leaks in
+  `spokenText` all fail closed with safe spoken denials.
 - **Strictly thin and stateless:** Zero authorization decisions inside Home
   Assistant, zero HA service calls or device actuation, zero persistence, and
   zero access to Home Assistant read credentials (`svc_platform_ha_read`).
 
 ---
 
-## 4. Verification boundaries (do not conflate)
+## 4. Verification boundaries (five distinct layers — do not conflate)
 
-| Verification tier | Command / artifact | Executed by | Proves | Does NOT prove |
+| Verification layer | Command / artifact | Executed by | Proves | Does NOT prove |
 |---|---|---|---|---|
-| **Offline unit, loopback HTTP & cross-language wire suites** | `uv run --offline pytest tests/test_ha_conversation_integration.py` and `pnpm --filter @secure-home/web test` | Coding agents & CI | Pure `core.py` invariants, `0400`/`O_NOFOLLOW` credential hygiene, URL/redirect/size/leak defenses, exact wire contract (`POST /v1/assist/conversation`), live Python `core.py` → Node `VoiceAssistHttpServer` (`piperClient: undefined`) loopback wire turns, HA `2026.12.4` `ConversationEntity` & `prefer_local_intents` simulation, and E2E script host-guardrail / `--dry-run` safety | Real Home Assistant container boot, real Wyoming audio round-trip, or physical hardware audio |
-| **Operator-run disposable Docker HA + Wyoming E2E** | [`scripts/integration/ha-conversation-e2e/run-disposable-ha-voice-e2e.sh`](../../scripts/integration/ha-conversation-e2e/README.md) | Human operator on an engineering workstation (NEVER coding agents; NEVER `home-agent-pi`) | Real HA `2026.12.4` loads `secure_home_assist`, real Wyoming Whisper `3.13.0` + Piper `2.5.7` round-trip, local `"What time is it?"` bypasses bridge, `"Is my garage closed?"` routes once through bridge, revoked satellite fails closed | Live `home-agent-pi` deployment or physical Voice PE ESPHome audio |
-| **Physical Voice PE acceptance on `home-agent-pi`** | Future operator-authorized Stage B deployment procedure | Human owner / operator only | Live Voice PE microphone + wake word + Stage B Pi control plane + real household garage sensor | Not deployed or activated by this integration |
+| **1. Simulated bridge responses (pure-Python unit & disposable fixture)** | `uv run --offline pytest tests/test_ha_conversation_integration.py` | Coding agents & CI | Pure `core.py` invariants, `0400` + UID/GID + `O_NOFOLLOW` credential hygiene, URL/redirect/size/binding/contradiction/leak defenses, HA `2026.12.4` `ConversationEntity` & `prefer_local_intents` simulation, WebSocket framing, and E2E host-guardrail / `--dry-run` safety | Live control-plane authorization, real HA container boot, or real Wyoming audio |
+| **2. Real loopback HTTP/TCP cross-language & OpenFGA transport** | `pnpm --filter @secure-home/web test` and `pnpm --filter @secure-home/control-plane test` | Coding agents & CI | Live Python `core.py` ↔ Node `VoiceAssistBridge` (`POST /v1/assist/conversation`, `piperClient: undefined`) for authenticated human sessions and fail-closed unattributed shared satellites; live `OpenFgaHttpAuthorizationAdapter` ↔ `FakeOpenFgaHttpServer` denying autonomous agents and ungranted `service:voice-satellite:*` principals with zero HA reads | Real HA container boot, neural Wyoming audio, or physical hardware |
+| **3. Real Wyoming Whisper & Piper TCP services (disposable Docker)** | [`scripts/integration/ha-conversation-e2e/run-disposable-ha-voice-e2e.sh`](../../scripts/integration/ha-conversation-e2e/README.md) Stage (a) | Human operator on an engineering workstation (NEVER coding agents; NEVER `home-agent-pi`) | Real pinned Wyoming Whisper (`3.13.0`) + Piper (`2.5.7`) `describe`/`info` and live Piper TTS → Whisper STT audio round-trip | Native Raspberry Pi 5 ARM64 latency/RSS/NVMe benchmarks or physical Voice PE microphone/speaker |
+| **4. Home Assistant intent-stage integration (disposable Docker)** | [`scripts/integration/ha-conversation-e2e/run-disposable-ha-voice-e2e.sh`](../../scripts/integration/ha-conversation-e2e/README.md) Stages (b)–(e) | Human operator on an engineering workstation (NEVER coding agents; NEVER `home-agent-pi`) | Real HA `2026.12.4` loads `secure_home_assist`, completes config flow, registers `conversation.secure_home_assist`, keeps `"What time is it?"` local, routes `"Is my garage closed?"` (`start_stage: "intent"`, `end_stage: "intent"`) once through bridge with `tts.status: "skipped"`, and fails closed on revocation | Full end-to-end audio pipeline inside HA or live `home-agent-pi` deployment |
+| **5. Physical Voice PE hardware acceptance on `home-agent-pi`** | Future operator-authorized Stage B deployment procedure | Human owner / operator only | Live Voice PE microphone, on-device wake word, Stage B Pi control plane, real household garage sensor, and physical speaker playback | Not deployed or activated by this integration |
 
 ## Governed by
 

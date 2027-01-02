@@ -24,27 +24,34 @@ import ipaddress
 import json
 import math
 import os
+import re
 import socket
 import ssl
 import stat
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import unquote, urlsplit
 
 from .const import (
+    AFFIRMATIVE_CLOSED_CLAIM_RE,
+    ALLOWED_INFO_OUTCOME_KINDS,
     ALLOWED_OUTBOUND_HEADERS,
+    ALLOWED_TTS_STATUSES,
     ASSIGNED_CREDENTIAL_LEAK_RE,
     BEARER_LEAK_RE,
     CONF_ALLOWED_SATELLITE_IDS,
     CONF_BRIDGE_URL,
+    CONF_EXPECTED_TOKEN_GID,
+    CONF_EXPECTED_TOKEN_UID,
     CONF_TIMEOUT_SECONDS,
     CONF_TOKEN_FILE_PATH,
     CONVERSATION_ID_RE,
     CORRELATION_ID_RE,
     DEFAULT_TIMEOUT_SECONDS,
+    DISALLOWED_HTTP200_OUTCOME_FALLBACKS,
     FORBIDDEN_CONFIG_KEYS,
     FORBIDDEN_OUTBOUND_HEADERS,
     HA_ENTITY_ID_RE,
@@ -58,7 +65,9 @@ from .const import (
     MAX_TOKEN_FILE_BYTES,
     MAX_UTTERANCE_CHARS,
     MIN_TIMEOUT_SECONDS,
+    NON_AFFIRMATIVE_CLOSED_QUALIFIER_RE,
     PEM_LEAK_RE,
+    REQUEST_ID_RE,
     REQUIRED_TOKEN_FILE_MODE,
     SATELLITE_ID_RE,
     SPOKEN_CREDENTIAL_UNAVAILABLE,
@@ -310,6 +319,47 @@ def validate_timeout_seconds(raw_timeout: float | int) -> float:
     return timeout
 
 
+def _default_posix_uid() -> int:
+    return os.getuid()
+
+
+def _default_posix_gid() -> int:
+    return os.getgid()
+
+
+def validate_posix_id(
+    raw_value: object,
+    *,
+    field_name: str,
+    default: int,
+) -> int:
+    """Validate an optional non-negative POSIX UID/GID, defaulting to process ownership."""
+    if raw_value is None:
+        return default
+    if isinstance(raw_value, bool):
+        raise InvalidConfigError(
+            f"{field_name} must be a non-negative integer",
+            reason_code=f"invalid_{field_name}",
+        )
+    if isinstance(raw_value, int):
+        if raw_value < 0:
+            raise InvalidConfigError(
+                f"{field_name} must be a non-negative integer",
+                reason_code=f"invalid_{field_name}",
+            )
+        return raw_value
+    if isinstance(raw_value, str):
+        trimmed = raw_value.strip()
+        if not trimmed:
+            return default
+        if trimmed.isascii() and trimmed.isdigit():
+            return int(trimmed)
+    raise InvalidConfigError(
+        f"{field_name} must be a non-negative integer",
+        reason_code=f"invalid_{field_name}",
+    )
+
+
 def parse_allowed_satellite_ids(raw: str | Sequence[str] | None) -> tuple[str, ...]:
     """Parse and validate an optional allowlist of HA Assist satellite entity IDs."""
     if raw is None:
@@ -359,13 +409,25 @@ def read_bridge_bearer_token(
     - Opens with ``O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`` to defeat
       symlink swaps and FIFO blocking.
     - Inspects the open descriptor via ``os.fstat(fd)`` (zero TOCTOU):
-      must be a regular file with exact mode ``0400`` and optional UID/GID match.
+      must be a regular file with exact mode ``0400`` and exact expected POSIX
+      owner UID/GID (defaulting to the current process ``os.getuid()`` /
+      ``os.getgid()``, aligned with ``FileHomeAssistantTokenProvider``).
     - Enforces bounded read (``max_bytes``) and strict UTF-8 decoding.
     - Strips at most one trailing newline; rejects whitespace or control chars.
     - NEVER includes credential material in any raised exception message.
     """
     try:
         validated_path = validate_token_file_path(path)
+        resolved_uid = validate_posix_id(
+            expected_uid,
+            field_name="expected_token_uid",
+            default=_default_posix_uid(),
+        )
+        resolved_gid = validate_posix_id(
+            expected_gid,
+            field_name="expected_token_gid",
+            default=_default_posix_gid(),
+        )
     except InvalidConfigError as err:
         raise TokenFileError(str(err), reason_code="credential_path_invalid") from err
 
@@ -404,13 +466,13 @@ def read_bridge_bearer_token(
                 reason_code="credential_file_insecure_mode",
             )
 
-        if expected_uid is not None and st.st_uid != expected_uid:
+        if st.st_uid != resolved_uid:
             raise TokenFileError(
                 "Bridge credential file owner UID mismatch",
                 reason_code="credential_file_uid_mismatch",
             )
 
-        if expected_gid is not None and st.st_gid != expected_gid:
+        if st.st_gid != resolved_gid:
             raise TokenFileError(
                 "Bridge credential file group GID mismatch",
                 reason_code="credential_file_gid_mismatch",
@@ -478,8 +540,8 @@ class BridgeClientConfig:
     token_file_path: str
     allowed_satellite_ids: tuple[str, ...] = ()
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
-    expected_token_uid: int | None = None
-    expected_token_gid: int | None = None
+    expected_token_uid: int = field(default_factory=_default_posix_uid)
+    expected_token_gid: int = field(default_factory=_default_posix_gid)
     max_response_bytes: int = MAX_RESPONSE_BYTES
 
     def __post_init__(self) -> None:
@@ -487,6 +549,16 @@ class BridgeClientConfig:
         normalized_path = validate_token_file_path(self.token_file_path)
         normalized_sats = parse_allowed_satellite_ids(self.allowed_satellite_ids)
         normalized_timeout = validate_timeout_seconds(self.timeout_seconds)
+        normalized_uid = validate_posix_id(
+            self.expected_token_uid,
+            field_name="expected_token_uid",
+            default=_default_posix_uid(),
+        )
+        normalized_gid = validate_posix_id(
+            self.expected_token_gid,
+            field_name="expected_token_gid",
+            default=_default_posix_gid(),
+        )
         if self.max_response_bytes <= 0 or self.max_response_bytes > MAX_RESPONSE_BYTES:
             raise InvalidConfigError("max_response_bytes out of safe bounds")
 
@@ -494,6 +566,8 @@ class BridgeClientConfig:
         object.__setattr__(self, "token_file_path", normalized_path)
         object.__setattr__(self, "allowed_satellite_ids", normalized_sats)
         object.__setattr__(self, "timeout_seconds", normalized_timeout)
+        object.__setattr__(self, "expected_token_uid", normalized_uid)
+        object.__setattr__(self, "expected_token_gid", normalized_gid)
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> BridgeClientConfig:
@@ -512,12 +586,24 @@ class BridgeClientConfig:
 
         raw_sats = data.get(CONF_ALLOWED_SATELLITE_IDS)
         raw_timeout = data.get(CONF_TIMEOUT_SECONDS, DEFAULT_TIMEOUT_SECONDS)
+        resolved_uid = validate_posix_id(
+            data.get(CONF_EXPECTED_TOKEN_UID),
+            field_name="expected_token_uid",
+            default=_default_posix_uid(),
+        )
+        resolved_gid = validate_posix_id(
+            data.get(CONF_EXPECTED_TOKEN_GID),
+            field_name="expected_token_gid",
+            default=_default_posix_gid(),
+        )
 
         return cls(
             bridge_url=raw_url,
             token_file_path=raw_path,
             allowed_satellite_ids=parse_allowed_satellite_ids(raw_sats),
             timeout_seconds=validate_timeout_seconds(raw_timeout),
+            expected_token_uid=resolved_uid,
+            expected_token_gid=resolved_gid,
         )
 
 
@@ -781,6 +867,19 @@ def validate_spoken_text_safety(
     return (normalized, None)
 
 
+def claims_affirmative_garage_closed(spoken_text: str) -> bool:
+    """Detect affirmative garage/door-closed claims when ``confirmedClosed`` is False."""
+    for sentence in re.split(r"[.!?;]+", spoken_text):
+        clause = sentence.strip()
+        if not clause:
+            continue
+        for match in AFFIRMATIVE_CLOSED_CLAIM_RE.finditer(clause):
+            prefix = clause[: match.end()]
+            if not NON_AFFIRMATIVE_CLOSED_QUALIFIER_RE.search(prefix):
+                return True
+    return False
+
+
 def parse_and_validate_bridge_response(
     response: RawBridgeHttpResponse,
     *,
@@ -790,7 +889,7 @@ def parse_and_validate_bridge_response(
     max_bytes: int = MAX_RESPONSE_BYTES,
     forbidden_secrets: Sequence[str] = (),
 ) -> BridgeTurnResult:
-    """Validate HTTP status, bounded JSON payload, and spoken-text safety."""
+    """Validate HTTP status, request/response binding, contract schema, and spoken safety."""
     status = response.status_code
 
     if 300 <= status < 400:
@@ -884,6 +983,167 @@ def parse_and_validate_bridge_response(
             status_code=status,
         )
 
+    # 1. Require strict boolean authenticated === True.
+    if parsed.get("authenticated") is not True:
+        return BridgeTurnResult(
+            ok=False,
+            spoken_text=SPOKEN_UNAUTHORIZED,
+            conversation_id=conversation_id,
+            correlation_id=correlation_id,
+            reason_code="response_unauthenticated",
+            provenance=provenance,
+            status_code=status,
+        )
+
+    # 2. Enforce exact request/response binding on conversationId and correlationId.
+    returned_conv = parsed.get("conversationId")
+    if not isinstance(returned_conv, str) or returned_conv != conversation_id:
+        return BridgeTurnResult(
+            ok=False,
+            spoken_text=SPOKEN_INVALID_RESPONSE,
+            conversation_id=conversation_id,
+            correlation_id=correlation_id,
+            reason_code="conversation_id_mismatch",
+            provenance=provenance,
+            status_code=status,
+        )
+
+    returned_corr = parsed.get("correlationId")
+    if not isinstance(returned_corr, str) or returned_corr != correlation_id:
+        return BridgeTurnResult(
+            ok=False,
+            spoken_text=SPOKEN_INVALID_RESPONSE,
+            conversation_id=conversation_id,
+            correlation_id=correlation_id,
+            reason_code="correlation_id_mismatch",
+            provenance=provenance,
+            status_code=status,
+        )
+
+    # 3. Require valid non-empty requestId.
+    returned_req_id = parsed.get("requestId")
+    if not isinstance(returned_req_id, str) or not REQUEST_ID_RE.fullmatch(returned_req_id):
+        return BridgeTurnResult(
+            ok=False,
+            spoken_text=SPOKEN_INVALID_RESPONSE,
+            conversation_id=conversation_id,
+            correlation_id=correlation_id,
+            reason_code="invalid_request_id",
+            provenance=provenance,
+            status_code=status,
+        )
+
+    # 4. Validate closed outcomeKind vocabulary (no loose "outcome" fallback).
+    raw_outcome = parsed.get("outcomeKind")
+    if not isinstance(raw_outcome, str):
+        return BridgeTurnResult(
+            ok=False,
+            spoken_text=SPOKEN_INVALID_RESPONSE,
+            conversation_id=conversation_id,
+            correlation_id=correlation_id,
+            reason_code="invalid_outcome_kind",
+            provenance=provenance,
+            status_code=status,
+        )
+    if raw_outcome in DISALLOWED_HTTP200_OUTCOME_FALLBACKS:
+        fail_reason, fail_spoken = DISALLOWED_HTTP200_OUTCOME_FALLBACKS[raw_outcome]
+        return BridgeTurnResult(
+            ok=False,
+            spoken_text=fail_spoken,
+            conversation_id=conversation_id,
+            correlation_id=correlation_id,
+            reason_code=fail_reason,
+            provenance=provenance,
+            status_code=status,
+            bridge_outcome=raw_outcome,
+        )
+    if raw_outcome not in ALLOWED_INFO_OUTCOME_KINDS:
+        return BridgeTurnResult(
+            ok=False,
+            spoken_text=SPOKEN_INVALID_RESPONSE,
+            conversation_id=conversation_id,
+            correlation_id=correlation_id,
+            reason_code="invalid_outcome_kind",
+            provenance=provenance,
+            status_code=status,
+        )
+
+    # 5. Enforce exact boolean confirmedClosed invariant against outcomeKind.
+    confirmed_closed = parsed.get("confirmedClosed")
+    if type(confirmed_closed) is not bool:
+        return BridgeTurnResult(
+            ok=False,
+            spoken_text=SPOKEN_INVALID_RESPONSE,
+            conversation_id=conversation_id,
+            correlation_id=correlation_id,
+            reason_code="contradictory_outcome",
+            provenance=provenance,
+            status_code=status,
+            bridge_outcome=raw_outcome,
+        )
+    if (raw_outcome == "fresh_closed" and confirmed_closed is not True) or (
+        raw_outcome != "fresh_closed" and confirmed_closed is not False
+    ):
+        return BridgeTurnResult(
+            ok=False,
+            spoken_text=SPOKEN_INVALID_RESPONSE,
+            conversation_id=conversation_id,
+            correlation_id=correlation_id,
+            reason_code="contradictory_outcome",
+            provenance=provenance,
+            status_code=status,
+            bridge_outcome=raw_outcome,
+        )
+
+    # 6. Validate optional warnings list and mandatory tts summary object.
+    if "warnings" in parsed:
+        raw_warnings = parsed["warnings"]
+        if not isinstance(raw_warnings, list) or not all(
+            isinstance(item, dict) for item in raw_warnings
+        ):
+            return BridgeTurnResult(
+                ok=False,
+                spoken_text=SPOKEN_INVALID_RESPONSE,
+                conversation_id=conversation_id,
+                correlation_id=correlation_id,
+                reason_code="invalid_warnings",
+                provenance=provenance,
+                status_code=status,
+                bridge_outcome=raw_outcome,
+            )
+
+    raw_tts = parsed.get("tts")
+    if not isinstance(raw_tts, dict):
+        return BridgeTurnResult(
+            ok=False,
+            spoken_text=SPOKEN_INVALID_RESPONSE,
+            conversation_id=conversation_id,
+            correlation_id=correlation_id,
+            reason_code="invalid_tts_summary",
+            provenance=provenance,
+            status_code=status,
+            bridge_outcome=raw_outcome,
+        )
+    tts_status = raw_tts.get("status")
+    tts_audio_bytes = raw_tts.get("audioBytes")
+    if (
+        not isinstance(tts_status, str)
+        or tts_status not in ALLOWED_TTS_STATUSES
+        or type(tts_audio_bytes) is not int
+        or tts_audio_bytes < 0
+    ):
+        return BridgeTurnResult(
+            ok=False,
+            spoken_text=SPOKEN_INVALID_RESPONSE,
+            conversation_id=conversation_id,
+            correlation_id=correlation_id,
+            reason_code="invalid_tts_summary",
+            provenance=provenance,
+            status_code=status,
+            bridge_outcome=raw_outcome,
+        )
+
+    # 7. Validate spokenText safety and refuse affirmative closed claims when confirmedClosed=False.
     raw_spoken = parsed.get("spokenText")
     if not isinstance(raw_spoken, str):
         return BridgeTurnResult(
@@ -894,6 +1154,7 @@ def parse_and_validate_bridge_response(
             reason_code="missing_spoken_text",
             provenance=provenance,
             status_code=status,
+            bridge_outcome=raw_outcome,
         )
 
     safe_speech, violation = validate_spoken_text_safety(
@@ -909,39 +1170,30 @@ def parse_and_validate_bridge_response(
             reason_code=violation,
             provenance=provenance,
             status_code=status,
+            bridge_outcome=raw_outcome,
         )
 
-    returned_conv = parsed.get("conversationId")
-    final_conv_id = (
-        returned_conv.strip()
-        if isinstance(returned_conv, str)
-        and returned_conv.strip()
-        and len(returned_conv.strip()) <= 128
-        and not _contains_control_chars(returned_conv.strip())
-        else conversation_id
-    )
-
-    raw_outcome = parsed.get("outcomeKind")
-    if raw_outcome is None:
-        raw_outcome = parsed.get("outcome")
-    bridge_outcome = (
-        raw_outcome.strip()
-        if isinstance(raw_outcome, str)
-        and raw_outcome.strip()
-        and len(raw_outcome.strip()) <= 64
-        and not _contains_control_chars(raw_outcome.strip())
-        else None
-    )
+    if confirmed_closed is False and claims_affirmative_garage_closed(safe_speech):
+        return BridgeTurnResult(
+            ok=False,
+            spoken_text=SPOKEN_INVALID_RESPONSE,
+            conversation_id=conversation_id,
+            correlation_id=correlation_id,
+            reason_code="contradictory_spoken_claim",
+            provenance=provenance,
+            status_code=status,
+            bridge_outcome=raw_outcome,
+        )
 
     return BridgeTurnResult(
         ok=True,
         spoken_text=safe_speech,
-        conversation_id=final_conv_id,
-        correlation_id=correlation_id,
+        conversation_id=returned_conv,
+        correlation_id=returned_corr,
         reason_code="ok",
         provenance=provenance,
         status_code=status,
-        bridge_outcome=bridge_outcome,
+        bridge_outcome=raw_outcome,
     )
 
 

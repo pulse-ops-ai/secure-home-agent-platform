@@ -94,6 +94,42 @@ The operator run verifies five stages:
    causes `"Is my garage closed?"` to fail closed with a safe spoken denial and
    zero credential or entity-ID leakage.
 
+## Evidence Boundary (Five Distinct Layers)
+
+Keep the five verification layers explicitly separated when reporting results:
+
+1. **Simulated bridge responses:** `harness.py --serve-bridge` (and pure-Python
+   unit tests) emulate `AssistConversationResponse` payloads without running
+   live control-plane OpenFGA evaluation.
+2. **Real loopback HTTP/TCP transport:** Cross-language Python `core.py` ↔ Node
+   `VoiceAssistBridge` (`POST /v1/assist/conversation`) and
+   `OpenFgaHttpAuthorizationAdapter` ↔ `FakeOpenFgaHttpServer` run in the
+   workspace test suites (`apps/web` and `services/control-plane`).
+3. **Real Wyoming Whisper/Piper services:** Exercised exclusively by an
+   operator run of Stage (a) in this disposable Docker harness (never by coding
+   agents).
+4. **Home Assistant intent-stage testing:** Stages (b)–(e) exercise real HA
+   `2026.12.4` via `assist_pipeline/run` with `start_stage: "intent"` and
+   `end_stage: "intent"` (verifying `prefer_local_intents` and
+   `SecureHomeConversationEntity` routing without duplicate TTS).
+5. **Physical Voice PE hardware acceptance:** Live Voice PE microphone,
+   wake-word, speaker, and `home-agent-pi` Stage B runtime remain a future
+   operator-authorized household milestone.
+
+## Architecture & Performance Boundary (`x86_64` vs. Native ARM64)
+
+- On an `x86_64` engineering workstation (Precision),
+  `run-disposable-ha-voice-e2e.sh` pulls the native `linux/amd64` manifests
+  from the pinned parent multi-arch OCI index digests for functional
+  integration verification of `ConversationEntity`, `prefer_local_intents`,
+  Wyoming Whisper/Piper, and the loopback bridge.
+- Emulating `linux/arm64` via QEMU/binfmt on `x86_64` **cannot establish actual
+  Raspberry Pi 5 production latency, RSS memory footprint, or NVMe/SQLite WAL
+  performance**; native ARM64 benchmark measurements (per
+  [ADR-0026](../../../docs/decisions/ADR-0026-choose-household-openfga-topology.md)
+  obligation `O3`) require subsequent explicit authorization on native ARM64
+  hardware.
+
 ## Files
 
 | File | Purpose |

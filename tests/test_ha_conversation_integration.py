@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import base64
 import enum
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -129,6 +131,42 @@ def _write_cred_file(path: Path, value: str, *, mode: int = 0o400) -> Path:
     return path
 
 
+def _make_valid_bridge_payload(
+    *,
+    conversation_id: str,
+    correlation_id: str,
+    spoken_text: str,
+    outcome_kind: str = "fresh_closed",
+    confirmed_closed: bool | None = None,
+    authenticated: bool = True,
+    request_id: str = "req-unit-001",
+    warnings: list[dict[str, Any]] | None = None,
+    tts: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "conversationId": conversation_id,
+        "correlationId": correlation_id,
+        "requestId": request_id,
+        "authenticated": authenticated,
+        "outcomeKind": outcome_kind,
+        "confirmedClosed": (
+            (outcome_kind == "fresh_closed") if confirmed_closed is None else confirmed_closed
+        ),
+        "spokenText": spoken_text,
+        "warnings": [] if warnings is None else warnings,
+        "tts": (
+            {
+                "status": "skipped",
+                "protocol": "wyoming-piper",
+                "audioBytes": 0,
+                "chunkCount": 0,
+            }
+            if tts is None
+            else tts
+        ),
+    }
+
+
 def _make_sample_cred(suffix: str = "alpha") -> str:
     return f"sat-bridge-fixture-{suffix}-987654"
 
@@ -207,6 +245,8 @@ def test_manifest_strings_and_readmes_conform() -> None:
         "token_file_path",
         "allowed_satellite_ids",
         "timeout_seconds",
+        "expected_token_uid",
+        "expected_token_gid",
     }
     assert "already_configured" in strings["config"]["abort"]
 
@@ -346,22 +386,18 @@ def test_static_wire_contract_parity_with_typescript_voice_assist_bridge() -> No
     )
     assert prepared.payload.language == "en-US"
 
-    # 6. assist-bridge `outcomeKind` maps cleanly to `bridge_outcome`
+    # 6. assist-bridge `outcomeKind` maps cleanly to `bridge_outcome` with full contract binding
     resp = core.parse_and_validate_bridge_response(
         core.RawBridgeHttpResponse(
             status_code=200,
             body=json.dumps(
-                {
-                    "conversationId": "conv-lang-norm",
-                    "outcomeKind": "fresh_closed",
-                    "spokenText": "Yes, the Main Garage Door is closed.",
-                    "tts": {
-                        "status": "skipped",
-                        "protocol": "wyoming-piper",
-                        "audioBytes": 0,
-                        "chunkCount": 0,
-                    },
-                }
+                _make_valid_bridge_payload(
+                    conversation_id="conv-lang-norm",
+                    correlation_id="corr-parity-001",
+                    spoken_text="Yes, the Main Garage Door is closed.",
+                    outcome_kind="fresh_closed",
+                    confirmed_closed=True,
+                )
             ).encode("utf-8"),
         ),
         conversation_id="conv-lang-norm",
@@ -462,12 +498,87 @@ def test_config_from_mapping_refuses_embedded_raw_secret_keys() -> None:
         with pytest.raises(core.InvalidConfigError) as exc_info:
             core.BridgeClientConfig.from_mapping(
                 {
-                    "bridge_url": "http://127.0.0.1:8787/v1/voice-assist/turn",
+                    "bridge_url": "http://127.0.0.1:8787/v1/assist/conversation",
                     "token_file_path": "/run/secure-home/secrets/ha_voice_bridge_credential",
                     forbidden_key: "fake",
                 }
             )
         assert exc_info.value.reason_code == "forbidden_secret_in_config"
+
+
+def test_config_and_reader_enforce_default_and_explicit_posix_uid_gid(tmp_path: Path) -> None:
+    _, core = _load_component_core_modules()
+    cred_path = _write_cred_file(tmp_path / "owned.cred", f"{_make_sample_cred('uid')}\n")
+
+    # Default omitted UID/GID MUST enforce current process UID/GID (never None!)
+    default_cfg = core.BridgeClientConfig.from_mapping(
+        {
+            "bridge_url": "http://127.0.0.1:8787/v1/assist/conversation",
+            "token_file_path": str(cred_path),
+        }
+    )
+    assert default_cfg.expected_token_uid == os.getuid()
+    assert default_cfg.expected_token_gid == os.getgid()
+
+    # Explicit valid non-negative integer & digit-string UID/GID accepted
+    explicit_cfg = core.BridgeClientConfig.from_mapping(
+        {
+            "bridge_url": "http://127.0.0.1:8787/v1/assist/conversation",
+            "token_file_path": str(cred_path),
+            "expected_token_uid": str(os.getuid()),
+            "expected_token_gid": os.getgid(),
+        }
+    )
+    assert explicit_cfg.expected_token_uid == os.getuid()
+    assert explicit_cfg.expected_token_gid == os.getgid()
+
+    # Invalid UID/GID values fail closed
+    for bad_id in (-1, True, False, 1.5, "-5", "abc", "+10"):
+        with pytest.raises(core.InvalidConfigError):
+            core.BridgeClientConfig.from_mapping(
+                {
+                    "bridge_url": "http://127.0.0.1:8787/v1/assist/conversation",
+                    "token_file_path": str(cred_path),
+                    "expected_token_uid": bad_id,
+                }
+            )
+        with pytest.raises(core.InvalidConfigError):
+            core.BridgeClientConfig.from_mapping(
+                {
+                    "bridge_url": "http://127.0.0.1:8787/v1/assist/conversation",
+                    "token_file_path": str(cred_path),
+                    "expected_token_gid": bad_id,
+                }
+            )
+
+    # Wrong UID or GID fails closed on opened fd fstat
+    wrong_uid_client = core.SecureHomeBridgeClient(
+        core.BridgeClientConfig(
+            bridge_url="http://127.0.0.1:8787/v1/assist/conversation",
+            token_file_path=str(cred_path),
+            expected_token_uid=os.getuid() + 1,
+            expected_token_gid=os.getgid(),
+        )
+    )
+    uid_res = wrong_uid_client.send_turn(
+        core.ConversationTurnInput(utterance="Is my garage closed?", language="en")
+    )
+    assert uid_res.ok is False
+    assert uid_res.reason_code == "credential_file_uid_mismatch"
+
+    wrong_gid_client = core.SecureHomeBridgeClient(
+        core.BridgeClientConfig(
+            bridge_url="http://127.0.0.1:8787/v1/assist/conversation",
+            token_file_path=str(cred_path),
+            expected_token_uid=os.getuid(),
+            expected_token_gid=os.getgid() + 1,
+        )
+    )
+    gid_res = wrong_gid_client.send_turn(
+        core.ConversationTurnInput(utterance="Is my garage closed?", language="en")
+    )
+    assert gid_res.ok is False
+    assert gid_res.reason_code == "credential_file_gid_mismatch"
 
 
 def test_read_bridge_bearer_token_valid_and_fail_closed_cases(tmp_path: Path) -> None:
@@ -657,23 +768,31 @@ def test_loopback_http_bridge_authorized_states_headers_and_rotation(tmp_path: P
     cred_path = _write_cred_file(tmp_path / "bridge.cred", f"{cred_v1}\n", mode=0o400)
     expected_creds = {"active": cred_v1}
     responses = [
-        ("The garage door is closed.", "closed"),
-        ("The garage door is open.", "open"),
-        ("I cannot confirm the garage door state because the reading is stale.", "stale"),
+        ("Yes, the Main Garage Door is closed.", "fresh_closed", True),
+        ("No, the Main Garage Door is open.", "fresh_open", False),
+        (
+            "I cannot confirm whether the Main Garage Door is closed "
+            "because the last reading is stale.",
+            "stale",
+            False,
+        ),
     ]
     call_idx = {"n": 0}
 
     def handle(req: RecordedRequest) -> tuple[int, dict[str, str], bytes]:
         if req.headers.get("authorization") != f"Bearer {expected_creds['active']}":
             return 401, {"Content-Type": "application/json"}, b'{"error":"unauthorized"}'
-        spoken, outcome = responses[call_idx["n"]]
+        spoken, outcome, confirmed = responses[call_idx["n"]]
         call_idx["n"] += 1
+        req_json = json.loads(req.body.decode("utf-8"))
         body = json.dumps(
-            {
-                "conversationId": json.loads(req.body.decode("utf-8"))["conversationId"],
-                "spokenText": spoken,
-                "outcome": outcome,
-            }
+            _make_valid_bridge_payload(
+                conversation_id=req_json["conversationId"],
+                correlation_id=req.headers["x-correlation-id"],
+                spoken_text=spoken,
+                outcome_kind=outcome,
+                confirmed_closed=confirmed,
+            )
         ).encode("utf-8")
         return 200, {"Content-Type": "application/json"}, body
 
@@ -698,8 +817,8 @@ def test_loopback_http_bridge_authorized_states_headers_and_rotation(tmp_path: P
             )
         )
         assert res1.ok is True
-        assert res1.spoken_text == "The garage door is closed."
-        assert res1.bridge_outcome == "closed"
+        assert res1.spoken_text == "Yes, the Main Garage Door is closed."
+        assert res1.bridge_outcome == "fresh_closed"
         assert res1.provenance.classification == "shared_voice_satellite"
 
         # Verify strict outbound headers (ZERO spoofed identity headers)
@@ -719,7 +838,7 @@ def test_loopback_http_bridge_authorized_states_headers_and_rotation(tmp_path: P
             )
         )
         assert res2.ok is True
-        assert res2.spoken_text == "The garage door is open."
+        assert res2.spoken_text == "No, the Main Garage Door is open."
 
         # Live rotation on disk takes effect immediately without recreating client
         _write_cred_file(cred_path, f"{cred_v2}\n", mode=0o400)
@@ -788,7 +907,12 @@ def test_loopback_http_bridge_fail_closed_statuses_and_safety_filters(tmp_path: 
                 max_response_bytes=1024,
             )
         )
-        turn = core.ConversationTurnInput(utterance="Is my garage closed?", language="en")
+        turn = core.ConversationTurnInput(
+            utterance="Is my garage closed?",
+            language="en",
+            conversation_id="conv-safety-001",
+            correlation_id="corr-safety-001",
+        )
 
         # 401 unauthorized (even if body tries to echo sensitive info)
         next_response.update(
@@ -836,10 +960,17 @@ def test_loopback_http_bridge_fail_closed_statuses_and_safety_filters(tmp_path: 
         assert r_big.spoken_text == const.SPOKEN_INVALID_RESPONSE
 
         # Malformed JSON & missing spokenText
+        missing_spoken_payload = _make_valid_bridge_payload(
+            conversation_id="conv-safety-001",
+            correlation_id="corr-safety-001",
+            spoken_text="placeholder",
+            outcome_kind="fresh_closed",
+        )
+        del missing_spoken_payload["spokenText"]
         for bad_body, expected_reason in (
             (b"{not-json", "malformed_json"),
             (b'["not-an-object"]', "json_not_object"),
-            (b'{"outcome":"ok"}', "missing_spoken_text"),
+            (json.dumps(missing_spoken_payload).encode(), "missing_spoken_text"),
         ):
             next_response.update(status=200, delay=0.0, body=bad_body)
             res = client.send_turn(turn)
@@ -862,7 +993,14 @@ def test_loopback_http_bridge_fail_closed_statuses_and_safety_filters(tmp_path: 
             next_response.update(
                 status=200,
                 delay=0.0,
-                body=json.dumps({"spokenText": leaking_speech}).encode(),
+                body=json.dumps(
+                    _make_valid_bridge_payload(
+                        conversation_id="conv-safety-001",
+                        correlation_id="corr-safety-001",
+                        spoken_text=leaking_speech,
+                        outcome_kind="fresh_closed",
+                    )
+                ).encode(),
             )
             res = client.send_turn(turn)
             assert not res.ok and res.reason_code == "entity_id_leak_blocked"
@@ -881,7 +1019,14 @@ def test_loopback_http_bridge_fail_closed_statuses_and_safety_filters(tmp_path: 
             next_response.update(
                 status=200,
                 delay=0.0,
-                body=json.dumps({"spokenText": cred_leak}).encode(),
+                body=json.dumps(
+                    _make_valid_bridge_payload(
+                        conversation_id="conv-safety-001",
+                        correlation_id="corr-safety-001",
+                        spoken_text=cred_leak,
+                        outcome_kind="fresh_closed",
+                    )
+                ).encode(),
             )
             res = client.send_turn(turn)
             assert not res.ok and res.reason_code == "credential_leak_blocked"
@@ -893,6 +1038,194 @@ def test_loopback_http_bridge_fail_closed_statuses_and_safety_filters(tmp_path: 
         r_timeout = client.send_turn(turn)
         assert not r_timeout.ok and r_timeout.reason_code == "bridge_timeout"
         assert r_timeout.spoken_text == const.SPOKEN_TIMEOUT
+
+
+def test_strict_bridge_response_binding_contract_and_contradiction_refusal() -> None:
+    """Track 2A: enforce strict AssistConversationResponse binding and contradiction guards."""
+    const, core = _load_component_core_modules()
+    prov = core.CallerProvenance(
+        classification="shared_voice_satellite",
+        ha_context_user_id_present=False,
+        satellite_id="assist_satellite.kitchen_voice_pe",
+        device_id=None,
+    )
+
+    def _check(payload: dict[str, Any]) -> Any:
+        return core.parse_and_validate_bridge_response(
+            core.RawBridgeHttpResponse(200, json.dumps(payload).encode("utf-8")),
+            conversation_id="conv-bind-001",
+            correlation_id="corr-bind-001",
+            provenance=prov,
+        )
+
+    def _base(**overrides: Any) -> dict[str, Any]:
+        obj = _make_valid_bridge_payload(
+            conversation_id="conv-bind-001",
+            correlation_id="corr-bind-001",
+            spoken_text="Yes, the Main Garage Door is closed.",
+            outcome_kind="fresh_closed",
+            confirmed_closed=True,
+        )
+        obj.update(overrides)
+        return obj
+
+    # Valid baseline passes
+    ok_res = _check(_base())
+    assert ok_res.ok is True and ok_res.bridge_outcome == "fresh_closed"
+
+    # Missing/wrong conversationId
+    for mut in ({"conversationId": "conv-OTHER"}, {"conversationId": ""}):
+        res = _check(_base(**mut))
+        assert not res.ok and res.reason_code == "conversation_id_mismatch"
+        assert res.spoken_text == const.SPOKEN_INVALID_RESPONSE
+    no_conv = _base()
+    del no_conv["conversationId"]
+    res_no_conv = _check(no_conv)
+    assert not res_no_conv.ok and res_no_conv.reason_code == "conversation_id_mismatch"
+
+    # Missing/wrong correlationId
+    for mut in ({"correlationId": "corr-OTHER"}, {"correlationId": ""}):
+        res = _check(_base(**mut))
+        assert not res.ok and res.reason_code == "correlation_id_mismatch"
+    no_corr = _base()
+    del no_corr["correlationId"]
+    assert _check(no_corr).reason_code == "correlation_id_mismatch"
+
+    # Missing/invalid requestId
+    for bad_req in ("", "bad/req id", 123, None):
+        res = _check(_base(requestId=bad_req))
+        assert not res.ok and res.reason_code == "invalid_request_id"
+
+    # Missing/false/non-bool authenticated
+    for bad_auth in (False, 1, "true", None):
+        res = _check(_base(authenticated=bad_auth))
+        assert not res.ok and res.reason_code == "response_unauthenticated"
+        assert res.spoken_text == const.SPOKEN_UNAUTHORIZED
+    no_auth = _base()
+    del no_auth["authenticated"]
+    assert _check(no_auth).reason_code == "response_unauthenticated"
+
+    # Missing/unknown outcomeKind (loose "outcome" fallback must NOT bypass!)
+    no_okind = _base()
+    del no_okind["outcomeKind"]
+    no_okind["outcome"] = "fresh_closed"
+    assert _check(no_okind).reason_code == "invalid_outcome_kind"
+    assert _check(_base(outcomeKind="made_up_kind")).reason_code == "invalid_outcome_kind"
+
+    # Disallowed error outcomeKinds on HTTP 200 fail closed with safe fallbacks
+    for bad_kind, exp_reason, exp_spoken in (
+        ("unauthorized", "outcome_unauthorized", const.SPOKEN_UNAUTHORIZED),
+        ("profile_denied", "outcome_profile_denied", const.SPOKEN_FORBIDDEN),
+        ("degraded", "outcome_degraded", const.SPOKEN_UNAVAILABLE),
+        ("invalid_request", "outcome_invalid_request", const.SPOKEN_INVALID_RESPONSE),
+    ):
+        res = _check(_base(outcomeKind=bad_kind, confirmedClosed=False))
+        assert not res.ok
+        assert res.reason_code == exp_reason
+        assert res.spoken_text == exp_spoken
+
+    # confirmedClosed contradictions & non-bool values
+    for bad_payload in (
+        _base(outcomeKind="fresh_closed", confirmedClosed=False),
+        _base(outcomeKind="fresh_closed", confirmedClosed=1),
+        _base(outcomeKind="stale", confirmedClosed=True),
+        _base(outcomeKind="unknown", confirmedClosed=True),
+        _base(outcomeKind="fresh_open", confirmedClosed=True),
+    ):
+        res = _check(bad_payload)
+        assert not res.ok and res.reason_code == "contradictory_outcome"
+        assert res.spoken_text == const.SPOKEN_INVALID_RESPONSE
+
+    # Invalid warnings / invalid tts summary
+    assert _check(_base(warnings="not-a-list")).reason_code == "invalid_warnings"
+    assert _check(_base(warnings=["not-a-dict"])).reason_code == "invalid_warnings"
+    for bad_tts in (
+        None,
+        {"status": "bogus", "audioBytes": 0},
+        {"status": "skipped", "audioBytes": True},
+        {"status": "skipped", "audioBytes": -1},
+    ):
+        res = _check(_base(tts=bad_tts))
+        assert not res.ok and res.reason_code == "invalid_tts_summary"
+
+    # Affirmative closed spokenText while confirmedClosed=False MUST fail closed!
+    for outcome_kind, contradictory_speech in (
+        ("stale", "Yes, the Main Garage Door is closed."),
+        ("unknown", "The garage is closed."),
+        ("unavailable", "Your garage door is closed."),
+        ("contradictory", "No, the Main Garage Door is closed."),
+        ("fresh_open", "Yes, it is closed."),
+        ("closing", "I cannot confirm. The garage door is closed."),
+    ):
+        res = _check(
+            _base(
+                outcomeKind=outcome_kind,
+                confirmedClosed=False,
+                spokenText=contradictory_speech,
+            )
+        )
+        assert not res.ok, f"contradictory speech slipped through: {contradictory_speech!r}"
+        assert res.reason_code == "contradictory_spoken_claim"
+        assert res.spoken_text == const.SPOKEN_INVALID_RESPONSE
+
+    # Every truthful wording.ts non-closed phrasing MUST pass cleanly with ZERO false positives!
+    truthful_non_closed_cases = (
+        ("fresh_open", "No, the Main Garage Door is open."),
+        ("fresh_open", "Yes, the Main Garage Door is open."),
+        ("fresh_open", "The Main Garage Door is open."),
+        ("opening", "No, the Main Garage Door is currently opening and is not closed."),
+        (
+            "closing",
+            "The Main Garage Door is currently closing and is not yet confirmed closed.",
+        ),
+        (
+            "stopped_or_partial",
+            "No, the Main Garage Door is stopped or partially open and is not closed.",
+        ),
+        (
+            "stale",
+            "I cannot confirm whether the Main Garage Door is closed "
+            "because the last reading is stale.",
+        ),
+        (
+            "stale",
+            "The Main Garage Door last reported closed at 11:45 AM, "
+            "which is stale and cannot be confirmed.",
+        ),
+        (
+            "unknown",
+            "I cannot confirm whether the Main Garage Door is closed "
+            "because its current state is unknown.",
+        ),
+        (
+            "unavailable",
+            "I cannot confirm whether the Main Garage Door is closed "
+            "because its state is currently unavailable.",
+        ),
+        (
+            "contradictory",
+            "I cannot confirm whether the Main Garage Door is closed "
+            "because the sensors reported conflicting readings.",
+        ),
+        ("solar_fresh", "Your Roof Solar is currently generating 4,200 watts."),
+        ("clarification_needed", "Which garage door would you like me to check: Left or Right?"),
+        (
+            "refused_ungranted",
+            "I cannot open, close, or change household devices. I can only check read-only status.",
+        ),
+    )
+    for outcome_kind, honest_speech in truthful_non_closed_cases:
+        res = _check(
+            _base(
+                outcomeKind=outcome_kind,
+                confirmedClosed=False,
+                spokenText=honest_speech,
+            )
+        )
+        assert res.ok is True, (
+            f"false positive on truthful speech ({outcome_kind}): {honest_speech!r}"
+        )
+        assert res.spoken_text == honest_speech
 
 
 def test_async_send_turn_offloads_credential_file_read_to_worker_thread(
@@ -912,15 +1245,18 @@ def test_async_send_turn_offloads_credential_file_read_to_worker_thread(
     monkeypatch.setattr(core, "read_bridge_bearer_token", _recording_reader)
 
     def handle(req: RecordedRequest) -> tuple[int, dict[str, str], bytes]:
+        req_json = json.loads(req.body.decode("utf-8"))
         return (
             200,
             {"Content-Type": "application/json"},
             json.dumps(
-                {
-                    "conversationId": json.loads(req.body.decode("utf-8"))["conversationId"],
-                    "spokenText": "The garage door is closed.",
-                    "outcomeKind": "fresh_closed",
-                }
+                _make_valid_bridge_payload(
+                    conversation_id=req_json["conversationId"],
+                    correlation_id=req.headers["x-correlation-id"],
+                    spoken_text="Yes, the Main Garage Door is closed.",
+                    outcome_kind="fresh_closed",
+                    confirmed_closed=True,
+                )
             ).encode("utf-8"),
         )
 
@@ -1267,13 +1603,15 @@ def test_ha_config_flow_and_setup_entry_boundaries(
         initial = await flow.async_step_user(None)
         assert initial["type"] == "form"
 
-        # Invalid URL & relative credential path rejected cleanly
+        # Invalid URL, relative credential path, bad timeout, and bad UID/GID rejected cleanly
         bad = await flow.async_step_user(
             {
-                "bridge_url": "http://192.0.2.10:8787/v1/voice-assist/turn",
+                "bridge_url": "http://192.0.2.10:8787/v1/assist/conversation",
                 "token_file_path": "relative/path",
                 "allowed_satellite_ids": "assist_satellite.kitchen_voice_pe",
                 "timeout_seconds": 99.0,
+                "expected_token_uid": "-1",
+                "expected_token_gid": "not-an-int",
             }
         )
         assert bad["type"] == "form"
@@ -1281,6 +1619,8 @@ def test_ha_config_flow_and_setup_entry_boundaries(
             "bridge_url",
             "token_file_path",
             "timeout_seconds",
+            "expected_token_uid",
+            "expected_token_gid",
         }
 
         # Raw secret key refused
@@ -1368,11 +1708,13 @@ def test_ha_2026_12_4_prefer_local_intents_pipeline_and_single_tts(
             200,
             {"Content-Type": "application/json"},
             json.dumps(
-                {
-                    "conversationId": payload["conversationId"],
-                    "spokenText": "The garage door is closed.",
-                    "outcome": "closed",
-                }
+                _make_valid_bridge_payload(
+                    conversation_id=payload["conversationId"],
+                    correlation_id=req.headers["x-correlation-id"],
+                    spoken_text="The garage door is closed.",
+                    outcome_kind="fresh_closed",
+                    confirmed_closed=True,
+                )
             ).encode("utf-8"),
         )
 
@@ -1815,3 +2157,70 @@ def test_e2e_shell_script_is_executable_regular_file() -> None:
     st = E2E_SCRIPT.stat()
     assert stat.S_ISREG(st.st_mode)
     assert bool(st.st_mode & stat.S_IXUSR)
+
+
+@pytest.mark.parametrize("coalesced", [False, True])
+def test_simple_loopback_websocket_preserves_coalesced_and_separate_handshake_frames(
+    coalesced: bool,
+) -> None:
+    """Track 2B: SimpleLoopbackWebSocket preserves WS frames coalesced with HTTP 101 headers."""
+    harness = _load_harness_module()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = int(srv.getsockname()[1])
+
+    def _encode_server_text_frame(obj: dict[str, Any]) -> bytes:
+        payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        assert len(payload) < 126
+        return bytes([0x81, len(payload)]) + payload
+
+    def _serve() -> None:
+        conn, _ = srv.accept()
+        try:
+            req_text = conn.recv(4096).decode("ascii")
+            key_lines = [
+                line.split(":", 1)[1].strip()
+                for line in req_text.splitlines()
+                if line.lower().startswith("sec-websocket-key:")
+            ]
+            assert key_lines
+            accept = base64.b64encode(
+                hashlib.sha1(
+                    (key_lines[0] + harness.WS_MAGIC_GUID).encode("ascii"),
+                    usedforsecurity=False,
+                ).digest()
+            ).decode("ascii")
+            handshake_resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            ).encode("ascii")
+            frame1 = _encode_server_text_frame({"type": "auth_required", "ha_version": "2026.12.4"})
+            frame2 = _encode_server_text_frame({"type": "auth_ok", "ha_version": "2026.12.4"})
+            if coalesced:
+                conn.sendall(handshake_resp + frame1 + frame2)
+            else:
+                conn.sendall(handshake_resp)
+                time.sleep(0.05)
+                conn.sendall(frame1)
+                time.sleep(0.05)
+                conn.sendall(frame2)
+        finally:
+            conn.close()
+            srv.close()
+
+    server_thread = threading.Thread(target=_serve, daemon=True)
+    server_thread.start()
+
+    ws = harness.SimpleLoopbackWebSocket("127.0.0.1", port, "/api/websocket", timeout=3.0)
+    try:
+        msg1 = ws.recv_json()
+        msg2 = ws.recv_json()
+        assert msg1 == {"type": "auth_required", "ha_version": "2026.12.4"}
+        assert msg2 == {"type": "auth_ok", "ha_version": "2026.12.4"}
+    finally:
+        ws.close()
+        server_thread.join(timeout=3.0)
