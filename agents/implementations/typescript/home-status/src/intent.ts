@@ -45,6 +45,15 @@ const ALLOWED_SOLAR_METER_CATALOG_KEYS: ReadonlySet<string> = new Set([
 ])
 
 const RAW_SUBSTRATE_ENTITY_ID_EXACT_RE = /^[a-z][a-z0-9_]*\.[a-z0-9_]+$/
+/**
+ * Purely lexical Voice PE / Assist wake-word prefix stripping.
+ *
+ * Security invariant: wake-word detection is strictly a lexical convenience for
+ * voice utterances and NEVER establishes caller identity, authentication, or
+ * household authorization.
+ */
+const VOICE_WAKE_WORD_PREFIX_RE =
+  /^(?:(?:hey|ok|okay)\s+(?:jarvis|nabu|mycroft|rhasspy))(?:\s*[,:;-]+\s*|\s+|$)/i
 const RAW_HA_DOMAIN_IN_TEXT_RE =
   /\b(?:cover|binary_sensor|sensor|lock|camera|alarm_control_panel|switch|light|climate|fan|person|device_tracker|automation|script|scene|input_boolean|button|siren|zone|media_player|vacuum|valve|remote|notify|energy)\.[a-z0-9_]+\b/i
 const RAW_SNAKE_SUBSTRATE_IN_TEXT_RE =
@@ -282,6 +291,20 @@ function hasControlChars(text: string): boolean {
 /** Detects raw device-substrate entity IDs (e.g. `cover.garage_main`) in text. */
 export function containsRawSubstrateEntityId(text: string): boolean {
   return RAW_HA_DOMAIN_IN_TEXT_RE.test(text) || RAW_SNAKE_SUBSTRATE_IN_TEXT_RE.test(text)
+}
+
+/**
+ * Strips a single leading Voice PE wake-word prefix (e.g. `"Hey Jarvis, "`,
+ * `"Okay Nabu, "`, `"Hey Mycroft, "`) purely lexically without conferring any
+ * identity, authentication, or authorization authority.
+ */
+export function stripLeadingWakeWordPrefix(question: string): string {
+  const trimmed = question.trim()
+  const match = VOICE_WAKE_WORD_PREFIX_RE.exec(trimmed)
+  if (match === null) {
+    return trimmed
+  }
+  return trimmed.slice(match[0].length).trim()
 }
 
 function normalizePhrase(text: string): string {
@@ -829,15 +852,30 @@ export function resolveHomeStatusIntent(
     })
   }
 
-  const rawLower = trimmed.toLowerCase()
+  const originalLower = trimmed.toLowerCase()
 
-  // 1. Refuse raw Home Assistant / substrate entity IDs immediately.
-  if (containsRawSubstrateEntityId(rawLower) || RAW_SUBSTRATE_ENTITY_ID_EXACT_RE.test(rawLower)) {
+  // 1. Refuse raw Home Assistant / substrate entity IDs immediately (before any
+  //    lexical wake-word normalization).
+  if (
+    containsRawSubstrateEntityId(originalLower) ||
+    RAW_SUBSTRATE_ENTITY_ID_EXACT_RE.test(originalLower)
+  ) {
     return Object.freeze({
       kind: 'refused_ungranted' as const,
       refusalReason: 'raw_substrate_identifier' as const,
     })
   }
+
+  // Purely lexical Voice PE wake-word prefix stripping (NEVER identity/authz).
+  const effectiveQuestion = stripLeadingWakeWordPrefix(trimmed)
+  if (effectiveQuestion.length === 0) {
+    return Object.freeze({
+      kind: 'refused_ungranted' as const,
+      refusalReason: 'out_of_scope_intent' as const,
+    })
+  }
+
+  const rawLower = effectiveQuestion.toLowerCase()
 
   // 2. Refuse non-garage/non-solar canonical IDs (lock:*, camera:*, battery:*, etc.).
   if (NON_GARAGE_CANONICAL_ID_RE.test(rawLower)) {
@@ -864,7 +902,7 @@ export function resolveHomeStatusIntent(
     })
   }
 
-  const normalizedQuestion = normalizePhrase(trimmed)
+  const normalizedQuestion = normalizePhrase(effectiveQuestion)
   const explicitDoorIds = extractExplicitDoorIds(rawLower)
   const explicitSolarIds = extractExplicitSolarMeterIds(rawLower)
   const matchedDoors = matchDoorsDeterministically(rawLower, normalizedQuestion, doorCatalog)

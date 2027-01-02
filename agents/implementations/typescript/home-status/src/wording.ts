@@ -16,6 +16,7 @@ import {
   isBindingFailureProblem,
   isDegradedProblem,
 } from '@secure-home/errors'
+import { containsRawSubstrateEntityId } from './intent.js'
 import { type ValidatedTrustedAgentRunContext } from './profile.js'
 import {
   type HomeStatusAgentResult,
@@ -904,6 +905,213 @@ export function mapSdkResultToHomeStatusResult(
           outcomeKind: 'degraded',
         }),
       })
+    }
+  }
+}
+
+function formatSpokenChoiceList(names: readonly string[]): string {
+  const safeNames = names.filter(
+    (name) => name.trim().length > 0 && !containsRawSubstrateEntityId(name),
+  )
+  if (safeNames.length === 0) {
+    return ''
+  }
+  if (safeNames.length === 1) {
+    return safeNames[0] ?? ''
+  }
+  if (safeNames.length === 2) {
+    return `${safeNames[0] ?? ''} or ${safeNames[1] ?? ''}`
+  }
+  const head = safeNames.slice(0, -1).join(', ')
+  const tail = safeNames[safeNames.length - 1] ?? ''
+  return `${head}, or ${tail}`
+}
+
+function safeSpokenDisplayName(name: string, fallback: string): string {
+  const trimmed = name.trim()
+  if (trimmed.length === 0 || containsRawSubstrateEntityId(trimmed)) {
+    return fallback
+  }
+  return trimmed
+}
+
+function appendSpokenAuditBufferedNotice(
+  sentence: string,
+  warnings: readonly ResponseWarningT[],
+): string {
+  if (warnings.some((warning) => warning.code === 'audit.buffered')) {
+    return `${sentence} Audit logging is currently buffered locally.`
+  }
+  return sentence
+}
+
+/**
+ * Renders a concise, natural, leak-free spoken English response suitable for
+ * local Wyoming Piper TTS across every `HomeStatusAgentResult` outcome.
+ *
+ * Truth & privacy invariants:
+ * - Confirms closed STRICTLY AND ONLY when `result.kind === 'fresh_closed'`.
+ * - Open, opening, closing, and stopped/partial states explicitly name the
+ *   actual state and NEVER claim closed.
+ * - Stale, unknown, unavailable, and contradictory states explicitly refuse to
+ *   confirm closed.
+ * - Clarification names display names only (NEVER raw HA entity IDs or
+ *   internal canonical identifiers).
+ * - Unauthorized, degraded, and refused outcomes return concise safe refusals
+ *   with ZERO internal entity IDs, credentials, or raw error dumps.
+ */
+export function renderSpokenHomeStatusResponse(result: HomeStatusAgentResult): string {
+  switch (result.kind) {
+    case 'fresh_closed': {
+      const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
+      return appendSpokenAuditBufferedNotice(`Yes, the ${doorName} is closed.`, result.warnings)
+    }
+    case 'fresh_open': {
+      const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
+      return appendSpokenAuditBufferedNotice(`No, the ${doorName} is open.`, result.warnings)
+    }
+    case 'opening': {
+      const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
+      return appendSpokenAuditBufferedNotice(
+        `No, the ${doorName} is currently opening and is not closed.`,
+        result.warnings,
+      )
+    }
+    case 'closing': {
+      const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
+      return appendSpokenAuditBufferedNotice(
+        `No, the ${doorName} is currently closing and is not yet confirmed closed.`,
+        result.warnings,
+      )
+    }
+    case 'stopped_or_partial': {
+      const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
+      return appendSpokenAuditBufferedNotice(
+        `No, the ${doorName} is stopped or partially open and is not closed.`,
+        result.warnings,
+      )
+    }
+    case 'stale': {
+      const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
+      return appendSpokenAuditBufferedNotice(
+        `I cannot confirm whether the ${doorName} is closed because the last reading is stale.`,
+        result.warnings,
+      )
+    }
+    case 'unknown': {
+      const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
+      return appendSpokenAuditBufferedNotice(
+        `I cannot confirm whether the ${doorName} is closed because its current state is unknown.`,
+        result.warnings,
+      )
+    }
+    case 'unavailable': {
+      const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
+      return appendSpokenAuditBufferedNotice(
+        `I cannot confirm whether the ${doorName} is closed because its state is currently unavailable.`,
+        result.warnings,
+      )
+    }
+    case 'contradictory': {
+      const doorName = safeSpokenDisplayName(result.resolvedDoor.displayName, 'garage door')
+      return appendSpokenAuditBufferedNotice(
+        `I cannot confirm whether the ${doorName} is closed because the sensors reported conflicting readings.`,
+        result.warnings,
+      )
+    }
+    case 'solar_fresh': {
+      const meterName = safeSpokenDisplayName(result.resolvedSolarMeter.displayName, 'solar array')
+      return appendSpokenAuditBufferedNotice(
+        `Your ${meterName} is currently generating ${formatWatts(result.generationW)} watts.`,
+        result.warnings,
+      )
+    }
+    case 'solar_stale': {
+      const meterName = safeSpokenDisplayName(result.resolvedSolarMeter.displayName, 'solar array')
+      return appendSpokenAuditBufferedNotice(
+        `I cannot confirm current solar generation for ${meterName} because the last reading is stale.`,
+        result.warnings,
+      )
+    }
+    case 'solar_unknown': {
+      const meterName = safeSpokenDisplayName(result.resolvedSolarMeter.displayName, 'solar array')
+      return appendSpokenAuditBufferedNotice(
+        `I cannot report current solar generation for ${meterName} because solar telemetry is unknown.`,
+        result.warnings,
+      )
+    }
+    case 'solar_unavailable': {
+      const meterName = safeSpokenDisplayName(result.resolvedSolarMeter.displayName, 'solar array')
+      return appendSpokenAuditBufferedNotice(
+        `I cannot report current solar generation for ${meterName} because solar telemetry is currently unavailable.`,
+        result.warnings,
+      )
+    }
+    case 'solar_ambiguous': {
+      const meterName = safeSpokenDisplayName(result.resolvedSolarMeter.displayName, 'solar array')
+      return appendSpokenAuditBufferedNotice(
+        `I cannot report current solar generation for ${meterName} because solar sensors reported conflicting readings.`,
+        result.warnings,
+      )
+    }
+    case 'clarification_needed': {
+      if (result.candidateDoors.length === 1) {
+        const doorList = formatSpokenChoiceList(result.candidateDoors.map((d) => d.displayName))
+        if (doorList.length > 0) {
+          return `I am not sure which garage door you mean. The configured garage door is ${doorList}.`
+        }
+      }
+      if (result.candidateDoors.length > 1) {
+        const doorList = formatSpokenChoiceList(result.candidateDoors.map((d) => d.displayName))
+        if (doorList.length > 0) {
+          return `Which garage door would you like me to check: ${doorList}?`
+        }
+      }
+      const candidateMeters = result.candidateSolarMeters ?? []
+      if (candidateMeters.length === 1) {
+        const meterList = formatSpokenChoiceList(candidateMeters.map((m) => m.displayName))
+        if (meterList.length > 0) {
+          return `I am not sure which solar meter you mean. The configured solar meter is ${meterList}.`
+        }
+      }
+      if (candidateMeters.length > 1) {
+        const meterList = formatSpokenChoiceList(candidateMeters.map((m) => m.displayName))
+        if (meterList.length > 0) {
+          return `Which solar meter would you like me to check: ${meterList}?`
+        }
+      }
+      return 'Could you clarify which household device you want me to check?'
+    }
+    case 'unauthorized': {
+      if (result.status === 401) {
+        return 'I cannot check that because your identity could not be verified.'
+      }
+      return 'I am not permitted to check that for this caller.'
+    }
+    case 'degraded': {
+      if (result.unavailableDependency === 'policy-decision-point') {
+        return 'I cannot check that right now because household authorization is unavailable.'
+      }
+      return 'I cannot check that right now because a required home service is temporarily unavailable.'
+    }
+    case 'refused_ungranted': {
+      switch (result.refusalReason) {
+        case 'actuation_not_granted':
+          return 'I cannot open, close, or change household devices. I can only check read-only status.'
+        case 'raw_substrate_identifier':
+          return 'I cannot accept internal device identifiers. Please ask using the household name instead.'
+        case 'out_of_scope_capability':
+          return 'I do not have access to that device or capability.'
+        case 'profile_tool_not_granted':
+          return 'That status check is not enabled for this agent profile.'
+        case 'out_of_scope_intent':
+          return 'I can only check read-only garage door status and solar generation.'
+        case 'invalid_question':
+          return 'I could not understand that request. Please ask a plain-text status question.'
+      }
+    }
+    case 'profile_denied': {
+      return 'I cannot handle this request because the agent execution profile check failed.'
     }
   }
 }

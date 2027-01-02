@@ -62,6 +62,9 @@ import {
   HomeStatusAgentConfigurationError,
   loadHomeStatusExecutionProfile,
   loadHomeStatusExecutionProfileV1_1,
+  renderSpokenHomeStatusResponse,
+  resolveHomeStatusIntent,
+  stripLeadingWakeWordPrefix,
   validateHomeStatusProfileGrant,
   type HomeStatusDoorCatalogEntry,
   type HomeStatusSolarMeterCatalogEntry,
@@ -1750,5 +1753,410 @@ describe('@secure-home/agent-home-status — Profile v1.1.0 & Solar Generation C
         expect(res.message, `${c.label}: forbidden "${s}"`).not.toContain(s)
       }
     }
+  })
+})
+
+describe('Voice PE wake-word prefix normalization and spoken response rendering', () => {
+  const SOLAR_CATALOG: readonly HomeStatusSolarMeterCatalogEntry[] = Object.freeze([
+    {
+      meterId: 'energy:solar-main',
+      displayName: 'Main Solar Array',
+      aliases: ['solar', 'solar array', 'pv'],
+      canonicalEntityIds: ['entity:solar-main-generation'],
+    },
+  ])
+
+  it('strips Voice PE wake-word prefixes purely lexically while keeping actuation, raw substrate, and out-of-scope refusals fail-closed with 0 SDK calls', async () => {
+    expect(stripLeadingWakeWordPrefix('Hey Jarvis, is my garage closed?')).toBe(
+      'is my garage closed?',
+    )
+    expect(stripLeadingWakeWordPrefix('Okay Nabu, is my garage closed?')).toBe(
+      'is my garage closed?',
+    )
+    expect(stripLeadingWakeWordPrefix('OK Nabu: what is the garage door status?')).toBe(
+      'what is the garage door status?',
+    )
+    expect(stripLeadingWakeWordPrefix('Hey Mycroft, is the left garage door closed?')).toBe(
+      'is the left garage door closed?',
+    )
+    expect(stripLeadingWakeWordPrefix('Hey Jarvis')).toBe('')
+
+    const validSingle = [
+      'Hey Jarvis, is my garage closed?',
+      'Okay Nabu, is my garage closed?',
+      'Hey Rhasspy, is my garage door closed?',
+    ]
+    for (const q of validSingle) {
+      const intent = resolveHomeStatusIntent(q, SINGLE_DOOR_CATALOG, SOLAR_CATALOG)
+      expect(intent.kind, q).toBe('query_door')
+      if (intent.kind === 'query_door') {
+        expect(intent.door.doorId).toBe('door:garage-main')
+        expect(intent.polarity).toBe('closed_check')
+      }
+    }
+
+    const multiIntent = resolveHomeStatusIntent(
+      'Hey Mycroft, is the left garage door closed?',
+      MULTI_DOOR_CATALOG,
+      SOLAR_CATALOG,
+    )
+    expect(multiIntent.kind).toBe('query_door')
+    if (multiIntent.kind === 'query_door') {
+      expect(multiIntent.door.doorId).toBe('door:garage-left')
+    }
+
+    const multiAmbiguous = resolveHomeStatusIntent(
+      'Hey Jarvis, is my garage closed?',
+      MULTI_DOOR_CATALOG,
+      SOLAR_CATALOG,
+    )
+    expect(multiAmbiguous.kind).toBe('clarification_needed')
+
+    const v1_1Profile = loadHomeStatusExecutionProfileV1_1()
+    const runContext = makeTrustedRunContext({
+      profile: v1_1Profile,
+      profileDigest: computeExecutionProfileDigest(v1_1Profile),
+    })
+
+    const refusalTransport = createSyntheticAgentSdkTransport(() => {
+      throw new Error('SDK must never be invoked on refused wake-word-prefixed utterances')
+    })
+    const agent = createHomeStatusAgent({
+      sdk: createHouseholdAgentSdk({
+        baseUrl: TEST_BASE_URL,
+        tokenProvider: () => TEST_BEARER_CREDENTIAL,
+        transport: refusalTransport,
+      }),
+      doorCatalog: SINGLE_DOOR_CATALOG,
+      solarMeterCatalog: SOLAR_CATALOG,
+    })
+
+    const actuationUtterances = [
+      'Hey Jarvis, open the garage',
+      'Hey Jarvis open the garage door',
+      'Okay Nabu, close the garage door',
+      'Hey Mycroft, unlock the front door',
+    ]
+    for (const u of actuationUtterances) {
+      const res = await agent.ask(u, runContext)
+      expect(res.kind, u).toBe('refused_ungranted')
+      if (res.kind === 'refused_ungranted') {
+        expect(res.refusalReason, u).toBe('actuation_not_granted')
+      }
+      const spoken = renderSpokenHomeStatusResponse(res)
+      expect(spoken.toLowerCase()).toContain('cannot open, close, or change')
+    }
+
+    const rawIdRes = await agent.ask('Hey Jarvis, check cover.main_garage_door', runContext)
+    expect(rawIdRes.kind).toBe('refused_ungranted')
+    if (rawIdRes.kind === 'refused_ungranted') {
+      expect(rawIdRes.refusalReason).toBe('raw_substrate_identifier')
+    }
+    expect(renderSpokenHomeStatusResponse(rawIdRes)).not.toContain('cover.main_garage_door')
+
+    const wakeWordOnly = await agent.ask('Hey Jarvis', runContext)
+    expect(wakeWordOnly.kind).toBe('refused_ungranted')
+    if (wakeWordOnly.kind === 'refused_ungranted') {
+      expect(wakeWordOnly.refusalReason).toBe('out_of_scope_intent')
+    }
+
+    expect(refusalTransport.getCallCount()).toBe(0)
+  })
+
+  it('renders natural, truth-preserving, leak-free spoken responses across all garage-door, clarification, denial, and degraded outcomes', async () => {
+    const v1_1Profile = loadHomeStatusExecutionProfileV1_1()
+    const runContext = makeTrustedRunContext({
+      profile: v1_1Profile,
+      profileDigest: computeExecutionProfileDigest(v1_1Profile),
+    })
+
+    const stateCases: ReadonlyArray<{
+      readonly label: string
+      readonly response: () => ReturnType<typeof createSyntheticJsonResponse>
+      readonly expectedKind: string
+      readonly expectedSubstrings: readonly string[]
+      readonly forbiddenSubstrings: readonly string[]
+    }> = [
+      {
+        label: 'fresh closed',
+        response: () =>
+          createSyntheticJsonResponse(
+            200,
+            makeGarageResponse({
+              outcome: 'known',
+              resource: makeDoorResource(),
+              value: { position: 'closed' },
+              freshness: {
+                status: 'fresh',
+                observed_at: '2026-08-06T12:00:00.000Z',
+                received_at: '2026-08-06T12:00:01.000Z',
+                max_age_seconds: 60,
+              },
+            }),
+          ),
+        expectedKind: 'fresh_closed',
+        expectedSubstrings: ['Yes, the Main garage door is closed.'],
+        forbiddenSubstrings: ['door:garage-main', 'cover.', '2026-08-06'],
+      },
+      {
+        label: 'fresh open',
+        response: () =>
+          createSyntheticJsonResponse(
+            200,
+            makeGarageResponse({
+              outcome: 'known',
+              resource: makeDoorResource(),
+              value: { position: 'open' },
+              freshness: {
+                status: 'fresh',
+                observed_at: '2026-08-06T12:00:00.000Z',
+                received_at: '2026-08-06T12:00:01.000Z',
+                max_age_seconds: 60,
+              },
+            }),
+          ),
+        expectedKind: 'fresh_open',
+        expectedSubstrings: ['No, the Main garage door is open.'],
+        forbiddenSubstrings: ['is closed', 'door:garage-main'],
+      },
+      {
+        label: 'opening',
+        response: () =>
+          createSyntheticJsonResponse(
+            200,
+            makeGarageResponse({
+              outcome: 'known',
+              resource: makeDoorResource(),
+              value: { position: 'opening' },
+              freshness: {
+                status: 'fresh',
+                observed_at: '2026-08-06T12:00:00.000Z',
+                received_at: '2026-08-06T12:00:01.000Z',
+                max_age_seconds: 60,
+              },
+            }),
+          ),
+        expectedKind: 'opening',
+        expectedSubstrings: ['currently opening', 'not closed'],
+        forbiddenSubstrings: ['Yes,', 'door:garage-main'],
+      },
+      {
+        label: 'closing',
+        response: () =>
+          createSyntheticJsonResponse(
+            200,
+            makeGarageResponse({
+              outcome: 'known',
+              resource: makeDoorResource(),
+              value: { position: 'closing' },
+              freshness: {
+                status: 'fresh',
+                observed_at: '2026-08-06T12:00:00.000Z',
+                received_at: '2026-08-06T12:00:01.000Z',
+                max_age_seconds: 60,
+              },
+            }),
+          ),
+        expectedKind: 'closing',
+        expectedSubstrings: ['currently closing', 'not yet confirmed closed'],
+        forbiddenSubstrings: ['Yes,', 'door:garage-main'],
+      },
+      {
+        label: 'stopped_or_partial',
+        response: () =>
+          createSyntheticJsonResponse(
+            200,
+            makeGarageResponse({
+              outcome: 'known',
+              resource: makeDoorResource(),
+              value: { position: 'stopped_or_partial' },
+              freshness: {
+                status: 'fresh',
+                observed_at: '2026-08-06T12:00:00.000Z',
+                received_at: '2026-08-06T12:00:01.000Z',
+                max_age_seconds: 60,
+              },
+            }),
+          ),
+        expectedKind: 'stopped_or_partial',
+        expectedSubstrings: ['stopped or partially open', 'not closed'],
+        forbiddenSubstrings: ['Yes,', 'door:garage-main'],
+      },
+      {
+        label: 'stale',
+        response: () =>
+          createSyntheticJsonResponse(
+            200,
+            makeGarageResponse(
+              {
+                outcome: 'known',
+                resource: makeDoorResource(),
+                value: { position: 'closed' },
+                freshness: {
+                  status: 'stale',
+                  observed_at: '2026-08-06T11:45:00.000Z',
+                  received_at: '2026-08-06T12:00:00.000Z',
+                  max_age_seconds: 60,
+                },
+              },
+              {
+                warnings: [
+                  staleFreshnessWarning(
+                    'Observation exceeded freshness window.',
+                    'door:garage-main',
+                  ),
+                ],
+              },
+            ),
+          ),
+        expectedKind: 'stale',
+        expectedSubstrings: ['I cannot confirm whether the Main garage door is closed', 'stale'],
+        forbiddenSubstrings: ['Yes,', 'door:garage-main'],
+      },
+      {
+        label: 'unknown',
+        response: () =>
+          createSyntheticJsonResponse(
+            200,
+            makeGarageResponse({
+              outcome: 'unknown',
+              resource: makeDoorResource(),
+              reason_code: 'sensor_indeterminate',
+              detail: 'Missing companion sensor.',
+              evaluated_at: '2026-08-06T12:00:05.000Z',
+            }),
+          ),
+        expectedKind: 'unknown',
+        expectedSubstrings: ['I cannot confirm whether the Main garage door is closed', 'unknown'],
+        forbiddenSubstrings: ['Yes,', 'sensor_indeterminate'],
+      },
+      {
+        label: 'unavailable',
+        response: () =>
+          createSyntheticJsonResponse(
+            200,
+            makeGarageResponse({
+              outcome: 'unavailable',
+              resource: makeDoorResource(),
+              unavailable_dependency: 'home-assistant-readonly',
+              reason_code: 'dependency_unreachable',
+              detail: 'Home Assistant offline.',
+              evaluated_at: '2026-08-06T12:00:05.000Z',
+            }),
+          ),
+        expectedKind: 'unavailable',
+        expectedSubstrings: [
+          'I cannot confirm whether the Main garage door is closed',
+          'unavailable',
+        ],
+        forbiddenSubstrings: ['Yes,', 'home-assistant-readonly'],
+      },
+      {
+        label: 'contradictory',
+        response: () =>
+          createSyntheticJsonResponse(
+            200,
+            makeGarageResponse({
+              outcome: 'ambiguous',
+              resource: makeDoorResource(),
+              reason_code: 'conflicting_sensors',
+              candidate_states: ['closed', 'open'],
+              detail: 'Conflicting sensors.',
+              evaluated_at: '2026-08-06T12:00:05.000Z',
+            }),
+          ),
+        expectedKind: 'contradictory',
+        expectedSubstrings: [
+          'I cannot confirm whether the Main garage door is closed',
+          'conflicting readings',
+        ],
+        forbiddenSubstrings: ['Yes,', 'conflicting_sensors'],
+      },
+      {
+        label: 'unauthorized 401',
+        response: () =>
+          createSyntheticProblemResponse(
+            createProblemDetails({
+              code: 'authentication.invalid',
+              decidingControl: 'authentication',
+              detail: 'Invalid bearer token.',
+            }),
+          ),
+        expectedKind: 'unauthorized',
+        expectedSubstrings: ['identity could not be verified'],
+        forbiddenSubstrings: ['authentication.invalid', 'door:garage-main', TEST_BEARER_CREDENTIAL],
+      },
+      {
+        label: 'unauthorized 403',
+        response: () =>
+          createSyntheticProblemResponse(
+            createDeniedProblem({
+              code: 'authorization.denied',
+              decidingControl: 'authorization',
+              detail: 'Denied.',
+            }),
+          ),
+        expectedKind: 'unauthorized',
+        expectedSubstrings: ['not permitted'],
+        forbiddenSubstrings: ['authorization.denied', 'door:garage-main', TEST_BEARER_CREDENTIAL],
+      },
+      {
+        label: 'degraded 503 PDP unavailable',
+        response: () =>
+          createSyntheticProblemResponse(
+            createDegradedRefusalProblem({
+              declaredClass: 'FAIL_CLOSED',
+              decidingControl: 'authorization',
+              unavailableDependency: 'policy-decision-point',
+              detail: 'PDP unavailable.',
+            }),
+          ),
+        expectedKind: 'degraded',
+        expectedSubstrings: ['household authorization is unavailable'],
+        forbiddenSubstrings: ['policy-decision-point', 'degraded.dependency_unavailable'],
+      },
+    ]
+
+    for (const c of stateCases) {
+      const transport = createSyntheticAgentSdkTransport(() => c.response())
+      const agent = createHomeStatusAgent({
+        sdk: createHouseholdAgentSdk({
+          baseUrl: TEST_BASE_URL,
+          tokenProvider: () => TEST_BEARER_CREDENTIAL,
+          transport,
+        }),
+        doorCatalog: SINGLE_DOOR_CATALOG,
+        solarMeterCatalog: SOLAR_CATALOG,
+      })
+      const res = await agent.ask('Hey Jarvis, is my garage closed?', runContext)
+      expect(res.kind, c.label).toBe(c.expectedKind)
+      const spoken = renderSpokenHomeStatusResponse(res)
+      for (const expected of c.expectedSubstrings) {
+        expect(spoken, `${c.label}: expected "${expected}"`).toContain(expected)
+      }
+      for (const forbidden of c.forbiddenSubstrings) {
+        expect(spoken, `${c.label}: forbidden "${forbidden}"`).not.toContain(forbidden)
+      }
+    }
+
+    // Multi-door clarification speaks display names only (NEVER raw HA entity IDs or door:* IDs)
+    const multiAgent = createHomeStatusAgent({
+      sdk: createHouseholdAgentSdk({
+        baseUrl: TEST_BASE_URL,
+        tokenProvider: () => TEST_BEARER_CREDENTIAL,
+        transport: createSyntheticAgentSdkTransport(() => {
+          throw new Error('Must not call SDK on clarification')
+        }),
+      }),
+      doorCatalog: MULTI_DOOR_CATALOG,
+    })
+    const clarif = await multiAgent.ask('Hey Jarvis, is my garage closed?', runContext)
+    expect(clarif.kind).toBe('clarification_needed')
+    const clarifSpoken = renderSpokenHomeStatusResponse(clarif)
+    expect(clarifSpoken).toBe(
+      'Which garage door would you like me to check: Left garage door or Right garage door?',
+    )
+    expect(clarifSpoken).not.toContain('door:garage-')
+    expect(clarifSpoken).not.toContain('cover.')
   })
 })
