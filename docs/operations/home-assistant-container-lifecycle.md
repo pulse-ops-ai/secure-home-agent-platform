@@ -8,8 +8,9 @@ off-host backup, schema-safe upgrade rollback, bare-metal hardware restore, and
 Stage A / Stage B authorization matrix for running **Home Assistant Container**
 on Debian 13 ARM64 (`home-agent-pi`).
 
-> **Status: operational lifecycle procedure + inert Stage A descriptor ONLY —
-> NOT YET AUTHORIZED FOR LIVE EXECUTION.**
+> **Status: Stage A operational closeout recorded on `2027-01-01`
+> (retrospectively confirmed by owner `@mikegtech`); Stage B and deferred
+> drills (`HA-O4`) remain gated.**
 >
 > This runbook is the operational companion to
 > [ADR-0028](../decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md)
@@ -17,24 +18,59 @@ on Debian 13 ARM64 (`home-agent-pi`).
 > decision lifecycle). The inert Stage A deployment descriptor lives in
 > [`deploy/home-assistant/`](../../deploy/home-assistant/README.md); live
 > household Home Assistant config and downloaded voice model weights remain
-> strictly excluded from Git, and **no command below has been applied to
-> `home-agent-pi`**.
+> permanently excluded from Git.
 >
+> - **Retrospective owner confirmation (`2027-01-01`):** Owner `@mikegtech`
+>   explicitly confirmed on `2027-01-01` that the completed Stage A physical
+>   deployment and operator activities on `home-agent-pi`
+>   (`2026-12-31` – `2027-01-01`) were owner-authorized and personally performed
+>   by the owner. This retrospective confirmation applies **exclusively** to
+>   those completed Stage A operator activities and grants **zero** additional
+>   live infrastructure authority:
+>   1. Physical installation and operation of Home Assistant Container
+>      (`2026.12.4`, pinned `linux/arm64` digest) on `home-agent-pi`.
+>   2. Local Wyoming Whisper (`3.13.0`), Piper (`2.5.7`), and built-in
+>      Conversation integration on loopback (`127.0.0.1:10300`,
+>      `127.0.0.1:10200`).
+>   3. Physical Voice Preview Edition onboarding (pinned `eth0` Local network
+>      URL, ESPHome Noise key in 1Password) and successful local voice
+>      interaction.
+>   4. Both encrypted milestone backups (**Backup #1** post-onboarding and
+>      **Backup #2** post-Voice-PE, `age -e -R` excluding
+>      `/var/lib/home-assistant/wyoming/`).
+>   5. Printed physical offline emergency recovery sheet for the `age` private
+>      key.
+>   6. Secondary digital recovery-key custody (Bitwarden alongside primary
+>      1Password vault).
+>   7. Tailscale key-expiration remediation on `home-agent-pi`.
+>   8. GitHub CLI (`gh`) logout on the production Pi.
+>   9. Onboard Bluetooth integration housekeeping (unused integration disabled).
+> - **WAN outage observation & owner disposition (honest verification
+>   boundary):** During the owner's breaker-based outage test, household voice
+>   functionality was unavailable; normal operation resumed automatically when
+>   internet service was restored, without configuration changes. That test was
+>   **not** a controlled WAN-only test. Guaranteed WAN-outage availability and
+>   offline cold-start qualification are removed from the immediate Stage A
+>   product milestone and remain explicitly recorded as **UNVERIFIED and
+>   owner-deferred** (never represented as successfully tested; no additional
+>   outage testing is scheduled). Local speech processing, existing offline
+>   capabilities, and all fail-closed authorization and safety behavior
+>   ([ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md),
+>   [ADR-0009](../decisions/ADR-0009-define-degraded-mode-and-offline-authorization.md))
+>   are **preserved unchanged**.
+> - **Explicitly deferred until UniFi NAS arrival:** Task `3.2` / `HA-O4`
+>   clean-media/replacement-hardware restore drill, automated recurring encrypted
+>   backups, UniFi NAS integration, and native NAS-managed remote backup
+>   replication.
 > - **Coding agents may NEVER run deployment commands or touch a live host**
 >   ([`deploy/AGENTS.md`](../../deploy/AGENTS.md)).
-> - **Stage A (Path 1B standalone private Home Assistant Container + optional
->   `profiles: [voice-local]` local Voice PE pipeline)** requires owner
->   acceptance of Proposed ADR-0028 through the live ADR-0021/ADR-0023
->   governance registry + narrow `deploy/` governance amendment + explicit
->   operator execution authorization — and is **proven independent** of
->   Proposed ADR-0025 (`U10` / Bitwarden), Proposed ADR-0026 (`U8` / OpenFGA),
->   agent runners / workload identity (`ADR-0020`/`ADR-0027`), cloud speech
->   providers, and Gridwise (§9.3, §14, §15). Its first physical Voice PE
->   acceptance demonstration is **`"Okay Nabu, what time is it?"`** (100% local,
->   zero cloud speech, zero control-plane dependency).
-> - **Stage B** (Secure Home control-plane read-only integration — including
->   later governed read-only household voice requests such as **`"Okay Nabu, is
->   my garage closed?"`**) remains strictly gated on Proposed
+> - **Stage A independence & Stage B gate:** Stage A remains **proven
+>   independent** of Proposed ADR-0025 (`U10` / Bitwarden), Proposed ADR-0026
+>   (`U8` / OpenFGA), agent runners / workload identity (`ADR-0020`/`ADR-0027`),
+>   cloud speech providers, and Gridwise (§9.3, §14, §15). **Stage B** (Secure
+>   Home control-plane read-only integration — including later governed
+>   read-only household voice requests such as **`"Okay Nabu, is my garage
+>   closed?"`**) remains strictly gated on Proposed
 >   [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md),
 >   Proposed
 >   [ADR-0026](../decisions/ADR-0026-choose-household-openfga-topology.md),
@@ -63,12 +99,11 @@ on Debian 13 ARM64 (`home-agent-pi`).
 - **Owner-selected Track 4 Path 1B operating choices:**
   - **Path 1B deployment model (including optional `profiles: [voice-local]`):**
     Version-controlled, inert, digest-pinned descriptor under
-    `deploy/home-assistant/` (authored only after ADR-0028 acceptance and Stage
-    A authoring authorization), supporting both standalone Home Assistant
-    Container and optional loopback-only local Wyoming STT/TTS companions
-    (`rhasspy/wyoming-whisper`, `rhasspy/wyoming-piper`) for existing **Home
-    Assistant Voice Preview Edition** hardware; household config, UI state,
-    `.storage/`, and recorder DB live exclusively on Pi NVMe
+    `deploy/home-assistant/` (governed by ADR-0028), supporting both standalone
+    Home Assistant Container and optional loopback-only local Wyoming STT/TTS
+    companions (`rhasspy/wyoming-whisper`, `rhasspy/wyoming-piper`) for existing
+    **Home Assistant Voice Preview Edition** hardware; household config, UI
+    state, `.storage/`, and recorder DB live exclusively on Pi NVMe
     (`/var/lib/home-assistant/config`) + encrypted off-host backups, while
     cached voice model weights live separately in
     `/var/lib/home-assistant/wyoming/` (never in Git and excluded from config
@@ -104,10 +139,12 @@ on Debian 13 ARM64 (`home-agent-pi`).
     engine, outbound filtering framework, UniFi automation platform, or extra
     firewall service; reachability only, never platform identity or
     authorization per ADR-0002).
-  - **Tailscale server identity & ACL roadmap:** Keep Tailscale strictly as
-    private connectivity (zero Tailscale Funnel) and complete planned migration
-    to a dedicated Tailscale server identity + restricted ACL policy **before
-    the January 30, 2027 key expiry**.
+  - **Tailscale server identity & ACL hygiene:** Keep Tailscale strictly as
+    private connectivity (zero Tailscale Funnel). Tailscale key-expiration
+    remediation on `home-agent-pi` was completed by the human owner during
+    Stage A closeout (`2027-01-01`); restricted ACL hardening and dedicated
+    tagged server-identity conventions remain documented for ongoing hygiene and
+    clean-media rebuilds.
   - **Zero coupling to Secure Home control-plane services:** Standalone Stage A
     Home Assistant has **zero** dependency on or coupling to OpenFGA, agent
     runners, workload identity, Bitwarden `bws`, or Gridwise, and Stage A host
@@ -218,11 +255,12 @@ Record three non-secret provenance facts alongside every pin bump (and in
 
 The authored inert Stage A deployment descriptor lives in
 [`deploy/home-assistant/docker-compose.yml`](../../deploy/home-assistant/docker-compose.yml)
-(still strictly inert and **not authorized for live host execution** until
-explicit human operator execution authorization). Every service pins a concrete
-verified `linux/arm64` SHA-256 default (`${VAR:-sha256:...}`) so core-only
-`docker compose up -d` never fails variable interpolation before `--profile`
-filtering:
+(strictly inert in Git — coding agents never run live deployments; the human
+owner completed Stage A physical deployment on `home-agent-pi` and recorded
+retrospective confirmation on `2027-01-01` strictly for those completed Stage A
+activities). Every service pins a concrete verified `linux/arm64` SHA-256
+default (`${VAR:-sha256:...}`) so core-only `docker compose up -d` never fails
+variable interpolation before `--profile` filtering:
 
 ```yaml
 # ILLUSTRATIVE REFERENCE ALIGNED WITH deploy/home-assistant/docker-compose.yml
@@ -309,7 +347,9 @@ services:
   # - Loopback-only publish (127.0.0.1:10300 / 127.0.0.1:10200 — ZERO LAN ports)
   # - Model cache strictly outside /var/lib/home-assistant/config (backup-excluded)
   # - ZERO Home Assistant admin/API tokens; ZERO /var/lib/home-assistant/config mount
-  # - One-time outbound HTTPS model download on first start, then 100% offline
+  # - One-time outbound HTTPS model download on first start (local speech cached
+  #   on NVMe; live WAN-outage availability & offline cold-start unverified and
+  #   owner-deferred)
   # ============================================================================
   wyoming-whisper:
     profiles:
@@ -779,7 +819,7 @@ Stage A onboarding uses a strict **Two-Phase Network Policy**:
 | **Platform trust-boundary impact ([ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md), [`trust-boundaries.md`](../architecture/trust-boundaries.md))** | **Safe under platform invariants:** loopback reachability grants **zero** authority (every `control-plane` endpoint requires cryptographic identity + live OpenFGA authorization); `household-openfga` remains strictly on `authz_internal` (`internal: true`, zero host ports) | Slightly tighter loopback isolation, at severe operational cost to household LAN device discovery |
 
 **Decision:** Adopt `network_mode: host` (consistent verbatim across
-Proposed ADR-0028, §2.2's proposed `deploy/home-assistant/docker-compose.yml`
+ADR-0028, §2.2's inert `deploy/home-assistant/docker-compose.yml`
 descriptor, and §7.2 below) paired with the **two-phase host `nftables` `input`
 policy** and external **UniFi** VLAN/firewall isolation. Retain host
 `avahi-daemon` (UDP `5353`, `SO_REUSEPORT` multicast) per the owner's Track 4
@@ -1094,8 +1134,11 @@ pairing the household's existing **Home Assistant Voice Preview Edition**
    receives any Home Assistant credential. Model weights download once over
    outbound HTTPS on first startup into
    `/var/lib/home-assistant/wyoming/{whisper,piper}` (excluded from
-   `age -e -R` config backups); thereafter the entire Assist pipeline operates
-   **100% offline** with **zero cloud speech processing**.
+   `age -e -R` config backups), keeping local speech processing and existing
+   offline capabilities preserved unchanged with **zero cloud speech
+   processing** (note: guaranteed WAN-outage availability and offline
+   cold-start qualification remain **UNVERIFIED and owner-deferred** from the
+   immediate Stage A milestone; see the verification boundary below).
    - **Offline Whisper startup transition (`rhasspy/wyoming-whisper:3.13.0`,
      `sha256:cc2de7bc...`):** The pinned Whisper image sets `HF_HOME=/data`.
      `WYO_WHISPER_LOCAL_FILES_ONLY=1` causes `wyoming_faster_whisper` to pass
@@ -1276,9 +1319,15 @@ pairing the household's existing **Home Assistant Voice Preview Edition**
        `tests/test_home_assistant_deploy.py` (covering symlinked HF caches,
        incomplete blobs, 0-byte files, missing/empty/invalid `refs/main`,
        missing weights/config/vocabulary/tokenizer, and dangling symlinks).
-     - **Live WAN-outage cold-restart runtime verification:** **Explicitly
-       UNVERIFIED** until operator-tested on `home-agent-pi` with WAN
-       disconnected.
+     - **Live WAN-outage availability & offline cold-start runtime
+       verification:** **Explicitly UNVERIFIED and owner-deferred** from the
+       immediate Stage A milestone (never represented as successfully tested;
+       no additional outage testing scheduled). During the owner's
+       breaker-based outage test (not a controlled WAN-only test), household
+       voice functionality was unavailable and resumed automatically when
+       internet service was restored, without configuration changes. Local
+       speech processing, existing offline capabilities, and all fail-closed
+       authorization and safety behavior remain preserved unchanged.
 3. **Critical multi-homed `eth0` Local network URL pin:** Because
    `home-agent-pi` has both wired `eth0` (`$LAN_SUBNET`) and `tailscale0`
    (`100.64.x.y`), open **Settings → System → Network** in Home Assistant and:
@@ -1346,7 +1395,7 @@ pairing the household's existing **Home Assistant Voice Preview Edition**
      after Proposed ADR-0025, Proposed ADR-0026, Proposed ADR-0027, and
      authorized Secure Home control-plane read-only integration are complete.
 7. **Speech-to-Phrase (`rhasspy/wyoming-speech-to-phrase`) note:** As evaluated
-   in Proposed ADR-0028 §4.10, `rhasspy/wyoming-speech-to-phrase` is a lighter,
+   in ADR-0028 §4.10, `rhasspy/wyoming-speech-to-phrase` is a lighter,
    sub-second deterministic closed-vocabulary STT option for supported household
    commands, deliberately **not** added as a fourth initial Stage A container
    so Stage A stays minimal and token-free. It remains a clean optional later
@@ -1556,10 +1605,12 @@ open SQLite WAL descriptors.** Choose one of two consistent methods:
 
 ## 11. Restore to replacement hardware (bare-metal recovery)
 
-> **UNVERIFIED STATUS WARNING:** This hardware restore procedure is designed
-> from first principles and empirical host inspection, and is explicitly
-> **UNVERIFIED until an authorized live recovery drill is executed** on
-> replacement or clean staging storage (ADR-0028 obligation `HA-O4`). Never
+> **UNVERIFIED STATUS WARNING (DEFERRED UNTIL UNIFI NAS ARRIVAL):** This
+> hardware restore procedure is designed from first principles and empirical
+> host inspection, and is explicitly **UNVERIFIED until an authorized live
+> recovery drill is executed** on replacement or clean staging storage
+> (ADR-0028 obligation `HA-O4`, explicitly deferred until the UniFi NAS arrives
+> alongside recurring backup automation and native NAS replication). Never
 > claim recovery readiness before completing and recording that drill.
 
 ### Target RPO / RTO expectations (Stage A Home Assistant Container)
@@ -1814,10 +1865,18 @@ Stage A.
 
 ## 14. Path 1B operator execution plan, host recovery prerequisites, owner onboarding checklist, and rollback plan
 
-> **GATED (`NOT_AUTHORIZED` TODAY):** Do **not** execute any step below until
-> Tier (b) (`ADR-0028` accepted + `deploy/home-assistant/` merged) and Tier (c)
-> (explicit human operator execution authorization) are satisfied. Coding
-> agents may **never** execute live commands on `home-agent-pi`.
+> **STAGE A OPERATIONAL CLOSEOUT RECORDED (`2027-01-01`); `HA-O4` DEFERRED;
+> CODING AGENTS NEVER EXECUTE LIVE COMMANDS:** Steps 0–6 below were completed
+> on `home-agent-pi` (`2026-12-31` – `2027-01-01`) and retrospectively
+> confirmed as owner-authorized by `@mikegtech` on `2027-01-01` **exclusively**
+> for those completed Stage A operator activities (granting **zero** additional
+> live infrastructure authority). Guaranteed WAN-outage availability and
+> offline cold-start qualification remain **UNVERIFIED and owner-deferred**
+> (no additional outage testing scheduled; local speech processing, existing
+> offline capabilities, and fail-closed authorization/safety remain preserved
+> unchanged). Step 7 (`HA-O4` restore drill) plus recurring NAS backup
+> automation remain deferred until the UniFi NAS arrives. Coding agents may
+> **never** execute live commands on `home-agent-pi`.
 
 ### 14.1 Host recovery prerequisites (verify BEFORE touching host config)
 
@@ -1835,14 +1894,14 @@ Stage A.
    has zero Tailscale Funnel configuration.
 4. **Confirm 1Password + `age` keypair readiness (off-Pi):** Generate the `age`
    keypair on the operator workstation, save the private key in **1Password**
-   (plus optional secondary digital custody such as Bitwarden) and a separate
-   printed physical offline recovery sheet, and stage **only** the public
-   recipient key (`age1...`) into
-   `/opt/secure-home/config/backup-age-recipients.txt` on the Pi.
-5. **Confirm Tailscale roadmap item:** Track migration to a dedicated
-   Tailscale server identity + restricted ACL policy **before January 30, 2027**
-   key expiry (non-blocking for Stage A Phase 1 onboarding, which uses loopback
-   SSH tunneling only).
+   (plus secondary digital custody such as Bitwarden) and a separate printed
+   physical offline recovery sheet, and stage **only** the public recipient key
+   (`age1...`) into `/opt/secure-home/config/backup-age-recipients.txt` on the
+   Pi.
+5. **Confirm Tailscale key-expiration hygiene:** Tailscale key-expiration
+   remediation on `home-agent-pi` was completed by the owner during Stage A
+   closeout (`2027-01-01`); on future clean-media rebuilds, continue managing
+   server key expiry explicitly (and keep Tailscale Funnel disabled).
 6. **Confirm backups of host boot/firewall files:** Run
    `prepare-host.sh --apply --memory-cgroup-only` (which writes the FAT32-safe
    `/boot/firmware/cmdline.txt.bak` backup before editing `cmdline.txt`) and
@@ -1864,6 +1923,13 @@ Stage A.
 | **7. Recovery drill (`HA-O4`)** | Schedule and record an authorized backup freeze-and-verify + decryption + clean-directory/replacement-media restore drill (proving dual-replacement forgery and rollback/swap are refused and verifying `/var/lib/home-assistant/wyoming/` rebuilds cleanly) to retire the `UNVERIFIED` restore caveat (§11). | Drill evidence recorded; restored SQLite `PRAGMA integrity_check;` = `ok`. |
 
 ### 14.3 Owner onboarding checklist (Phase 1 → Phase 2 handoff & Voice PE acceptance)
+
+*(Reusable operator checklist template for clean-media rebuilds and audits.
+Completion of initial Stage A execution on `home-agent-pi` — retrospectively
+confirmed by owner `@mikegtech` on `2027-01-01` strictly for those completed
+Stage A activities — is recorded in
+[`openspec/changes/home-assistant-container-lifecycle/tasks.md`](../../openspec/changes/home-assistant-container-lifecycle/tasks.md)
+Task `3.1`.)*
 
 - [ ] UDM Pro Max WAN port-forwards (`8123`, `443`, `22`) confirmed absent; `tailscale funnel status` confirmed off.
 - [ ] Standalone boot prep (`prepare-host.sh --apply --memory-cgroup-only` + reboot) and Stage A Phase 1 (`prepare-host.sh --apply --stage stage-a --ha-firewall-phase phase1`) verified via `verify-host-readiness.sh --stage stage-a --expected-ha-firewall-phase phase1 --require-onboarding-ready` (live kernel Phase 1 isolation) and `check-drift.sh --stage stage-a` (on-disk drift only), plus separate external workstation probe confirming `:8123` is unreachable over LAN/Tailscale (zero Stage B provisioning; `10-secure-home-table-scoped.conf` loaded).
@@ -1893,9 +1959,9 @@ Stage A.
 
 | Tier | Activities covered | Prerequisites | Current status |
 |---|---|---|---|
-| **(a) Permitted Today (Proposed planning & V1 voice revision)** | Authoring/revising Proposed [ADR-0028](../decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md) (including V1 local-first voice processing and Speech-to-Phrase evaluation), this lifecycle strategy & runbook, and OpenSpec package [`openspec/changes/home-assistant-container-lifecycle/`](../../openspec/changes/home-assistant-container-lifecycle/proposal.md) | Scoped planning task contract; strictly zero edits to `deploy/AGENTS.md`, `deploy/README.md`, `deploy/`, `governance/`, `docs/decisions/INDEX.md`, or `home-agent-pi` | **AUTHORIZED** |
-| **(b) Requires Next Authorization Step (Stage A Repo Authoring — Path 1B)** | Narrow amendment to [`deploy/AGENTS.md`](../../deploy/AGENTS.md), [`deploy/README.md`](../../deploy/README.md), and [`deploy/compose/README.md`](../../deploy/compose/README.md); authoring inert `deploy/home-assistant/` (`docker-compose.yml` with core HA + optional loopback-only `profiles: [voice-local]` Wyoming Whisper/Piper companions, pinned `linux/arm64` SHA-256 digests, non-secret `.env.example`, `README.md`) + static `HA-O2` verification guard | Formal owner acceptance of `ADR-0028` via live `ADR-0021`/`ADR-0023` governance registry + explicit Stage A authoring task contract | **NOT AUTHORIZED YET** |
-| **(c) Requires Human Operator Execution Authorization (Stage A Live Launch, Two-Phase Onboarding & Voice PE Validation)** | Executing §14.2 Path 1B plan (`deploy/pi/` readiness/drift checks, `cgroup_enable=memory cgroup_memory=1` + reboot, `daemon.json`, persistent `journald`, retaining `bluez`/`avahi`, optional deferred SSH hardening, conditional `ModemManager`/`cups*` disable, Phase 1 non-loopback `8123` drop, `docker compose --profile voice-local up -d`, SSH local-forward owner onboarding + **1Password** MFA, `age -e -R` encrypted backup excluding `/var/lib/home-assistant/wyoming/`, Phase 2 LAN/Tailscale `nftables`, pinned `eth0` Local network URL, Voice PE adoption + **`"Okay Nabu, what time is it?"`** validation, and live restore drill `HA-O4`) | **Human operator authority** (human owner via local console or existing SSH + `tmux`); `home-agent-pi-operations` operates strictly from dedicated engineering infrastructure for repository authoring, verification design, and only separately authorized restricted read-only diagnostics. **Explicitly independent of Proposed ADR-0025 (`U10` / Bitwarden), Proposed ADR-0026 (`U8` / OpenFGA), Proposed ADR-0027 (`U2`), agent runners / workload identity, cloud speech, and Gridwise.** | **NOT AUTHORIZED YET** (coding agents may never run live deployments) |
+| **(a) Planning & V1 voice revision** | Authoring/revising [ADR-0028](../decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md) (including V1 local-first voice processing and Speech-to-Phrase evaluation), this lifecycle strategy & runbook, and OpenSpec package [`openspec/changes/home-assistant-container-lifecycle/`](../../openspec/changes/home-assistant-container-lifecycle/proposal.md) | Scoped planning task contract; consult [`governance/STATE.md`](../../governance/STATE.md) for current decision lifecycle | **COMPLETED** |
+| **(b) Stage A Repo Authoring — Path 1B** | Narrow amendment to [`deploy/AGENTS.md`](../../deploy/AGENTS.md), [`deploy/README.md`](../../deploy/README.md), and [`deploy/compose/README.md`](../../deploy/compose/README.md); authoring inert `deploy/home-assistant/` (`docker-compose.yml` with core HA + optional loopback-only `profiles: [voice-local]` Wyoming Whisper/Piper companions, pinned `linux/arm64` SHA-256 digests, non-secret `.env.example`, `README.md`) + static `HA-O2` verification guard | Formal owner acceptance of `ADR-0028` via live `ADR-0021`/`ADR-0023` governance registry + explicit Stage A authoring task contract | **COMPLETED (INERT IN GIT)** |
+| **(c) Human Operator Stage A Execution (Live Launch, Two-Phase Onboarding, Voice PE Validation, & Post-Launch Drill `HA-O4`)** | Executing §14.2 Path 1B plan (`deploy/pi/` readiness/drift checks, `cgroup_enable=memory cgroup_memory=1` + reboot, `daemon.json`, persistent `journald`, retaining `bluez`/`avahi`, optional deferred SSH hardening, Phase 1 non-loopback `8123` drop, `docker compose --profile voice-local up -d`, SSH local-forward owner onboarding + **1Password** MFA, Backup #1, Phase 2 LAN/Tailscale `nftables`, pinned `eth0` Local network URL, Voice PE adoption + local speech demonstration, Backup #2, printed offline recovery sheet, secondary digital key custody, Tailscale key-expiry remediation, Pi `gh` logout, Bluetooth housekeeping; plus deferred `HA-O4` restore drill & NAS backup automation) | **Human operator authority** (human owner via local console or existing SSH + `tmux`); coding agents remain permanently prohibited from live execution. **Explicitly independent of Proposed ADR-0025 (`U10` / Bitwarden), Proposed ADR-0026 (`U8` / OpenFGA), Proposed ADR-0027 (`U2`), agent runners / workload identity, cloud speech, and Gridwise.** | **TASK `3.1` / `HA-O3` COMPLETE (owner-confirmed `2027-01-01` strictly for completed Stage A activities — grants zero additional live authority); WAN-OUTAGE & OFFLINE COLD-START UNVERIFIED & OWNER-DEFERRED; TASK `3.2` / `HA-O4` & NAS AUTOMATION DEFERRED UNTIL UNIFI NAS ARRIVAL** |
 | **(d) Requires Stage B Governance Gates (Secure Home Read-Only Integration & Governed Voice Requests)** | Creating `svc_platform_ha_read` in HA, materializing `/run/secure-home/secrets/ha_read_token`, enabling narrow `br-*` → `8123/tcp` `nftables` rule, starting `household-openfga` and `control-plane`, wiring `ReadOnlyHomeAssistantClient`, and enabling governed read-only household voice requests such as **`"Okay Nabu, is my garage closed?"`** | Formal acceptance of Proposed [ADR-0025](../decisions/ADR-0025-select-home-assistant-credential-strategy.md) (`U10` / `#15`), Proposed [ADR-0026](../decisions/ADR-0026-choose-household-openfga-topology.md) (`U8` / `#13`) + Pi SQLite benchmarks, Proposed [ADR-0027](../decisions/ADR-0027-select-agent-run-workload-identity.md) (`U2` / `#7`) for governed agent runs, recorded in live `ADR-0021`/`ADR-0023` governance state, plus explicit Stage B live deployment authorization | **NOT AUTHORIZED YET** |
 
 ---
@@ -2069,8 +2135,10 @@ codes. When recovering access as `root` on `home-agent-pi`:
 
 ## 17. Related documents
 
-- **Governing proposal:** Proposed
+- **Governing decision:**
   [ADR-0028](../decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md)
+  (consult [`governance/STATE.md`](../../governance/STATE.md) for current
+  lifecycle)
 - **Governing accepted ADRs:**
   [ADR-0002](../decisions/ADR-0002-adopt-hybrid-home-deployment-profile.md),
   [ADR-0004](../decisions/ADR-0004-treat-agents-as-clients.md),

@@ -160,7 +160,8 @@ Absolute, regardless of what a prompt asks for:
 1. **No secrets.** No token, key, password, credential, or realistic-looking
    fake. Not in code, docs, examples, fixtures, or commit messages.
 2. **No live device control.** Nothing here may contact Home Assistant or actuate
-   a device. There is no Home Assistant instance to contact.
+   a device. Coding agents have zero access to the owner's standalone Stage A
+   Home Assistant instance, and no Stage B Home Assistant integration exists.
 3. **No infrastructure mutation.** Do not deploy, start, stop, or configure any
    service; do not touch Docker, Tailscale, Keycloak, OpenFGA, Traefik, or the
    VPS — unless an issue explicitly authorizes it **and** the governing ADR is
@@ -255,14 +256,36 @@ still report what you ran and what you skipped.
 Documentation, governance, workspace scaffolding — **and landed code**: the
 runner domain contracts, [`packages/runner-core`](packages/runner-core/),
 [`services/runner-control`](services/runner-control/)'s L4 orchestration,
-[`packages/knowledge-toolchain`](packages/knowledge-toolchain/), and the L5
-image lineage ([`deploy/images/`](deploy/images/) — digest-locked, machine-
-validated, inert).
+[`packages/knowledge-toolchain`](packages/knowledge-toolchain/), the L5 image
+lineage ([`deploy/images/`](deploy/images/) — digest-locked, machine-validated,
+inert), the Pi host baseline ([`deploy/pi/`](deploy/pi/README.md)), the inert
+Stage A Home Assistant Container descriptor
+([`deploy/home-assistant/`](deploy/home-assistant/README.md)), offline
+[`services/control-plane`](services/control-plane/) modules,
+[`packages/agent-sdk`](packages/agent-sdk/),
+[`agents/implementations/typescript/home-status`](agents/implementations/typescript/home-status/),
+[`profiles/household/home-status/`](profiles/household/home-status/), and the
+local Home Status CLI in [`apps/web`](apps/web/).
 
-**There is no deployed or activated runtime.** No Home Assistant, no running
-service, no OpenFGA, no Keycloak, no published or activated runner image (the
-L5 definitions are inert — referenced by no profile, launched by nothing), no
-launcher, no L9 physical enforcement, no credentials, no database connection.
+**Stage A standalone Home Assistant vs. undeployed Stage B platform runtime:**
+Standalone **Stage A Home Assistant Container** (`2026.12.4`) with local
+Wyoming Whisper (`3.13.0`), Piper (`2.5.7`), built-in Conversation, and Voice
+PE is deployed and operating on `home-agent-pi` by the human owner under
+[ADR-0028](docs/decisions/ADR-0028-manage-home-assistant-container-lifecycle-on-home-agent-pi.md)
+(retrospectively confirmed by `@mikegtech` on `2027-01-01` strictly for those
+completed Stage A operator activities, granting zero additional live
+infrastructure authority). Coding-agent prohibitions on live device control and
+infrastructure mutation remain 100% intact. **There is still no deployed or
+activated Stage B platform runtime:** no deployed `control-plane`, no
+`household-openfga`, no `runner-control` process, no Keycloak integration, no
+published or activated runner image (the L5 definitions are inert — referenced
+by no profile, launched by nothing), no launcher, no L9 physical enforcement,
+no Stage B credentials, and no database connection. Guaranteed WAN-outage
+availability and offline cold-start qualification remain **UNVERIFIED and
+owner-deferred** from the immediate milestone (local speech processing,
+existing offline capabilities, and fail-closed authorization/safety behavior
+remain preserved unchanged), and the `HA-O4` clean-media restore drill plus
+recurring NAS backup automation remain deferred until the UniFi NAS arrives.
 
 Decision lifecycle and dates are queried from canonical governance, not an
 authored range in this file. Terminal decision bytes are immutable: supersede,

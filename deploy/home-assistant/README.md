@@ -16,8 +16,15 @@ decision status).
 
 > **Authoring is not deploying.** This directory contains inert deployment
 > descriptors only. Coding agents may **never** execute `docker compose up`,
-> pull images, or touch `home-agent-pi`. Live deployment on `home-agent-pi`
-> requires explicit human operator execution authorization.
+> pull images, or touch `home-agent-pi`. Standalone Stage A deployment on
+> `home-agent-pi` (`2026-12-31` – `2027-01-01`) was performed personally by
+> owner `@mikegtech` and retrospectively confirmed as owner-authorized on
+> `2027-01-01` strictly for those completed Stage A operator activities
+> (granting zero additional live infrastructure authority). Guaranteed
+> WAN-outage availability and offline cold-start qualification remain
+> **UNVERIFIED and owner-deferred**, the `HA-O4` clean-media restore drill plus
+> recurring NAS backup automation remain deferred until the UniFi NAS arrives,
+> and Stage B remains gated.
 
 ## What this directory deploys
 
@@ -55,8 +62,11 @@ Specifically, when authorized and launched by a human operator on
   zero device actuation path.
 - **No cloud speech processing:** Zero Nabu Casa, cloud STT/TTS, or external
   LLM speech dependency. Outbound HTTPS is used solely for one-time model weight
-  downloads into `/var/lib/home-assistant/wyoming/`; once cached, local Assist
-  operates 100% offline.
+  downloads into `/var/lib/home-assistant/wyoming/`, keeping local speech
+  processing and existing offline capabilities preserved unchanged (guaranteed
+  WAN-outage availability and offline cold-start qualification remain
+  **UNVERIFIED and owner-deferred** from the immediate Stage A milestone; see
+  the verification boundary below).
 - **No Appetura or Gridwise dependency:** Zero runtime, network, or credential
   coupling to Appetura or Gridwise.
 - **No external remote access:** WAN port forwarding, public reverse proxies,
@@ -197,7 +207,10 @@ Follow the full runbooks in
 [`docs/operations/home-assistant-container-lifecycle.md`](../../docs/operations/home-assistant-container-lifecycle.md)
 and
 [`docs/operations/pi-recovery-and-reproducibility.md`](../../docs/operations/pi-recovery-and-reproducibility.md)
-once human operator execution authorization is granted:
+as the reusable human-operator installation and clean-media rebuild procedure
+(initial Stage A deployment on `home-agent-pi` was completed by owner
+`@mikegtech` and retrospectively confirmed `2027-01-01` strictly for those
+completed Stage A activities; coding agents never run live deployments):
 
 1. **Stage A host packages & standalone memory-cgroup boot prep + reboot:**
    - Install Stage A host prerequisites first so `verify-host-readiness.sh` and
@@ -313,8 +326,10 @@ once human operator execution authorization is granted:
      local Conversation agent + **faster-whisper** (`127.0.0.1:10300`) +
      **piper** (`127.0.0.1:10200`), bind Voice PE with on-device
      `microWakeWord` (`Okay Nabu`), and verify **`"Okay Nabu, what time is it?"`**
-     end-to-end (confirming 100% offline WAN-outage operation once model weights
-     are cached in `/var/lib/home-assistant/wyoming/`).
+     end-to-end locally over household LAN/loopback with zero cloud speech
+     (guaranteed WAN-outage availability and offline cold-start qualification
+     remain **UNVERIFIED and owner-deferred** from the immediate Stage A
+     milestone).
 8. **Backup #2 (post-Voice-PE encrypted snapshot):**
    - Immediately run Cold Method A again to capture the configured Voice PE
      ESPHome integration and Whisper/Piper Assist pipeline (still excluding
@@ -507,8 +522,15 @@ When upgrading an already-deployed Stage A host originally staged from
 >   symlinked HF caches, incomplete blobs, 0-byte files, missing/empty/invalid
 >   `refs/main`, missing weights/config/vocabulary/tokenizer, and dangling
 >   symlinks).
-> - **Live WAN-outage cold-restart runtime verification:** **Explicitly
->   UNVERIFIED** until operator-tested on `home-agent-pi` with WAN disconnected.
+> - **Live WAN-outage availability & offline cold-start runtime verification:**
+>   **Explicitly UNVERIFIED and owner-deferred** from the immediate Stage A
+>   milestone (never represented as successfully tested; no additional outage
+>   testing scheduled). During the owner's breaker-based outage test (not a
+>   controlled WAN-only test), household voice functionality was unavailable and
+>   resumed automatically when internet service was restored, without
+>   configuration changes. Local speech processing, existing offline
+>   capabilities, and all fail-closed authorization and safety behavior remain
+>   preserved unchanged.
 
 ## Encrypted backup, recovery, and schema-safe digest upgrades
 
