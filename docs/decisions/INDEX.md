@@ -694,7 +694,7 @@ GATE-U4 was not satisfied, and PR #113 remains frozen and untouched.
 | a provider instruction file or provider-native skill | **ADR-0014**, ADR-0011 |
 | deployment assets | ADR-0002, ADR-0011 |
 | Home Assistant Container hosting, lifecycle, or `deploy/home-assistant/` boundary | ADR-0002, ADR-0004, ADR-0009 + **ADR-0028** (Stage A Home Assistant Container hosting on `home-agent-pi`; Stage B control-plane integration remains governed by Proposed ADR-0025 and Proposed ADR-0026) |
-| household voice entry, shared Voice PE satellite authorization, `VoiceAssistBridge`, `household-model.fga` `nonsensitive_reader`, or native Assist exposure-drift checks | ADR-0004, ADR-0005, ADR-0008, ADR-0009, ADR-0012, ADR-0028 + [ADR-0030](ADR-0030-household-voice-entry-and-shared-device-authority.md) (Proposed — decides nothing yet) |
+| household voice entry, shared Voice PE satellite authorization, `services/control-plane` voice-ingress bridge, `household-model.fga` `nonsensitive_reader`, or native Assist exposure-drift checks | ADR-0004, ADR-0005, ADR-0008, ADR-0009, ADR-0012, ADR-0028 + [ADR-0030](ADR-0030-household-voice-entry-and-shared-device-authority.md) (Proposed — decides nothing yet) |
 | a TypeScript package, app, or API contract | **ADR-0012** + [`../architecture/api-contract-model.md`](../architecture/api-contract-model.md) |
 | the TypeScript compiler, lint policy/engine, formatting authority, compiler-API compatibility seam, or tooling vulnerability response | **ADR-0012** + **ADR-0022** (`Accepted` — architecture decided; both implementation scopes remain separately unauthorized) |
 | an OpenAPI, MCP, or metadata surface | **ADR-0012**, ADR-0004 |
